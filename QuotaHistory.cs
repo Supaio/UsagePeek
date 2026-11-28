@@ -113,12 +113,19 @@ namespace UsagePeek
                     if (!File.Exists(path)) continue;
                     try
                     {
-                        foreach (string line in File.ReadLines(path, Utf8))
+                        // Claude Code's status line can append from a separate process.
+                        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete))
+                        using (StreamReader reader = new StreamReader(stream, Utf8))
                         {
-                            if (line.Length == 0) continue;
-                            QuotaHistorySample point = ReadPoint(line);
-                            if (point != null && point.AtUtc >= fromUtc && point.AtUtc < untilUtc)
-                                samples[point.AtUtc] = point;
+                            string line;
+                            while ((line = reader.ReadLine()) != null)
+                            {
+                                if (line.Length == 0) continue;
+                                QuotaHistorySample point = ReadPoint(line);
+                                if (point != null && point.AtUtc >= fromUtc && point.AtUtc < untilUtc)
+                                    samples[point.AtUtc] = point;
+                            }
                         }
                     }
                     catch (IOException) { }

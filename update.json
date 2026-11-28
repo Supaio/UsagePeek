@@ -1,6 +1,6 @@
 {
-  "version": "3.1.1",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v3.1.1/downloads/UsagePeek.exe",
-  "sha256": "0E1592B70F79A1108F01CC89454D35DA096AD4E7E9875D7905B1EE4E5740D4CB",
-  "notes": "- 优化窗口弹出、面板切换、额度圆环和用量图表的过渡动画，提升界面流畅度。\n- 改进 Antigravity 页面后台刷新，快速切换来源、隐藏窗口或重新打开时更稳定。\n- 桌宠气泡依次显示 Codex、AGY·Gemini、AGY·CG 和总 TPS。"
+  "version": "3.2.0",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v3.2.0/downloads/UsagePeek.exe",
+  "sha256": "E73CFDD60AD4BCE2A7110FBC86C83494D952EAAC6105FD135F686CF8504D8CD8",
+  "notes": "- Claude Code 新增独立用量页，支持本机去重账本、用量历史、模型占比、会话与子智能体排行、API 等价估值及美元／人民币切换。\n- 从 Claude Code 官方状态栏读取 5 小时和 7 天额度，显示重置倒计时、额度历史及可用的网关支出上限。\n- Codex、Antigravity 和 Claude Code 的 TPS 图显示最近 30 秒，支持每秒一格的 K 线、柱形和折线。\n- 修复 Antigravity TPS 误按历史时间戳过滤新输出的问题，并支持读取较大的本机用量记录。"
 }

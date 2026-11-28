@@ -27,14 +27,32 @@ namespace UsagePeek
 
     internal sealed class SourceQuotaSnapshot
     {
+        internal const string ClaudeCodeFiveHoursName = "5 小时";
+        internal const string ClaudeCodeWeeklyName = "7 天";
+
         public DateTime ObservedAtUtc { get; set; }
         public List<SourceQuotaWindow> Windows { get; set; }
         public string PlanType { get; set; }
         public DateTime? PlanObservedAtUtc { get; set; }
+        public ClaudeCodeSpendLimit ClaudeSpendLimit { get; set; }
 
         public SourceQuotaWindow FindWindow(string bucketId)
         {
             return Windows == null ? null : Windows.Find(window => window != null && window.Name == bucketId);
+        }
+
+        public UsageSnapshot GetClaudeCodeQuota()
+        {
+            UsageWindowSnapshot session = ToUsageWindow(FindWindow(ClaudeCodeFiveHoursName), 300);
+            UsageWindowSnapshot weekly = ToUsageWindow(FindWindow(ClaudeCodeWeeklyName), 10080);
+            return session == null && weekly == null ? null : new UsageSnapshot
+            {
+                ProviderId = "claude-code",
+                ProviderName = "Claude Code",
+                Primary = session,
+                Secondary = weekly,
+                FetchedAtUtc = ObservedAtUtc
+            };
         }
 
         public UsageSnapshot GetAntigravityGroup(AntigravityQuotaGroup group)
@@ -73,6 +91,14 @@ namespace UsagePeek
 
     internal enum AntigravityQuotaGroup { Gemini, ClaudeGpt }
 
+    internal sealed class ClaudeCodeSpendLimit
+    {
+        public decimal? UsedPercent { get; set; }
+        public decimal? UsedUsd { get; set; }
+        public decimal? LimitUsd { get; set; }
+        public DateTime? ResetsAtUtc { get; set; }
+    }
+
     internal sealed class AntigravityCreditsSnapshot
     {
         public decimal RemainingCredits { get; set; }
@@ -97,6 +123,9 @@ namespace UsagePeek
             () => new QuotaHistory(AntigravityHistoryDirectory(AntigravityQuotaGroup.Gemini)));
         private static readonly Lazy<QuotaHistory> ClaudeGptHistory = new Lazy<QuotaHistory>(
             () => new QuotaHistory(AntigravityHistoryDirectory(AntigravityQuotaGroup.ClaudeGpt)));
+        private static readonly Lazy<QuotaHistory> ClaudeCodeHistory = new Lazy<QuotaHistory>(
+            () => new QuotaHistory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "UsagePeek", "claude-code-quota-history")));
         private static volatile AntigravityCreditsSnapshot antigravityCredits;
 
         public static bool TryRun(string[] arguments)
@@ -133,9 +162,30 @@ namespace UsagePeek
                 Windows = new List<SourceQuotaWindow>()
             };
             IDictionary<string, object> limits = AdditionalUsageReader.ReadObject(data, "rate_limits");
-            AddClaudeWindow(snapshot.Windows, limits, "five_hour", "5 小时");
-            AddClaudeWindow(snapshot.Windows, limits, "seven_day", "7 天");
+            AddClaudeWindow(snapshot, limits, "five_hour", SourceQuotaSnapshot.ClaudeCodeFiveHoursName);
+            AddClaudeWindow(snapshot, limits, "seven_day", SourceQuotaSnapshot.ClaudeCodeWeeklyName);
+            snapshot.ClaudeSpendLimit = ReadClaudeCodeSpendLimit(limits, observedAt);
             return snapshot;
+        }
+
+        private static ClaudeCodeSpendLimit ReadClaudeCodeSpendLimit(IDictionary<string, object> limits, DateTime observedAt)
+        {
+            var spend = AdditionalUsageReader.ReadObject(limits, "spend_limit");
+            decimal? percent = AdditionalUsageReader.ReadNumber(spend, "used_percentage");
+            decimal? used = AdditionalUsageReader.ReadNumber(spend, "used_usd");
+            decimal? limit = AdditionalUsageReader.ReadNumber(spend, "limit_usd");
+            DateTime? reset = ReadClaudeReset(spend);
+            if (reset <= observedAt) return null;
+            if (percent < 0 || percent > 100) percent = null;
+            if (used < 0) used = null;
+            if (limit <= 0) limit = null;
+            return !percent.HasValue && !used.HasValue && !limit.HasValue ? null : new ClaudeCodeSpendLimit
+            {
+                UsedPercent = percent,
+                UsedUsd = used,
+                LimitUsd = limit,
+                ResetsAtUtc = reset
+            };
         }
 
         private static string FormatAntigravityPlan(string value)
@@ -159,16 +209,22 @@ namespace UsagePeek
             }
         }
 
-        private static void AddClaudeWindow(List<SourceQuotaWindow> windows,
+        private static void AddClaudeWindow(SourceQuotaSnapshot snapshot,
             IDictionary<string, object> limits, string key, string title)
         {
             IDictionary<string, object> limit = AdditionalUsageReader.ReadObject(limits, key);
             decimal? used = AdditionalUsageReader.ReadNumber(limit, "used_percentage");
             if (used == null || used < 0 || used > 100) return;
+            DateTime? reset = ReadClaudeReset(limit);
+            if (reset <= snapshot.ObservedAtUtc) return;
+            snapshot.Windows.Add(new SourceQuotaWindow { Name = title, RemainingPercent = 100 - used, ResetsAtUtc = reset });
+        }
+
+        private static DateTime? ReadClaudeReset(IDictionary<string, object> limit)
+        {
             decimal? unixSeconds = AdditionalUsageReader.ReadNumber(limit, "resets_at");
-            DateTime? reset = unixSeconds > 0 && unixSeconds <= long.MaxValue
+            return unixSeconds > 0 && unixSeconds <= long.MaxValue
                 ? AdditionalUsageReader.FromUnixSeconds((long)unixSeconds.Value) : null;
-            windows.Add(new SourceQuotaWindow { Name = title, RemainingPercent = 100 - used, ResetsAtUtc = reset });
         }
 
         internal static SourceQuotaSnapshot ParseAntigravityDesktop(string status, string quotas, DateTime observedAt)
@@ -278,6 +334,8 @@ namespace UsagePeek
                     if (stream.Length > MaximumPayloadLength) return null;
                     SourceQuotaSnapshot snapshot = CreateSerializer().Deserialize<SourceQuotaSnapshot>(reader.ReadToEnd());
                     if (snapshot == null || snapshot.Windows == null) return null;
+                    if (source == AdditionalUsageSource.ClaudeCode &&
+                        snapshot.Windows.Count == 0 && snapshot.ClaudeSpendLimit == null) return null;
                     return snapshot.ObservedAtUtc != default(DateTime) ||
                         (source == AdditionalUsageSource.Antigravity && snapshot.PlanObservedAtUtc.HasValue && snapshot.PlanType != null)
                         ? snapshot : null;
@@ -377,6 +435,11 @@ namespace UsagePeek
             return (group == AntigravityQuotaGroup.Gemini ? GeminiHistory : ClaudeGptHistory).Value.Read(fromUtc, untilUtc);
         }
 
+        public static List<QuotaHistorySample> ReadClaudeCodeHistory(DateTime fromUtc, DateTime untilUtc)
+        {
+            return ClaudeCodeHistory.Value.Read(fromUtc, untilUtc);
+        }
+
         private static string AntigravityHistoryDirectory(AntigravityQuotaGroup group)
         {
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -404,7 +467,7 @@ namespace UsagePeek
                         snapshot = MergeAntigravitySnapshot(previous, snapshot);
                         if (snapshot == null) return;
                     }
-                    else if (previous != null && previous.ObservedAtUtc >= snapshot.ObservedAtUtc) return;
+                    else if (!ShouldStoreClaudeCodeQuota(previous, snapshot)) return;
                     File.WriteAllText(temporary, CreateSerializer().Serialize(snapshot), new UTF8Encoding(false));
                     try
                     {
@@ -421,6 +484,11 @@ namespace UsagePeek
                         RecordAntigravityHistory(GeminiHistory.Value, AntigravityQuotaGroup.Gemini, snapshot, previous);
                         RecordAntigravityHistory(ClaudeGptHistory.Value, AntigravityQuotaGroup.ClaudeGpt, snapshot, previous);
                     }
+                    else if (source == AdditionalUsageSource.ClaudeCode)
+                    {
+                        RecordQuotaHistory(ClaudeCodeHistory.Value, snapshot.GetClaudeCodeQuota(),
+                            previous == null ? null : previous.GetClaudeCodeQuota());
+                    }
                 }
                 finally
                 {
@@ -430,6 +498,13 @@ namespace UsagePeek
                     gate.ReleaseMutex();
                 }
             }
+        }
+
+        internal static bool ShouldStoreClaudeCodeQuota(SourceQuotaSnapshot previous, SourceQuotaSnapshot current)
+        {
+            // The status line omits limits before the session's first API response.
+            return current != null && (current.Windows.Count > 0 || current.ClaudeSpendLimit != null) &&
+                (previous == null || previous.ObservedAtUtc < current.ObservedAtUtc);
         }
 
         internal static SourceQuotaSnapshot MergeAntigravitySnapshot(SourceQuotaSnapshot previous, SourceQuotaSnapshot current)
@@ -452,8 +527,12 @@ namespace UsagePeek
         private static void RecordAntigravityHistory(QuotaHistory history, AntigravityQuotaGroup group,
             SourceQuotaSnapshot current, SourceQuotaSnapshot previous)
         {
-            UsageSnapshot sample = current.GetAntigravityGroup(group);
-            UsageSnapshot prior = previous == null ? null : previous.GetAntigravityGroup(group);
+            RecordQuotaHistory(history, current.GetAntigravityGroup(group),
+                previous == null ? null : previous.GetAntigravityGroup(group));
+        }
+
+        private static void RecordQuotaHistory(QuotaHistory history, UsageSnapshot sample, UsageSnapshot prior)
+        {
             if (sample == null || (prior != null &&
                 sample.FetchedAtUtc.Ticks / TimeSpan.TicksPerMinute == prior.FetchedAtUtc.Ticks / TimeSpan.TicksPerMinute &&
                 SameQuotaWindow(sample.Primary, prior.Primary) && SameQuotaWindow(sample.Secondary, prior.Secondary))) return;

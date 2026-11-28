@@ -68,7 +68,9 @@ namespace UsagePeek
             subtitleLabel.Location = new Point(74, 47);
             subtitleLabel.Text = snapshot != null && snapshot.ProviderId == "antigravity"
                 ? "Antigravity 本机累计 · 按 Token 分组"
-                : "本机累计 · 按 Token 分组";
+                : snapshot != null && snapshot.ProviderId == "claude-code"
+                    ? "Claude Code 本机累计 · 按 Token 分组"
+                    : "本机累计 · 按 Token 分组";
 
             GlyphButtonControl closeButton = new GlyphButtonControl("×", false);
             closeButton.VisualStyle = GlyphButtonStyle.Ghost;

@@ -295,9 +295,11 @@ internal static class RenderQa
         }
 
         if (string.Equals(mode, "history", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(mode, "antigravity-history", StringComparison.OrdinalIgnoreCase))
+            string.Equals(mode, "antigravity-history", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mode, "claude-code-history", StringComparison.OrdinalIgnoreCase))
         {
             bool agHistory = string.Equals(mode, "antigravity-history", StringComparison.OrdinalIgnoreCase);
+            bool ccHistory = string.Equals(mode, "claude-code-history", StringComparison.OrdinalIgnoreCase);
             Dictionary<DateTime, LocalUsageDay> days = new Dictionary<DateTime, LocalUsageDay>();
             for (int index = 0; index < sampleDays.Length; index++)
             {
@@ -307,6 +309,15 @@ internal static class RenderQa
                 {
                     day.Add("gemini-3-pro", LocalUsageCategory.Unknown, sampleDays[index].Value * 3 / 5);
                     day.Add("claude-sonnet-4-6", LocalUsageCategory.Unknown, sampleDays[index].Value * 2 / 5);
+                }
+                else if (ccHistory)
+                {
+                    DateTime at = DateTime.UtcNow.AddDays(index - 6);
+                    LocalConversationUsage conv = day.Add("claude-opus-4-6", LocalUsageCategory.Conversation,
+                        sampleDays[index].Value * 3 / 5, "cc-main", "Claude Code 重构与联调", at, 18.40m);
+                    day.Add("claude-sonnet-4-6", LocalUsageCategory.Subagent,
+                        sampleDays[index].Value * 2 / 5, "cc-main", "Claude Code 重构与联调", at.AddMinutes(10), 6.20m);
+                    conv.AddSubagent("cc-sub-1", "Explore Subagent", sampleDays[index].Value * 2 / 5);
                 }
                 else
                 {
@@ -322,6 +333,18 @@ internal static class RenderQa
                     history.SetSource(UsageSource.Antigravity, AntigravityQuotaGroup.Gemini);
                     history.SetHistory(days, CreateMarketHistory(DateTime.UtcNow));
                     history.SetUsage(new UsageSnapshot { ProviderId = "antigravity", LocalTokenUsage = snapshot.LocalTokenUsage });
+                }
+                else if (ccHistory)
+                {
+                    history.SetSource(UsageSource.ClaudeCode);
+                    history.SetHistory(days, CreateMarketHistory(DateTime.UtcNow));
+                    history.SetUsage(new UsageSnapshot
+                    {
+                        ProviderId = "claude-code",
+                        ProviderName = "Claude Code",
+                        PlanType = "Max",
+                        LocalTokenUsage = snapshot.LocalTokenUsage
+                    });
                 }
                 else
                 {
@@ -466,8 +489,153 @@ internal static class RenderQa
                     AdditionalUsagePanel panel = FindByType<AdditionalUsagePanel>(form, null);
                     panel.SelectAgChartPeriod(UsageChartPeriod.WeeklyQuota);
                 }
+                else if (string.Equals(mode, "antigravity-tps", StringComparison.OrdinalIgnoreCase))
+                {
+                    DateTime end = new DateTime(nowUtc.Ticks - nowUtc.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+                    double?[] agRates =
+                    {
+                        0, 0, 12, 24, 38, 29, 15, 6, 0, 0,
+                        null, null, 8, 19, 31, 44, 36, 22, 14, 0,
+                        0, 10, 26, 18, 0, 0, 18, 42, 7, 0
+                    };
+                    for (int index = 0; index < agRates.Length; index++)
+                        form.SetAntigravityLiveTps(end.AddSeconds(index - agRates.Length + 1), agRates[index]);
+                }
             }
-            if (string.Equals(mode, "claude-code", StringComparison.OrdinalIgnoreCase)) form.ShowSource(UsageSource.ClaudeCode);
+            if (mode.StartsWith("claude-code", StringComparison.OrdinalIgnoreCase))
+            {
+                form.ShowSource(UsageSource.ClaudeCode);
+                DateTime nowUtc = DateTime.UtcNow;
+                DateTime today = DateTime.Today;
+                if (string.Equals(mode, "claude-code-empty", StringComparison.OrdinalIgnoreCase))
+                {
+                    form.SetClaudeCodePreviewForTesting(null, new AdditionalUsageTotals(), new List<QuotaHistorySample>(), nowUtc, null);
+                }
+                else if (string.Equals(mode, "claude-code-partial", StringComparison.OrdinalIgnoreCase))
+                {
+                    SourceQuotaSnapshot partialQuota = new SourceQuotaSnapshot
+                    {
+                        ObservedAtUtc = nowUtc.AddMinutes(-12),
+                        Windows = new List<SourceQuotaWindow>
+                        {
+                            new SourceQuotaWindow
+                            {
+                                Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                                RemainingPercent = 18m,
+                                ResetsAtUtc = nowUtc.AddSeconds(-40)
+                            }
+                        }
+                    };
+                    AdditionalUsageTotals partialTotals = new AdditionalUsageTotals();
+                    Dictionary<DateTime, LocalUsageDay> partialDaily = new Dictionary<DateTime, LocalUsageDay>();
+                    LocalUsageDay pDay = new LocalUsageDay();
+                    pDay.Add("claude-sonnet-4-6", LocalUsageCategory.Conversation, 5200000);
+                    pDay.Add("claude-experimental-preview", LocalUsageCategory.Subagent, 3200000);
+                    partialDaily[today] = pDay;
+                    partialTotals.SetLocalUsage(new LocalTokenUsageSnapshot
+                    {
+                        FirstSeenAtUtc = nowUtc.AddDays(-14),
+                        Today = PartialPeriod(8400000, 5200000, 7.25m),
+                        Yesterday = Period(4100000, 3.40m),
+                        Last30Days = PartialPeriod(64000000, 48000000, 52.80m),
+                        Lifetime = PartialPeriod(64000000, 48000000, 52.80m),
+                        DailyHistory = partialDaily,
+                        ModelUsage = new List<ModelTokenUsageSnapshot>
+                        {
+                            Model("claude-sonnet-4-6", 48000000, 75.0d),
+                            Model("claude-experimental-preview", 16000000, 25.0d, false)
+                        }
+                    }, today);
+                    form.SetClaudeCodePreviewForTesting(partialQuota, partialTotals, CreateMarketHistory(nowUtc), nowUtc, null);
+                    DateTime end = new DateTime(nowUtc.Ticks - nowUtc.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+                    double?[] rates = { 0, 12, 26, null, null, 0, 18, 42, 7, 0 };
+                    for (int index = 0; index < rates.Length; index++)
+                        form.SetClaudeCodeLiveTps(end.AddSeconds(index - rates.Length + 1), rates[index]);
+                }
+                else
+                {
+                    SourceQuotaSnapshot ccQuota = new SourceQuotaSnapshot
+                    {
+                        ObservedAtUtc = nowUtc.AddSeconds(-15),
+                        PlanType = "Max",
+                        Windows = new List<SourceQuotaWindow>
+                        {
+                            new SourceQuotaWindow
+                            {
+                                Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                                RemainingPercent = 62m,
+                                ResetsAtUtc = nowUtc.AddHours(2).AddMinutes(18)
+                            },
+                            new SourceQuotaWindow
+                            {
+                                Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName,
+                                RemainingPercent = 41m,
+                                ResetsAtUtc = nowUtc.AddDays(4).AddHours(6)
+                            }
+                        },
+                        ClaudeSpendLimit = new ClaudeCodeSpendLimit
+                        {
+                            UsedPercent = 37m,
+                            UsedUsd = 18.50m,
+                            LimitUsd = 50.00m,
+                            ResetsAtUtc = nowUtc.AddDays(2).AddHours(3)
+                        }
+                    };
+                    AdditionalUsageTotals ccTotals = new AdditionalUsageTotals();
+                    long[] ccDays = { 6400000, 14200000, 5100000, 19800000, 9200000, 7400000, 15200000 };
+                    Dictionary<DateTime, LocalUsageDay> ccDaily = new Dictionary<DateTime, LocalUsageDay>();
+                    for (int index = 0; index < ccDays.Length; index++)
+                    {
+                        LocalUsageDay day = new LocalUsageDay();
+                        day.Add("claude-opus-4-6", LocalUsageCategory.Conversation, ccDays[index] * 3 / 5);
+                        day.Add("claude-sonnet-4-6", LocalUsageCategory.Subagent, ccDays[index] * 2 / 5);
+                        ccDaily[today.AddDays(index - 6)] = day;
+                    }
+                    ccTotals.SetLocalUsage(new LocalTokenUsageSnapshot
+                    {
+                        FirstSeenAtUtc = nowUtc.AddMonths(-2),
+                        Today = PartialPeriod(15200000, 13400000, 18.90m),
+                        Yesterday = Period(7400000, 6.40m),
+                        Last30Days = PartialPeriod(148000000, 139200000, 168.40m),
+                        Lifetime = PartialPeriod(312000000, 298400000, 342.85m),
+                        DailyHistory = ccDaily,
+                        ModelUsage = new List<ModelTokenUsageSnapshot>
+                        {
+                            Model("claude-opus-4-6", 198000000, 63.5d),
+                            Model("claude-sonnet-4-6", 100400000, 32.2d),
+                            Model("claude-preview-unpriced", 13600000, 4.3d, false)
+                        }
+                    }, today);
+                    UsageSnapshot ccAccount = new UsageSnapshot
+                    {
+                        PlanType = "Max",
+                        HasCredits = true,
+                        CreditBalance = 25.00m,
+                        RateLimitResetCreditsAvailable = 1,
+                        ResetCredits = new List<RateLimitResetCreditSnapshot>
+                        {
+                            new RateLimitResetCreditSnapshot { ExpiresAtUtc = nowUtc.AddDays(12) }
+                        }
+                    };
+                    form.SetClaudeCodePreviewForTesting(ccQuota, ccTotals, CreateMarketHistory(nowUtc), nowUtc, ccAccount);
+                    if (string.Equals(mode, "claude-code-ledger", StringComparison.OrdinalIgnoreCase))
+                    {
+                        FindByType<GlyphButtonControl>(form, "累计与估值").PerformClick();
+                    }
+                    else
+                    {
+                        DateTime end = new DateTime(nowUtc.Ticks - nowUtc.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+                        double?[] ccRates =
+                        {
+                            0, 0, 14, 28, 36, 22, 9, 0, 0, null,
+                            null, 12, 26, 44, 38, 25, 16, 8, 0, 0,
+                            6, 19, 33, 21, 10, 0, 18, 42, 7, 0
+                        };
+                        for (int index = 0; index < ccRates.Length; index++)
+                            form.SetClaudeCodeLiveTps(end.AddSeconds(index - ccRates.Length + 1), ccRates[index]);
+                    }
+                }
+            }
             if (string.Equals(mode, "ustc", StringComparison.OrdinalIgnoreCase)) form.ShowSource(UsageSource.UstcDeepSeek);
             if (!liveChart) FindByType<GlyphButtonControl>(form, "Token").PerformClick();
             else if (!string.Equals(mode, "live-idle", StringComparison.OrdinalIgnoreCase))
@@ -475,22 +643,12 @@ internal static class RenderQa
                 DateTime end = DateTime.UtcNow;
                 if (mode == "live-bars") FindByType<GlyphButtonControl>(form, "柱形").PerformClick();
                 else if (mode == "live-line") FindByType<GlyphButtonControl>(form, "折线").PerformClick();
-                const long bucketTicks = 5 * TimeSpan.TicksPerSecond;
-                end = new DateTime(end.Ticks - end.Ticks % bucketTicks, DateTimeKind.Utc).AddSeconds(4);
+                end = new DateTime(end.Ticks - end.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
                 double?[] rates =
                 {
-                    18, 28, 15, 38, 30,
-                    30, 44, 26, 18, 23,
-                    23, 27, 35, 17, 30,
-                    0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0,
-                    null, null, null, null, null,
-                    12, 22, 43, 18, 36,
-                    36, 54, 27, 32, 41,
-                    41, 48, 22, 27, 32,
-                    32, 26, 13, 15, 13,
-                    18, 26, 9, 21, 23,
-                    23, 30, 15, 48, 37
+                    0, 0, 14, 28, 36, 22, 9, 0, 0, null,
+                    null, 12, 26, 44, 38, 25, 16, 8, 0, 0,
+                    6, 19, 33, 21, 10, 0, 18, 42, 7, 0
                 };
                 for (int index = 0; index < rates.Length; index++)
                     form.SetLiveTps(end.AddSeconds(index - rates.Length + 1), rates[index]);

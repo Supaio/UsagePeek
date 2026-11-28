@@ -41,6 +41,7 @@ $output = Join-Path $outputDirectory 'AdditionalUsageQa.exe'
     (Join-Path $root 'AdditionalUsageReader.cs') `
     (Join-Path $root 'AntigravityUsageDatabase.cs') `
     (Join-Path $root 'AntigravityTpsMonitor.cs') `
+    (Join-Path $root 'ClaudeCodeTpsMonitor.cs') `
     (Join-Path $root 'CodexTpsMonitor.cs') `
     (Join-Path $root 'CodexResponseParser.cs') `
     (Join-Path $root 'SourceQuotaStatusLine.cs') `

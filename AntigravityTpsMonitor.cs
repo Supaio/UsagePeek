@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Threading;
 
 namespace UsagePeek
 {
@@ -56,7 +55,7 @@ namespace UsagePeek
                     {
                         var records = new List<AntigravityGeneration>();
                         bool reachedEnd;
-                        bool complete = AntigravityUsageDatabase.Read(candidate.Path, CancellationToken.None,
+                        bool complete = AntigravityUsageDatabase.ReadRecentOutput(candidate.Path,
                             records.Add, RecentGenerations, out reachedEnd);
                         if (complete || records.Count > 0)
                         {
@@ -88,7 +87,6 @@ namespace UsagePeek
                 double added = 0;
                 foreach (KeyValuePair<string, AntigravityGeneration> row in CollectGenerations(latest.Values))
                 {
-                    if (row.Value.AtUtc < nowUtc - ActiveDatabaseAge || row.Value.AtUtc > nowUtc) continue;
                     AntigravityGeneration old;
                     if (before.TryGetValue(row.Key, out old))
                         added += Math.Max(0L, row.Value.OutputTokens - old.OutputTokens);
@@ -97,7 +95,8 @@ namespace UsagePeek
                         long lastIndex;
                         string conversation = row.Key.Substring(0, row.Key.LastIndexOf(':'));
                         bool appended = previousIndices.TryGetValue(conversation, out lastIndex) && row.Value.Index > lastIndex;
-                        if (appended || row.Value.AtUtc >= nowUtc - SampleWindow) added += row.Value.OutputTokens;
+                        bool recentlyDated = row.Value.AtUtc >= nowUtc - SampleWindow && row.Value.AtUtc <= nowUtc;
+                        if (appended || recentlyDated) added += row.Value.OutputTokens;
                     }
                 }
                 if (added > 0) output.Enqueue(new OutputSample { AtUtc = nowUtc, Tokens = added });

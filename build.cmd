@@ -50,7 +50,7 @@ if not "%~1"=="" set "OUTPUT=%~1"
   /out:"%OUTPUT%" ^
   Program.cs UsageModels.cs IUsageProvider.cs CodexResponseParser.cs ^
   CodexExecutableLocator.cs CodexUsageProvider.cs CodexTpsMonitor.cs LocalUsageScanner.cs OpenAiModelPrices.cs AntigravityModelPrices.cs UsageCache.cs DisplayFormatting.cs ^
-  AdditionalUsageReader.cs AntigravityUsageDatabase.cs AntigravityTpsMonitor.cs AntigravityDesktopStatus.cs SourceQuotaStatusLine.cs AdditionalUsagePanel.cs UsageSourceButton.cs ^
+  AdditionalUsageReader.cs AntigravityUsageDatabase.cs AntigravityTpsMonitor.cs ClaudeCodeTpsMonitor.cs AntigravityDesktopStatus.cs SourceQuotaStatusLine.cs AdditionalUsagePanel.cs UsageSourceButton.cs ^
   ExchangeRateService.cs StartupManager.cs ExecutableIntegrity.cs UpdateService.cs ^
   DisplayModeSettings.cs DiagnosticsSnapshot.cs SettingsForm.cs ^
   PetRigAnimation.cs PetGifAnimation.cs AnimationFrameClock.cs LayeredPetSurface.cs ^

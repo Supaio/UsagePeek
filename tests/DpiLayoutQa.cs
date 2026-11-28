@@ -30,6 +30,7 @@ internal static class DpiLayoutQa
         VerifyConversationRankingForm();
         VerifyUsageBreakdowns();
         VerifyUsageSourceSidebar();
+        VerifyClaudeCodeFirstClass();
         VerifyAboutForm();
         VerifySettingsForm();
         VerifyPetSizeDialog();
@@ -259,27 +260,30 @@ internal static class DpiLayoutQa
             chart.SetPeriod(UsageChartPeriod.LiveTps);
             DateTime at = DateTime.UtcNow;
             AssertEqual("等待测速", chart.AccessibilityObject.Value, "live chart starts without fabricated samples");
-            AssertEqual(true, chart.AccessibleDescription.Contains("近 60 秒"), "the rolling chart exposes the one-minute window");
-            chart.AddLiveTps(at, 18);
-            chart.AddLiveTps(at.AddSeconds(1), 42);
+            AssertEqual(true, chart.AccessibleDescription.Contains("近 30 秒") &&
+                chart.AccessibleDescription.Contains("近 5 秒输出均速"),
+                "the rolling chart exposes the thirty-second window and 5-second rolling speed scope");
+            chart.AddLiveTps(at, 0);
+            chart.AddLiveTps(at.AddSeconds(1), 18);
+            chart.AddLiveTps(at.AddSeconds(2), 42);
             AssertEqual(true, chart.AccessibilityObject.Value.Contains("42 TPS"), "a faster sample moves the latest quote up");
-            chart.AddLiveTps(at.AddSeconds(2), 7);
+            chart.AddLiveTps(at.AddSeconds(3), 7);
             AssertEqual(true, chart.AccessibilityObject.Value.Contains("7 TPS"), "a slower sample moves the latest quote down");
-            chart.AddLiveTps(at.AddSeconds(3), 0);
+            chart.AddLiveTps(at.AddSeconds(4), 0);
             AssertEqual(true, chart.AccessibilityObject.Value.Contains("0 TPS"), "idle speed returns to zero");
-            chart.AddLiveTps(at.AddSeconds(4), null);
+            chart.AddLiveTps(at.AddSeconds(5), null);
             AssertEqual(true, chart.AccessibilityObject.Value.Contains("暂无采样"), "unreadable data is distinct from idle");
             MethodInfo key = typeof(UsageActivityControl).GetMethod("OnKeyDown", BindingFlags.Instance | BindingFlags.NonPublic);
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.End) });
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
             AssertEqual(true, chart.AccessibilityObject.Value.Contains("0 TPS"), "historical zero remains inspectable");
-            chart.AddLiveTps(at.AddSeconds(63), 21);
+            chart.AddLiveTps(at.AddSeconds(34), 21);
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.End) });
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("0 TPS"), "the sample exactly 60 seconds old remains in the chart");
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("0 TPS"), "the sample exactly 30 seconds old remains in the chart");
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("21 TPS"), "samples older than 60 seconds are no longer inspectable");
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("21 TPS"), "samples older than 30 seconds are removed from the chart");
         }
     }
 
@@ -295,49 +299,96 @@ internal static class DpiLayoutQa
             GlyphButtonControl line = FindControl<GlyphButtonControl>(form, "折线");
             AssertEqual(true, candles.Selected && candles.Visible && bars.Visible && line.Visible,
                 "the live chart opens in candle mode with all three styles available");
+            AssertEqual(true, FindControl<GlyphButtonControl>(form, "TPS").AccessibleDescription.Contains("近 30 秒") &&
+                candles.AccessibleDescription.Contains("每秒一根 K 线") &&
+                bars.AccessibleDescription.Contains("每秒一根柱形"),
+                "Codex chart hints match the 30-second 1-second-candle specification");
 
             MethodInfo key = typeof(UsageActivityControl).GetMethod("OnKeyDown", BindingFlags.Instance | BindingFlags.NonPublic);
             DateTime now = DateTime.UtcNow;
-            long fiveSeconds = TimeSpan.FromSeconds(5).Ticks;
-            DateTime start = new DateTime(now.Ticks - now.Ticks % fiveSeconds, DateTimeKind.Utc);
-            form.SetLiveTps(start, 18);
-            form.SetLiveTps(start.AddSeconds(1), 42);
-            form.SetLiveTps(start.AddSeconds(2), null);
-            form.SetLiveTps(start.AddSeconds(3), 0);
-            form.SetLiveTps(start.AddSeconds(4), 8);
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 18  高 42  低 0  收 8"),
-                "candles derive open, high, low and close from observed values including zero");
+            DateTime start = new DateTime(now.Ticks - now.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+            // Acceptance sequence: 0 -> 18 -> 42 -> 7 -> 0
+            form.SetLiveTps(start, 0);
+            form.SetLiveTps(start.AddSeconds(1), 18);
+            form.SetLiveTps(start.AddSeconds(2), 42);
+            form.SetLiveTps(start.AddSeconds(3), 7);
+            form.SetLiveTps(start.AddSeconds(4), 0);
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 7  高 7  低 0  收 0"),
+                "final candle in 0->18->42->7->0 opens at previous second close (7) and closes at 0");
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.End) });
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 42  高 42  低 7  收 7"),
+                "falling candle in 0->18->42->7->0 captures 42->7 drop");
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 18  高 42  低 18  收 42"),
+                "rising candle in 0->18->42->7->0 captures 18->42 climb");
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 0  高 18  低 0  收 18"),
+                "first rising candle opens at previous zero close and climbs to 18");
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 0  高 0  低 0  收 0"),
+                "initial zero candle records open=0 and close=0");
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Home) });
+
             using (Bitmap frame = new Bitmap(chart.Width, chart.Height))
             {
                 chart.DrawToBitmap(frame, chart.ClientRectangle);
                 RectangleF plot = (RectangleF)typeof(UsageActivityControl).GetMethod("PlotBounds",
                     BindingFlags.Instance | BindingFlags.NonPublic).Invoke(chart, null);
-                int x = (int)Math.Round((plot.Right - plot.Width * 2 / 60) * form.DpiScaleFactor);
-                int upperWick = (int)Math.Round((plot.Bottom - plot.Height * 30 / 60) * form.DpiScaleFactor);
-                int lowerWick = (int)Math.Round((plot.Bottom - plot.Height * 4 / 60) * form.DpiScaleFactor);
-                AssertEqual(UiColors.Danger.ToArgb(), frame.GetPixel(x, upperWick).ToArgb(),
-                    "a falling candle paints its high above the body");
-                AssertEqual(UiColors.Danger.ToArgb(), frame.GetPixel(x, lowerWick).ToArgb(),
-                    "a falling candle paints its low below the body");
+                int xRise1 = (int)Math.Round((plot.Right - plot.Width * 3 / 30) * form.DpiScaleFactor);
+                int yRise1 = (int)Math.Round((plot.Bottom - plot.Height * 9 / 60) * form.DpiScaleFactor);
+                int xRise2 = (int)Math.Round((plot.Right - plot.Width * 2 / 30) * form.DpiScaleFactor);
+                int yRise2 = (int)Math.Round((plot.Bottom - plot.Height * 30 / 60) * form.DpiScaleFactor);
+                int xFall1 = (int)Math.Round((plot.Right - plot.Width * 1 / 30) * form.DpiScaleFactor);
+                int yFall1 = (int)Math.Round((plot.Bottom - plot.Height * 24 / 60) * form.DpiScaleFactor);
+                int xZero = (int)Math.Round((plot.Right - plot.Width * 4 / 30) * form.DpiScaleFactor);
+                int yZero = (int)Math.Round(plot.Bottom * form.DpiScaleFactor);
+                AssertEqual(UiColors.Success.ToArgb(), frame.GetPixel(xRise1, yRise1).ToArgb(),
+                    "0->18 candle renders a green rising body");
+                AssertEqual(UiColors.Success.ToArgb(), frame.GetPixel(xRise2, yRise2).ToArgb(),
+                    "18->42 candle renders a green rising body");
+                AssertEqual(UiColors.Danger.ToArgb(), frame.GetPixel(xFall1, yFall1).ToArgb(),
+                    "42->7 candle renders a red falling body");
+                AssertEqual(UiColors.Muted.ToArgb(), frame.GetPixel(xZero, yZero).ToArgb(),
+                    "0->0 candle renders a muted dash on the zero axis");
             }
 
+            // Intra-second multiple samples compute high/low across open and all in-second readings.
+            form.SetLiveTps(start.AddSeconds(5), 25);
+            form.SetLiveTps(start.AddSeconds(5).AddMilliseconds(300), 40);
+            form.SetLiveTps(start.AddSeconds(5).AddMilliseconds(700), 12);
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 0  高 40  低 0  收 12"),
+                "intra-second samples compute high and low across open and observed samples");
+
             bars.PerformClick();
-            AssertEqual(true, bars.Selected && !candles.Selected && chart.AccessibilityObject.Value.Contains("均值 17 TPS"),
-                "bars average available samples and include recorded zero");
-            form.SetLiveTps(start.AddSeconds(5), 0);
+            AssertEqual(true, bars.Selected && !candles.Selected && chart.AccessibilityObject.Value.Contains("25.7 TPS"),
+                "bars display each 1-second reading (or average of intra-second readings)");
             form.SetLiveTps(start.AddSeconds(6), 0);
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("均值 0 TPS"),
-                "an all-zero bucket is present rather than missing");
-            form.SetLiveTps(start.AddSeconds(10), null);
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("暂无采样"), "an unobserved bucket stays empty");
-            form.SetLiveTps(start.AddSeconds(16), 30);
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("0 TPS"),
+                "a zero-speed second stays present on the bar chart");
+            form.SetLiveTps(start.AddSeconds(7), null);
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("暂无采样"), "a missing second leaves a gap");
+            form.SetLiveTps(start.AddSeconds(8), 30);
+            candles.PerformClick();
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 30  高 30  低 30  收 30"),
+                "a candle after a missing second does not inherit the earlier non-adjacent close");
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.End) });
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("均值 0 TPS"),
-                "keyboard inspection skips missing buckets and reaches observed zero");
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 12  高 12  低 0  收 0"),
+                "keyboard inspection skips the missing second and reaches the prior zero second");
+
+            // Points older than 30 seconds age out of the view.
+            form.SetLiveTps(start.AddSeconds(37), 20);
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.End) });
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 30  高 30  低 30  收 30"),
+                "seconds within the 30-second window stay inspectable");
+            key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("开 20  高 20  低 20  收 20"),
+                "seconds older than 30 seconds are evicted from candle history");
 
             line.PerformClick();
-            AssertEqual(true, line.Selected && chart.AccessibilityObject.Value.Contains("30 TPS"),
+            AssertEqual(true, line.Selected && chart.AccessibilityObject.Value.Contains("20 TPS"),
                 "the same live data is available in the per-second line");
             FindControl<GlyphButtonControl>(form, "Token").PerformClick();
             AssertEqual(false, line.Visible || bars.Visible || candles.Visible,
@@ -364,10 +415,6 @@ internal static class DpiLayoutQa
                 float scale = dpi / 96f;
                 AssertEqual(new Size(Scale(38, scale), Scale(30, scale)), ustc.Size,
                     "sidebar hit targets scale at DPI " + dpi);
-                ListBox quota = FindControl<ListBox>(form);
-                AssertEqual("订阅额度与重置时间", quota.AccessibleName, "quota list has an accessible label");
-                AssertEqual(new Size(Scale(392, scale), Scale(66, scale)), quota.Size,
-                    "quota list remains scrollable at DPI " + dpi);
             }
 
             form.ApplyDpiForTesting(96);
@@ -411,8 +458,14 @@ internal static class DpiLayoutQa
             AssertEqual(false, planBadge.Visible,
                 "Antigravity hides the plan pill when PlanType is empty");
             List<AntigravityQuotaGroupCard> agGroups = AllControls(panel).OfType<AntigravityQuotaGroupCard>().ToList();
-            AssertEqual(true, form.IsAntigravityLiveChartVisible && FindControl<GlyphButtonControl>(panel, "TPS").Selected,
-                "Antigravity defaults to the live TPS chart just like Codex");
+            AssertEqual(true, form.IsAntigravityLiveChartVisible && FindControl<GlyphButtonControl>(panel, "TPS").Selected &&
+                FindControl<GlyphButtonControl>(panel, "TPS").AccessibleDescription.Contains("实时输出速度") &&
+                FindControl<GlyphButtonControl>(panel, "TPS").AccessibleDescription.Contains("近 30 秒") &&
+                FindControl<GlyphButtonControl>(panel, "K 线").AccessibleDescription.Contains("每秒一根 K 线") &&
+                FindControl<GlyphButtonControl>(panel, "柱形").AccessibleDescription.Contains("每秒一根柱形") &&
+                AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text == "实时输出速度 · TPS") &&
+                !AllControls(panel).OfType<Label>().Any(l => l.Text.Contains("本机输出估算")),
+                "Antigravity defaults to the live 30-second TPS chart with updated real-time speed labels");
             AssertEqual(2, agGroups.Count, "Antigravity renders both Gemini and Claude/GPT quota group cards");
             AssertEqual(true, agGroups[0].Visible && agGroups[1].Visible && agGroups[0].Right < agGroups[1].Left,
                 "Antigravity places the two model group ring cards side by side");
@@ -442,12 +495,14 @@ internal static class DpiLayoutQa
                 "the active source is marked selected for assistive technology");
 
             claude.PerformClick();
-            AssertEqual(true, claude.Selected && !antigravity.Selected && FindControl<Label>(form, "Claude Code").Visible,
-                "Claude Code replaces Antigravity and keeps one selected icon");
+            AssertEqual(true, claude.Selected && !antigravity.Selected && FindControl<Label>(form, "Claude Code").Visible &&
+                agTrendTab.Visible && agLedgerTab.Visible,
+                "Claude Code replaces Antigravity with first-class trend and ledger tabs");
             AssertEqual(true, AllControls(panel).OfType<RoundedButton>().Any(b => b.Text == "复制连接设置" && b.Visible),
                 "Claude Code retains its copy-setup button");
             ustc.PerformClick();
-            AssertEqual(true, ustc.Selected && FindControl<Label>(panel, "待接入").Visible && !FindControl<ListBox>(panel).Visible,
+            AssertEqual(true, ustc.Selected && FindControl<Label>(panel, "待接入").Visible &&
+                !AllControls(panel).OfType<RoundedButton>().Any(b => b.Text == "复制连接设置" && b.Visible),
                 "the USTC tab shows its connection state without quota figures");
             codex.PerformClick();
             AssertEqual(true, codex.Selected && codexCard.Visible && !panel.Visible,
@@ -490,6 +545,363 @@ internal static class DpiLayoutQa
                     "Antigravity usage history exposes group switches, unknown category label, and hides Codex official breakdown link");
                 agHistory.Hide();
             }
+        }
+    }
+
+    private static void VerifyClaudeCodeFirstClass()
+    {
+        using (MainForm form = new MainForm())
+        {
+            form.ApplyDpiForTesting(96);
+            form.Opacity = 0d;
+            form.Show();
+
+            UsageSourceButton claudeButton = FindControl<UsageSourceButton>(form, "Claude Code");
+            AdditionalUsagePanel panel = FindControl<AdditionalUsagePanel>(form);
+            PillLabelControl planBadge = FindControl<PillLabelControl>(form);
+            GlyphButtonControl trendTab = FindControl<GlyphButtonControl>(form, "用量走势");
+            GlyphButtonControl ledgerTab = FindControl<GlyphButtonControl>(form, "累计与估值");
+
+            claudeButton.PerformClick();
+            DateTime nowUtc = DateTime.UtcNow;
+            DateTime today = DateTime.Today;
+
+            // --- Scenario 1: Complete records (5h + 7d quotas, spend limit, local usage, models, optional account fields) ---
+            SourceQuotaSnapshot fullQuota = new SourceQuotaSnapshot
+            {
+                ObservedAtUtc = nowUtc.AddSeconds(-15),
+                PlanType = "Max",
+                Windows = new List<SourceQuotaWindow>
+                {
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                        RemainingPercent = 62m,
+                        ResetsAtUtc = nowUtc.AddHours(2).AddMinutes(15)
+                    },
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName,
+                        RemainingPercent = 41m,
+                        ResetsAtUtc = nowUtc.AddDays(4).AddHours(6)
+                    }
+                },
+                ClaudeSpendLimit = new ClaudeCodeSpendLimit
+                {
+                    UsedPercent = 37m,
+                    UsedUsd = 18.50m,
+                    LimitUsd = 50.00m,
+                    ResetsAtUtc = nowUtc.AddDays(2).AddHours(3)
+                }
+            };
+
+            Dictionary<DateTime, LocalUsageDay> dailyHistory = new Dictionary<DateTime, LocalUsageDay>();
+            LocalUsageDay todayDay = new LocalUsageDay();
+            LocalConversationUsage mainConv = todayDay.Add("claude-opus-4-6", LocalUsageCategory.Conversation, 9200000,
+                "cc-session-main", "重构 Claude Code 前端面板", nowUtc.AddHours(-2), 14.80m);
+            todayDay.Add("claude-sonnet-4-6", LocalUsageCategory.Subagent, 3600000,
+                "cc-session-main", "重构 Claude Code 前端面板", nowUtc.AddHours(-1), 4.20m);
+            mainConv.AddSubagent("agent-research-01", "Explore Subagent", 3600000);
+            mainConv.AddTokenBreakdown(9600000, 5200000, 3200000, 12800000);
+            todayDay.Add("claude-sonnet-4-6", LocalUsageCategory.Conversation, 2400000,
+                "cc-session-fix", "修复测试脚本", nowUtc.AddMinutes(-40), 2.10m);
+            dailyHistory[today] = todayDay;
+            LocalUsageDay yesterdayDay = new LocalUsageDay();
+            yesterdayDay.Add("claude-sonnet-4-6", LocalUsageCategory.Conversation, 7400000,
+                "cc-session-yest", "接口联调", nowUtc.AddDays(-1), 6.40m);
+            dailyHistory[today.AddDays(-1)] = yesterdayDay;
+
+            AdditionalUsageTotals fullTotals = new AdditionalUsageTotals();
+            fullTotals.SetLocalUsage(new LocalTokenUsageSnapshot
+            {
+                FirstSeenAtUtc = nowUtc.AddMonths(-2),
+                Today = new TokenPeriodSnapshot { TotalTokens = 15200000, PricedTokens = 15200000, EstimatedCostUsd = 21.10m, HasData = true, HasCompleteCostEstimate = true },
+                Yesterday = new TokenPeriodSnapshot { TotalTokens = 7400000, PricedTokens = 7400000, EstimatedCostUsd = 6.40m, HasData = true, HasCompleteCostEstimate = true },
+                Last30Days = new TokenPeriodSnapshot { TotalTokens = 148000000, PricedTokens = 148000000, EstimatedCostUsd = 168.40m, HasData = true, HasCompleteCostEstimate = true },
+                Lifetime = new TokenPeriodSnapshot { TotalTokens = 312000000, PricedTokens = 312000000, EstimatedCostUsd = 342.85m, HasData = true, HasCompleteCostEstimate = true },
+                DailyHistory = dailyHistory,
+                ModelUsage = new List<ModelTokenUsageSnapshot>
+                {
+                    new ModelTokenUsageSnapshot { Model = "claude-opus-4-6", TotalTokens = 198000000, Percentage = 63.5d, HasPriceEstimate = true },
+                    new ModelTokenUsageSnapshot { Model = "claude-sonnet-4-6", TotalTokens = 114000000, Percentage = 36.5d, HasPriceEstimate = true }
+                }
+            }, today);
+
+            UsageSnapshot accountExtras = new UsageSnapshot
+            {
+                PlanType = "Max",
+                HasCredits = true,
+                CreditBalance = 25.00m,
+                RateLimitResetCreditsAvailable = 1,
+                ResetCredits = new List<RateLimitResetCreditSnapshot>
+                {
+                    new RateLimitResetCreditSnapshot { ExpiresAtUtc = nowUtc.AddDays(12) }
+                }
+            };
+
+            List<QuotaHistorySample> fullHistory = new List<QuotaHistorySample>
+            {
+                new QuotaHistorySample { AtUtc = nowUtc.AddHours(-3), SessionUsedPercent = 18, WeeklyUsedPercent = 52 },
+                new QuotaHistorySample { AtUtc = nowUtc.AddHours(-1), SessionUsedPercent = 31, WeeklyUsedPercent = 56 },
+                new QuotaHistorySample { AtUtc = nowUtc.AddMinutes(-5), SessionUsedPercent = 38, WeeklyUsedPercent = 59 }
+            };
+
+            form.SetClaudeCodePreviewForTesting(fullQuota, fullTotals, fullHistory, nowUtc, accountExtras);
+
+            List<UsageCardControl> ccCards = AllControls(panel).OfType<UsageCardControl>().ToList();
+            StatusBannerControl ccBanner = AllControls(panel).OfType<StatusBannerControl>().First();
+            UsageActivityControl ccChart = AllControls(panel).OfType<UsageActivityControl>().Last();
+            UsageDetailsControl ccDetails = AllControls(panel).OfType<UsageDetailsControl>().Last();
+            GlyphButtonControl modelBtn = AllControls(panel).OfType<GlyphButtonControl>().First(b => b.Text == "模型占比");
+            RoundedButton copyBtn = AllControls(panel).OfType<RoundedButton>().First(b => b.Text == "复制连接设置");
+
+            AssertEqual(2, ccCards.Count, "Claude Code renders 5h and 7d UsageCardControl cards");
+            AssertEqual(true, ccCards[0].Visible && ccCards[1].Visible && ccCards[0].Right < ccCards[1].Left,
+                "Claude Code 5h and 7d quota cards sit side by side");
+            AssertEqual(true, ccCards[0].AccessibleName.Contains("38%") && ccCards[1].AccessibleName.Contains("59%"),
+                "Claude Code 5h and 7d cards map Primary and Secondary from GetClaudeCodeQuota");
+            AssertEqual(true, planBadge.Visible && planBadge.Text == "Max",
+                "Claude Code displays the plan pill when PlanType is present");
+            AssertEqual(true, ccBanner.AccessibleName.Contains("网关支出上限") && ccBanner.AccessibleName.Contains("$18.50 / $50.00 (37%)"),
+                "Claude Code displays ClaudeSpendLimit separately as gateway spend limit");
+            AssertEqual(true, modelBtn.Visible && modelBtn.Enabled && copyBtn.Visible && copyBtn.Enabled,
+                "Claude Code keeps model breakdown and copy-setup buttons accessible");
+
+            // Currency switch USD -> CNY updates both spend limit banner and ledger valuation
+            form.SetCurrencyState(new CurrencyDisplayState { ShowCny = true, UsdToCnyRate = 7.00m, RateDateUtc = nowUtc.Date });
+            AssertEqual(true, ccBanner.AccessibleName.Contains("≈¥129.50 / ≈¥350.00"),
+                "Claude Code gateway spend limit respects CNY currency conversion");
+            ledgerTab.PerformClick();
+            string fullDetailsCny = ccDetails.DescribeClaudeCodeDetailsForTesting();
+            AssertEqual(true, fullDetailsCny.Contains("≈¥2399.95") && fullDetailsCny.Contains("API 等价估值") &&
+                fullDetailsCny.Contains("spend:") && fullDetailsCny.Contains("plan:Max") &&
+                fullDetailsCny.Contains("credits:≈¥175.00") && fullDetailsCny.Contains("reset:1 个可用"),
+                "Claude Code ledger displays API valuation in CNY plus gateway spend, plan, credits, and reset cards when present");
+            form.SetCurrencyState(new CurrencyDisplayState { ShowCny = false });
+
+            // DPI scaling check for Claude Code at 96 / 144 / 192
+            foreach (int dpi in new[] { 96, 144, 192 })
+            {
+                form.ApplyDpiForTesting(dpi);
+                float scale = dpi / 96f;
+                AssertEqual(Scale(114, scale), copyBtn.Width, "Claude Code copy-setup button scales at DPI " + dpi);
+            }
+            form.ApplyDpiForTesting(96);
+
+            // ModelUsageForm subtitle for Claude Code
+            using (ModelUsageForm ccModels = new ModelUsageForm(form.BuildClaudeCodeUsageSnapshot()))
+            {
+                AssertEqual(true, AllControls(ccModels).OfType<Label>().Any(l => l.Text == "Claude Code 本机累计 · 按 Token 分组"),
+                    "ModelUsageForm uses Claude Code subtitle");
+            }
+
+            // UsageHistoryForm for Claude Code: 5h + 7d quota charts, 对话 & 子智能体, model share, conversation ranking with subagent rollup
+            using (UsageHistoryForm ccHistory = new UsageHistoryForm(null))
+            {
+                ccHistory.Opacity = 0d;
+                ccHistory.Show();
+                ccHistory.SetSource(UsageSource.ClaudeCode);
+                ccHistory.SetUsage(form.BuildClaudeCodeUsageSnapshot(), true);
+                ccHistory.SetHistory(dailyHistory, fullHistory);
+                Control sessionChart = AllControls(ccHistory).First(c => c.Name == "SessionQuotaHistoryChart");
+                Control weeklyChart = AllControls(ccHistory).First(c => c.Name == "WeeklyQuotaHistoryChart");
+                AssertEqual(true, sessionChart.Parent.Visible && weeklyChart.Parent.Visible,
+                    "Claude Code history shows both 5h and 7d quota charts separately");
+                AssertEqual(true, !FindControl<GlyphButtonControl>(ccHistory, "官方按功能 ↗").Visible &&
+                    !FindControl<GlyphButtonControl>(ccHistory, "Gemini").Visible,
+                    "Claude Code history hides Codex official breakdown and Antigravity group tabs");
+                LinkLabel topRank = AllControls(ccHistory).OfType<LinkLabel>().First(l => l.Text.Contains("重构 Claude Code 前端面板"));
+                LocalConversationUsage rankedConv = topRank.Tag as LocalConversationUsage;
+                AssertEqual(true, rankedConv != null && rankedConv.TotalTokens == 12800000 && rankedConv.Subagents.Count == 1,
+                    "Claude Code history rolls subagent usage into its owning conversation");
+                FindControl<RoundedButton>(ccHistory, "子智能体").PerformClick();
+                AssertEqual(true, AllControls(ccHistory).OfType<Label>().Any(l => l.Text.Contains("子智能体（再点取消）")),
+                    "Claude Code history supports filtering by subagent category");
+                using (UsageBreakdownForm convDialog = UsageBreakdownForm.ForConversation(topRank.AccessibleName, "今日", rankedConv, new CurrencyDisplayState()))
+                {
+                    AssertEqual(true, AllControls(convDialog).OfType<Label>().Any(l => l.Text.Contains("Explore Subagent")),
+                        "Conversation breakdown displays Claude Code subagent rolled into the parent conversation");
+                }
+                ccHistory.Hide();
+            }
+
+            // Re-show MainForm after modal/sibling history window took focus and deactivated the popup.
+            form.Show();
+
+            // --- Scenario 2: Single quota window missing (5h only, and 7d only) ---
+            trendTab.PerformClick();
+            SourceQuotaSnapshot fiveHourOnly = new SourceQuotaSnapshot
+            {
+                ObservedAtUtc = nowUtc,
+                Windows = new List<SourceQuotaWindow>
+                {
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                        RemainingPercent = 72m,
+                        ResetsAtUtc = nowUtc.AddHours(3)
+                    }
+                }
+            };
+            form.SetClaudeCodePreviewForTesting(fiveHourOnly, fullTotals);
+            AssertEqual(true, ccCards[0].Visible && ccCards[1].Visible &&
+                ccCards[0].AccessibleName.Contains("28%") && ccCards[1].AccessibleName.Contains("暂无额度数据") &&
+                ccBanner.AccessibleName.Contains("7 天窗口暂无数据"),
+                "Claude Code handles missing 7d window independently while keeping 5h active");
+
+            SourceQuotaSnapshot weeklyOnly = new SourceQuotaSnapshot
+            {
+                ObservedAtUtc = nowUtc,
+                Windows = new List<SourceQuotaWindow>
+                {
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName,
+                        RemainingPercent = 56m,
+                        ResetsAtUtc = nowUtc.AddDays(5)
+                    }
+                }
+            };
+            form.SetClaudeCodePreviewForTesting(weeklyOnly, fullTotals);
+            AssertEqual(true, ccCards[0].AccessibleName.Contains("暂无额度数据") &&
+                ccCards[1].AccessibleName.Contains("44%") &&
+                ccBanner.AccessibleName.Contains("5 小时窗口暂无数据"),
+                "Claude Code handles missing 5h window independently while keeping 7d active");
+
+            using (UsageHistoryForm partialHistory = new UsageHistoryForm(null))
+            {
+                partialHistory.Opacity = 0d;
+                partialHistory.Show();
+                partialHistory.SetSource(UsageSource.ClaudeCode);
+                partialHistory.SetHistory(dailyHistory, new List<QuotaHistorySample>
+                {
+                    new QuotaHistorySample { AtUtc = nowUtc.AddMinutes(-10), SessionUsedPercent = null, WeeklyUsedPercent = 44 }
+                });
+                Control sessionChart = AllControls(partialHistory).First(c => c.Name == "SessionQuotaHistoryChart");
+                Control weeklyChart = AllControls(partialHistory).First(c => c.Name == "WeeklyQuotaHistoryChart");
+                AssertEqual(true, sessionChart.Parent.Visible && weeklyChart.Parent.Visible &&
+                    AllControls(sessionChart.Parent).OfType<Label>().Any(l => l.Text == "该范围暂无额度采样") &&
+                    !AllControls(weeklyChart.Parent).OfType<Label>().Any(l => l.Text == "该范围暂无额度采样"),
+                    "Claude Code history keeps 5h and 7d cards separate when one window has no samples");
+                partialHistory.Hide();
+            }
+            form.Show();
+
+            // --- Scenario 3: Quota countdown expired -> shows 待同步 ---
+            SourceQuotaSnapshot expiredQuota = new SourceQuotaSnapshot
+            {
+                ObservedAtUtc = nowUtc.AddMinutes(-20),
+                Windows = new List<SourceQuotaWindow>
+                {
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                        RemainingPercent = 12m,
+                        ResetsAtUtc = nowUtc.AddSeconds(-45)
+                    },
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName,
+                        RemainingPercent = 50m,
+                        ResetsAtUtc = nowUtc.AddDays(3)
+                    }
+                },
+                ClaudeSpendLimit = new ClaudeCodeSpendLimit
+                {
+                    UsedPercent = 82m,
+                    UsedUsd = 41.00m,
+                    LimitUsd = 50.00m,
+                    ResetsAtUtc = nowUtc.AddSeconds(-15)
+                }
+            };
+            form.SetClaudeCodePreviewForTesting(expiredQuota, fullTotals);
+            AssertEqual(true, ccCards[0].AccessibleDescription.Contains("待同步") &&
+                ccBanner.AccessibleName.Contains("网关支出上限") && ccBanner.AccessibleName.Contains("待同步"),
+                "Claude Code shows 待同步 when quota or spend limit countdown reaches zero");
+
+            expiredQuota.ClaudeSpendLimit = null;
+            form.SetClaudeCodePreviewForTesting(expiredQuota, fullTotals);
+            AssertEqual(true, ccBanner.AccessibleName.Contains("待同步"),
+                "Claude Code status banner shows 待同步 when quota window countdown has expired");
+
+            // --- Scenario 4: Partial models without price & no optional account data ---
+            AdditionalUsageTotals partialTotals = new AdditionalUsageTotals();
+            partialTotals.SetLocalUsage(new LocalTokenUsageSnapshot
+            {
+                FirstSeenAtUtc = nowUtc.AddDays(-14),
+                Today = new TokenPeriodSnapshot { TotalTokens = 8400000, PricedTokens = 5200000, EstimatedCostUsd = 7.25m, HasData = true, HasCompleteCostEstimate = false },
+                Yesterday = new TokenPeriodSnapshot { TotalTokens = 3100000, PricedTokens = 0, EstimatedCostUsd = 0m, HasData = true, HasCompleteCostEstimate = false },
+                Last30Days = new TokenPeriodSnapshot { TotalTokens = 64000000, PricedTokens = 48000000, EstimatedCostUsd = 52.80m, HasData = true, HasCompleteCostEstimate = false },
+                Lifetime = new TokenPeriodSnapshot { TotalTokens = 64000000, PricedTokens = 48000000, EstimatedCostUsd = 52.80m, HasData = true, HasCompleteCostEstimate = false },
+                ModelUsage = new List<ModelTokenUsageSnapshot>
+                {
+                    new ModelTokenUsageSnapshot { Model = "claude-sonnet-4-6", TotalTokens = 48000000, Percentage = 75.0d, HasPriceEstimate = true },
+                    new ModelTokenUsageSnapshot { Model = "claude-custom-preview", TotalTokens = 16000000, Percentage = 25.0d, HasPriceEstimate = false }
+                }
+            }, today);
+            form.SetClaudeCodePreviewForTesting(fiveHourOnly, partialTotals, null, null, null);
+            AssertEqual(false, planBadge.Visible, "Claude Code hides plan pill when PlanType is absent");
+            ledgerTab.PerformClick();
+            string partialDesc = ccDetails.DescribeClaudeCodeDetailsForTesting();
+            AssertEqual(true, partialDesc.Contains("≥$52.80|部分模型待补价") && partialDesc.Contains("unpriced:16000000") &&
+                !partialDesc.Contains("spend:") && !partialDesc.Contains("plan:") &&
+                !partialDesc.Contains("credits:") && !partialDesc.Contains("reset:"),
+                "Claude Code flags incomplete price coverage and omits optional spend/plan/credits/reset rows when absent");
+
+            AdditionalUsageTotals unpricedOnlyTotals = new AdditionalUsageTotals();
+            unpricedOnlyTotals.SetLocalUsage(new LocalTokenUsageSnapshot
+            {
+                Today = new TokenPeriodSnapshot { TotalTokens = 2500000, PricedTokens = 0, EstimatedCostUsd = 0m, HasData = true, HasCompleteCostEstimate = false },
+                Yesterday = new TokenPeriodSnapshot(),
+                Last30Days = new TokenPeriodSnapshot { TotalTokens = 2500000, PricedTokens = 0, EstimatedCostUsd = 0m, HasData = true, HasCompleteCostEstimate = false },
+                Lifetime = new TokenPeriodSnapshot { TotalTokens = 2500000, PricedTokens = 0, EstimatedCostUsd = 0m, HasData = true, HasCompleteCostEstimate = false }
+            }, today);
+            form.SetClaudeCodePreviewForTesting(fiveHourOnly, unpricedOnlyTotals);
+            AssertEqual(true, ccDetails.DescribeClaudeCodeDetailsForTesting().Contains("价格待补充|部分模型待补价"),
+                "Claude Code displays 价格待补充 when none of the models have published pricing");
+
+            // --- Scenario 5: TPS 30s/1s with null gaps, 0 sampled dashes, and 0 -> 18 -> 42 -> 7 -> 0 ---
+            trendTab.PerformClick();
+            AssertEqual(true, form.IsClaudeCodeLiveChartVisible && ccChart.AccessibleName == "Claude Code 实时输出速度 · TPS",
+                "Claude Code defaults to live 30-second TPS chart with real-time speed title");
+            DateTime t0 = new DateTime(2026, 4, 24, 10, 0, 0, DateTimeKind.Utc);
+            form.SetClaudeCodeLiveTps(t0, 0);
+            form.SetClaudeCodeLiveTps(t0.AddSeconds(1), 18);
+            form.SetClaudeCodeLiveTps(t0.AddSeconds(2), 42);
+            form.SetClaudeCodeLiveTps(t0.AddSeconds(3), 7);
+            form.SetClaudeCodeLiveTps(t0.AddSeconds(4), 0);
+            form.SetClaudeCodeLiveTps(t0.AddSeconds(5), null);
+            AssertEqual(true, ccChart.AccessibilityObject.Value.Contains("暂无采样"),
+                "Claude Code TPS null sample leaves an empty gap with 暂无采样");
+            form.SetClaudeCodeLiveTps(t0.AddSeconds(6), 24);
+            AssertEqual(true, ccChart.AccessibilityObject.Value.Contains("开 24  高 24  低 24  收 24"),
+                "Claude Code TPS candle after a null gap does not inherit prior close");
+            form.SetClaudeCodeLiveTps(t0.AddSeconds(7), 0);
+            AssertEqual(true, ccChart.AccessibilityObject.Value.Contains("开 24  高 24  低 0  收 0"),
+                "Claude Code TPS 0 sample stays present as sampled idle instead of missing");
+            panel.SelectCcLiveStyle(LiveChartStyle.Bars);
+            AssertEqual(true, ccChart.AccessibilityObject.Value.Contains("0 TPS"),
+                "Claude Code TPS bars show sampled 0 TPS");
+            panel.SelectCcLiveStyle(LiveChartStyle.Line);
+            AssertEqual(true, ccChart.AccessibilityObject.Value.Contains("0 TPS"),
+                "Claude Code TPS line shows sampled 0 TPS");
+            panel.SelectCcLiveStyle(LiveChartStyle.Candlesticks);
+
+            // --- Scenario 6: No Claude Code local records at all ---
+            form.SetClaudeCodePreviewForTesting(null, new AdditionalUsageTotals(), new List<QuotaHistorySample>(), nowUtc, null);
+            AssertEqual(true, ccCards[0].AccessibleName.Contains("暂无额度数据") &&
+                ccCards[1].AccessibleName.Contains("暂无额度数据") &&
+                !planBadge.Visible &&
+                ccBanner.AccessibleName.Contains("等待 CLI 状态栏同步") &&
+                !modelBtn.Enabled && copyBtn.Visible && copyBtn.Enabled,
+                "Claude Code empty state shows clean placeholders, disables model breakdown, and keeps copy-setup accessible");
+            ledgerTab.PerformClick();
+            string emptyDesc = ccDetails.DescribeClaudeCodeDetailsForTesting();
+            AssertEqual(true, emptyDesc.Contains("暂无数据|API 等价估值") && emptyDesc.Contains("unpriced:none") &&
+                !emptyDesc.Contains("spend:") && !emptyDesc.Contains("plan:") &&
+                !emptyDesc.Contains("credits:") && !emptyDesc.Contains("reset:"),
+                "Claude Code empty ledger displays clean no-data placeholders without fabricating account records");
+            form.Hide();
         }
     }
 

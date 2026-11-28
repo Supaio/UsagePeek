@@ -27,6 +27,7 @@ namespace UsagePeek
         private const int SqliteRow = 100;
         private const int SqliteDone = 101;
         private const int MaximumGenerationSize = 1024 * 1024;
+        private const int MaximumLiveGenerationSize = 8 * 1024 * 1024;
 
         private static readonly Regex ModelId = new Regex(
             @"^(?:gemini|claude|gpt|chatgpt|o[0-9])[a-z0-9. _()\-]{0,76}$",
@@ -39,11 +40,17 @@ namespace UsagePeek
             Action<AntigravityGeneration> onGeneration, int recentLimit = 0)
         {
             bool reachedEnd;
-            return Read(path, cancellation, onGeneration, recentLimit, out reachedEnd);
+            return Read(path, cancellation, onGeneration, recentLimit, false, out reachedEnd);
         }
 
-        internal static bool Read(string path, CancellationToken cancellation,
-            Action<AntigravityGeneration> onGeneration, int recentLimit, out bool reachedEnd)
+        internal static bool ReadRecentOutput(string path, Action<AntigravityGeneration> onGeneration,
+            int recentLimit, out bool reachedEnd)
+        {
+            return Read(path, CancellationToken.None, onGeneration, recentLimit, true, out reachedEnd);
+        }
+
+        private static bool Read(string path, CancellationToken cancellation,
+            Action<AntigravityGeneration> onGeneration, int recentLimit, bool recentOutput, out bool reachedEnd)
         {
             reachedEnd = false;
             IntPtr connection;
@@ -54,21 +61,23 @@ namespace UsagePeek
                 if (code != 0) return false;
                 SqliteBusyTimeout(connection, 250);
 
-                string limit = MaximumGenerationSize.ToString(CultureInfo.InvariantCulture);
+                int maximumSize = recentOutput ? MaximumLiveGenerationSize : MaximumGenerationSize;
+                string limit = maximumSize.ToString(CultureInfo.InvariantCulture);
                 string generation = "SELECT g.idx, CASE WHEN length(g.data) <= " + limit + " THEN g.data END, ";
                 string from = " FROM gen_metadata AS g WHERE length(g.data) > 0";
                 if (recentLimit > 0)
                     from += " ORDER BY g.idx DESC LIMIT " + recentLimit.ToString(CultureInfo.InvariantCulture);
                 string stepTimestamp = "(SELECT CASE WHEN length(s.metadata) <= 65536 THEN s.metadata END " +
                     "FROM steps AS s WHERE s.idx = g.idx LIMIT 1)";
-                if (!Prepare(connection, generation + stepTimestamp + from, out statement) &&
-                    !Prepare(connection, generation + "NULL" + from, out statement)) return false;
+                // Live output is measured at observation time. Steps and generations use different indexes.
+                if (!Prepare(connection, generation + (recentOutput ? "NULL" : stepTimestamp) + from, out statement) &&
+                    (recentOutput || !Prepare(connection, generation + "NULL" + from, out statement))) return false;
 
                 bool complete = true;
                 while ((code = SqliteStep(statement)) == SqliteRow)
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    byte[] generationBlob = ReadBlob(statement, 1);
+                    byte[] generationBlob = ReadBlob(statement, 1, maximumSize);
                     if (generationBlob == null)
                     {
                         complete = false;
@@ -79,13 +88,13 @@ namespace UsagePeek
                     if (item == null) continue;
 
                     DateTime? timestamp = ReadTimestamp(record.Message(9).Message(4));
-                    if (!timestamp.HasValue)
+                    if (!timestamp.HasValue && !recentOutput)
                     {
                         timestamp = ReadTimestamp(new ProtoFields(ReadBlob(statement, 2)).Message(1));
+                        if (!timestamp.HasValue) { complete = false; continue; }
                     }
-                    if (!timestamp.HasValue) { complete = false; continue; }
                     item.Index = SqliteColumnInt64(statement, 0);
-                    item.AtUtc = timestamp.Value;
+                    item.AtUtc = timestamp.GetValueOrDefault();
                     onGeneration(item);
                 }
                 reachedEnd = code == SqliteDone;
@@ -145,11 +154,11 @@ namespace UsagePeek
             return false;
         }
 
-        private static byte[] ReadBlob(IntPtr statement, int column)
+        private static byte[] ReadBlob(IntPtr statement, int column, int maximumSize = MaximumGenerationSize)
         {
             IntPtr pointer = SqliteColumnBlob(statement, column);
             int size = SqliteColumnBytes(statement, column);
-            if (pointer == IntPtr.Zero || size <= 0 || size > MaximumGenerationSize) return null;
+            if (pointer == IntPtr.Zero || size <= 0 || size > maximumSize) return null;
             byte[] bytes = new byte[size];
             Marshal.Copy(pointer, bytes, 0, size);
             return bytes;

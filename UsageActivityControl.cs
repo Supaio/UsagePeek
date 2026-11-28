@@ -26,9 +26,9 @@ namespace UsagePeek
     internal sealed class UsageActivityControl : Control
     {
         private const int Days = 7;
-        internal const int LiveChartSeconds = 60;
-        private const int LiveTickSeconds = 10;
-        private const int LiveBucketSeconds = 5;
+        internal const int LiveChartSeconds = 30;
+        private const int LiveTickSeconds = 5;
+        private const int LiveBucketSeconds = 1;
         private readonly long?[] counts = new long?[Days];
         private DateTime firstDay;
         private long maximum;
@@ -69,6 +69,7 @@ namespace UsagePeek
         {
             public DateTime StartUtc;
             public int Count;
+            public bool HasOpen;
             public double Open;
             public double High;
             public double Low;
@@ -77,11 +78,24 @@ namespace UsagePeek
 
             public double Average { get { return Sum / Count; } }
 
+            public void SetInheritedOpen(double open)
+            {
+                Open = High = Low = open;
+                HasOpen = true;
+            }
+
             public void Add(double value)
             {
-                if (Count == 0) Open = High = Low = value;
-                High = Math.Max(High, value);
-                Low = Math.Min(Low, value);
+                if (!HasOpen)
+                {
+                    Open = High = Low = value;
+                    HasOpen = true;
+                }
+                else
+                {
+                    High = Math.Max(High, value);
+                    Low = Math.Min(Low, value);
+                }
                 Close = value;
                 Sum += value;
                 Count++;
@@ -200,9 +214,10 @@ namespace UsagePeek
             else
             {
                 string source = string.IsNullOrEmpty(SourceLabel) ? "Codex" : SourceLabel;
-                AccessibleName = LiveEstimated ? source + " 本机输出估算 · TPS" : source + " 实时输出速度 · TPS";
-                string interval = LiveStyle == LiveChartStyle.Line ? "每秒一个采样。" : "每 5 秒一组。";
-                AccessibleDescription = "近 " + LiveChartSeconds + " 秒，每秒刷新。" + interval + "方向键查看采样，Home 返回实时速度。";
+                AccessibleName = source + " 实时输出速度 · TPS";
+                string interval = LiveStyle == LiveChartStyle.Candlesticks ? "每秒一根 K 线。" :
+                    LiveStyle == LiveChartStyle.Bars ? "每秒一根柱形。" : "每秒一个采样点。";
+                AccessibleDescription = "近 " + LiveChartSeconds + " 秒，每秒刷新，数值为近 5 秒输出均速。" + interval + "方向键查看采样，Home 返回实时速度。";
             }
             Invalidate();
         }
@@ -377,16 +392,26 @@ namespace UsagePeek
         private void RebuildLiveBuckets()
         {
             const long ticksPerBucket = TimeSpan.TicksPerSecond * LiveBucketSeconds;
+            TimeSpan adjacentStep = TimeSpan.FromSeconds(LiveBucketSeconds);
             liveBuckets.Clear();
             LiveBucket bucket = new LiveBucket();
             foreach (LivePoint point in livePoints)
             {
                 if (!point.Speed.HasValue) continue;
                 DateTime start = new DateTime(point.AtUtc.Ticks - point.AtUtc.Ticks % ticksPerBucket, DateTimeKind.Utc);
-                if (bucket.StartUtc != start)
+                if (bucket.Count == 0 || bucket.StartUtc != start)
                 {
-                    if (bucket.Count > 0) liveBuckets.Add(bucket);
+                    double? previousClose = null;
+                    DateTime previousStart = DateTime.MinValue;
+                    if (bucket.Count > 0)
+                    {
+                        liveBuckets.Add(bucket);
+                        previousStart = bucket.StartUtc;
+                        previousClose = bucket.Close;
+                    }
                     bucket = new LiveBucket { StartUtc = start };
+                    if (previousClose.HasValue && start - previousStart == adjacentStep)
+                        bucket.SetInheritedOpen(previousClose.Value);
                 }
                 bucket.Add(point.Speed.Value);
             }
@@ -403,7 +428,8 @@ namespace UsagePeek
             plot.Height += 28;
             if (Period == UsageChartPeriod.LiveTps)
             {
-                float? next = plot.Contains(point) ? (float?)point.X : null;
+                RectangleF liveHit = new RectangleF(plot.Left, plot.Top, plot.Width + 5f, plot.Height);
+                float? next = liveHit.Contains(point) ? (float?)Math.Min(plot.Right, point.X) : null;
                 if (next == livePointer) return;
                 livePointer = next;
                 SetSelected(livePointer.HasValue ? FindLivePoint(livePointer.Value, plot) : -1);
@@ -867,10 +893,17 @@ namespace UsagePeek
         {
             if (LiveStyle != LiveChartStyle.Line)
             {
-                double secondsAgo = (plot.Right - x) * LiveChartSeconds / plot.Width - liveScrollSeconds;
-                DateTime at = liveEndUtc.AddSeconds(-secondsAgo);
-                return liveBuckets.FindIndex(bucket => at >= bucket.StartUtc &&
-                    at < bucket.StartUtc.AddSeconds(LiveBucketSeconds) && at <= liveEndUtc);
+                float bucketWidth = plot.Width * LiveBucketSeconds / LiveChartSeconds;
+                float maxDistance = Math.Max(4f, bucketWidth * 0.55f);
+                int nearestBucket = -1;
+                for (int index = liveBuckets.Count - 1; index >= 0; index--)
+                {
+                    float next = Math.Abs(LiveBucketX(liveBuckets[index], plot) - x);
+                    if (next > maxDistance) continue;
+                    nearestBucket = index;
+                    maxDistance = next;
+                }
+                return nearestBucket;
             }
             int nearest = -1;
             float distance = 9;
@@ -904,15 +937,15 @@ namespace UsagePeek
         private string DescribeBucket(LiveBucket bucket)
         {
             string time = bucket.StartUtc.ToLocalTime().ToString("HH:mm:ss");
-            if (LiveStyle == LiveChartStyle.Bars) return time + "  ·  均值 " + FormatLiveSpeed(bucket.Average) + " TPS";
+            if (LiveStyle == LiveChartStyle.Bars)
+                return time + "  ·  " + FormatLiveSpeed(bucket.Average) + " TPS  ·  近 5 秒输出均速";
             return time + "  ·  开 " + FormatLiveSpeed(bucket.Open) + "  高 " + FormatLiveSpeed(bucket.High) +
                 "  低 " + FormatLiveSpeed(bucket.Low) + "  收 " + FormatLiveSpeed(bucket.Close) + " TPS";
         }
 
         private float LiveBucketX(LiveBucket bucket, RectangleF plot)
         {
-            double seconds = Math.Min(LiveBucketSeconds, (liveEndUtc - bucket.StartUtc).TotalSeconds);
-            return LiveX(bucket.StartUtc.AddSeconds(seconds / 2), plot);
+            return LiveX(bucket.StartUtc, plot);
         }
 
         private void PaintLiveTps(Graphics graphics)
@@ -947,12 +980,12 @@ namespace UsagePeek
             double change = previous.HasValue ? speed.Value - previous.Value : 0;
             Color accent = UiColors.Accent;
             string interval = LiveEstimated
-                ? (drawLine ? "本机输出估算  ·  近 5 秒输出均速" :
-                    LiveStyle == LiveChartStyle.Candlesticks ? "本机输出估算  ·  每 5 秒 K 线" : "本机输出估算  ·  每 5 秒一柱")
-                : (drawLine ? "每秒刷新  ·  近 5 秒输出均速" :
-                    LiveStyle == LiveChartStyle.Candlesticks ? "每 5 秒一根 K 线  ·  开 / 高 / 低 / 收" : "每 5 秒一柱  ·  采样均值");
+                ? (drawLine ? "实时输出速度  ·  每秒一点  ·  近 5 秒输出均速" :
+                    LiveStyle == LiveChartStyle.Candlesticks ? "实时输出速度  ·  每秒 K 线  ·  近 5 秒均速" : "实时输出速度  ·  每秒一柱  ·  近 5 秒均速")
+                : (drawLine ? "每秒一点  ·  近 5 秒输出均速" :
+                    LiveStyle == LiveChartStyle.Candlesticks ? "每秒一根 K 线  ·  近 5 秒输出均速" : "每秒一柱  ·  近 5 秒输出均速");
             string summary = inspectingBucket ? DescribeBucket(liveBuckets[selected]) :
-                selected >= 0 ? "采样  " + livePoints[selected].AtUtc.ToLocalTime().ToString("HH:mm:ss") :
+                selected >= 0 ? "采样  " + livePoints[selected].AtUtc.ToLocalTime().ToString("HH:mm:ss") + "  ·  近 5 秒输出均速" :
                 livePointer.HasValue ? "此处暂无采样" : hasSelection && !speed.HasValue ? "暂未读到本机采样" : interval;
             string value = speed.HasValue ? FormatLiveSpeed(speed.Value) : "—";
 
@@ -968,7 +1001,7 @@ namespace UsagePeek
                 int logicalWidth = UiDrawing.LogicalWidth(this);
                 int metricY = CompactHeader ? -3 : 14;
                 int summaryY = CompactHeader ? 34 : 50;
-                if (!CompactHeader) graphics.DrawString(LiveEstimated ? "本机输出估算 · TPS" : "实时输出速度 · TPS", heading, muted, 0, 2);
+                if (!CompactHeader) graphics.DrawString("实时输出速度 · TPS", heading, muted, 0, 2);
                 graphics.DrawString(value, metric, ink, -1, metricY);
                 if (Math.Abs(change) >= 0.05)
                 {
@@ -1015,7 +1048,7 @@ namespace UsagePeek
                     PointF mark = inspectingBucket ?
                         new PointF(LiveBucketX(liveBuckets[selected], plot), LiveY(speed.Value, plot, max)) :
                         LiveCoordinates(livePoints[selected], plot, max);
-                    if (mark.X >= plot.Left)
+                    if (mark.X >= plot.Left - 1f)
                     {
                         DrawGuide(graphics, plot, crosshair, mark, speed.HasValue ? value : null, font, accent);
                         if (speed.HasValue) graphics.FillEllipse(dot, mark.X - 4, mark.Y - 4, 8, 8);
@@ -1040,7 +1073,7 @@ namespace UsagePeek
         private static bool IsContinuous(LivePoint previous, LivePoint point)
         {
             return previous.Speed.HasValue && point.Speed.HasValue &&
-                point.AtUtc - previous.AtUtc <= TimeSpan.FromSeconds(2.5);
+                point.AtUtc - previous.AtUtc <= TimeSpan.FromSeconds(1.6);
         }
 
         private PointF LiveCoordinates(LivePoint point, RectangleF plot, double max)
@@ -1056,14 +1089,15 @@ namespace UsagePeek
         private void DrawLiveBuckets(Graphics graphics, RectangleF plot, double maximum)
         {
             GraphicsState state = graphics.Save();
+            float bucketWidth = plot.Width * LiveBucketSeconds / LiveChartSeconds;
+            float barWidth = bucketWidth * 0.58f;
+            float candleWidth = bucketWidth * 0.54f;
+            float rightPad = Math.Max(barWidth, candleWidth) * 0.5f + 1f;
             float clipRight = UiMotion.ShouldAnimate(this) && revealProgress < 0.999f
-                ? plot.Left + plot.Width * revealProgress
-                : plot.Right;
+                ? plot.Left + (plot.Width + rightPad) * revealProgress
+                : plot.Right + rightPad;
             graphics.SetClip(RectangleF.FromLTRB(plot.Left, plot.Top - 2, clipRight, plot.Bottom + 2),
                 CombineMode.Intersect);
-            float bucketWidth = plot.Width * LiveBucketSeconds / LiveChartSeconds;
-            float barWidth = bucketWidth * 0.54f;
-            float candleWidth = bucketWidth * 0.4f;
             using (Pen rising = new Pen(UiColors.Success, 2f))
             using (Pen falling = new Pen(UiColors.Danger, 2f))
             using (Pen unchanged = new Pen(UiColors.Muted, 1.8f))
@@ -1089,10 +1123,17 @@ namespace UsagePeek
                         continue;
                     }
 
-                    bool fell = bucket.Close < bucket.Open;
-                    Pen wick = bucket.Close == bucket.Open ? unchanged : fell ? falling : rising;
                     float high = LiveY(bucket.High, plot, maximum);
                     float low = LiveY(bucket.Low, plot, maximum);
+                    if (bucket.Open == 0 && bucket.Close == 0)
+                    {
+                        if (high < low) graphics.DrawLine(unchanged, x, high, x, low);
+                        graphics.DrawLine(unchanged, x - candleWidth / 2, plot.Bottom, x + candleWidth / 2, plot.Bottom);
+                        continue;
+                    }
+
+                    bool fell = bucket.Close < bucket.Open;
+                    Pen wick = bucket.Close == bucket.Open ? unchanged : fell ? falling : rising;
                     float open = LiveY(bucket.Open, plot, maximum);
                     float close = LiveY(bucket.Close, plot, maximum);
                     float top = Math.Min(open, close);

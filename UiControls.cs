@@ -1491,6 +1491,15 @@ namespace UsagePeek
             Invalidate();
         }
 
+        public void SetCustom(string title, string message, Color accentColor)
+        {
+            headline = title ?? string.Empty;
+            detail = message ?? string.Empty;
+            accent = accentColor;
+            AccessibleName = string.IsNullOrEmpty(detail) ? headline : headline + " · " + detail;
+            Invalidate();
+        }
+
         public void SetSnapshot(UsageSnapshot snapshot, bool stale)
         {
             if (stale)

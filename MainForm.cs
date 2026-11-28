@@ -102,14 +102,33 @@ namespace UsagePeek
             }
         }
 
+        public bool IsClaudeCodeLiveChartVisible
+        {
+            get
+            {
+                return Visible && currentSource == UsageSource.ClaudeCode &&
+                    additionalUsagePanel != null && additionalUsagePanel.IsClaudeCodeLiveChartVisible;
+            }
+        }
+
         public SourceQuotaSnapshot CurrentAntigravityQuota
         {
             get { return additionalUsagePanel == null ? null : additionalUsagePanel.CurrentAntigravityQuota; }
         }
 
+        public SourceQuotaSnapshot CurrentClaudeCodeQuota
+        {
+            get { return additionalUsagePanel == null ? null : additionalUsagePanel.CurrentClaudeCodeQuota; }
+        }
+
         public AdditionalUsageTotals CurrentAntigravityTotals
         {
             get { return additionalUsagePanel == null ? null : additionalUsagePanel.CurrentAntigravityTotals; }
+        }
+
+        public AdditionalUsageTotals CurrentClaudeCodeTotals
+        {
+            get { return additionalUsagePanel == null ? null : additionalUsagePanel.CurrentClaudeCodeTotals; }
         }
 
         public AntigravityQuotaGroup SelectedAntigravityGroup
@@ -120,6 +139,11 @@ namespace UsagePeek
         public UsageSnapshot BuildAntigravityUsageSnapshot()
         {
             return additionalUsagePanel == null ? null : additionalUsagePanel.BuildAntigravityUsageSnapshot();
+        }
+
+        public UsageSnapshot BuildClaudeCodeUsageSnapshot()
+        {
+            return additionalUsagePanel == null ? null : additionalUsagePanel.BuildClaudeCodeUsageSnapshot();
         }
 
         [DllImport("user32.dll")]
@@ -252,13 +276,13 @@ namespace UsagePeek
             chartTitleLabel = CreateLabel(chartCard, "实时输出速度 · TPS", Rectangle.Empty, 9.5f, true);
             chartTitleLabel.ForeColor = UiColors.Secondary;
 
-            tpsRange = CreateRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Codex 实时输出速度", UsageChartPeriod.LiveTps);
+            tpsRange = CreateRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Codex 实时输出速度（近 5 秒输出均速）", UsageChartPeriod.LiveTps);
             tokenRange = CreateRangeTab("Token", "近 7 天每日 Token", UsageChartPeriod.Tokens);
             sessionRange = CreateRangeTab("5h", "近 5 小时已用额度", UsageChartPeriod.SessionQuota);
             weeklyRange = CreateRangeTab("7d", "近 7 天已用额度", UsageChartPeriod.WeeklyQuota);
-            liveStyleTabs[0] = CreateLiveStyleTab("K 线", "每 5 秒的开盘、最高、最低和收盘 TPS", LiveChartStyle.Candlesticks);
-            liveStyleTabs[1] = CreateLiveStyleTab("柱形", "每 5 秒的平均 TPS", LiveChartStyle.Bars);
-            liveStyleTabs[2] = CreateLiveStyleTab("折线", "每秒采样的 TPS", LiveChartStyle.Line);
+            liveStyleTabs[0] = CreateLiveStyleTab("K 线", "每秒一根 K 线，展示近 5 秒输出均速的开/高/低/收", LiveChartStyle.Candlesticks);
+            liveStyleTabs[1] = CreateLiveStyleTab("柱形", "每秒一根柱形，展示近 5 秒输出均速", LiveChartStyle.Bars);
+            liveStyleTabs[2] = CreateLiveStyleTab("折线", "每秒一个采样点，展示近 5 秒输出均速", LiveChartStyle.Line);
             for (int index = 0; index < liveStyleTabs.Length; index++)
                 liveStyleTabs[index].TabIndex = 7 + index;
 
@@ -421,6 +445,8 @@ namespace UsagePeek
             currentSource = source;
             bool showCodex = source == UsageSource.Codex;
             bool showAntigravity = source == UsageSource.Antigravity;
+            bool showClaudeCode = source == UsageSource.ClaudeCode;
+            bool showTabs = showCodex || showAntigravity || showClaudeCode;
 
             SuspendLayout();
             try
@@ -431,12 +457,13 @@ namespace UsagePeek
                 sourceTitle.Text = sourceButtons[(int)source].Text;
                 sourceTitle.AccessibleName = "当前用量来源 · " + sourceTitle.Text;
                 codexPanel.Visible = showCodex;
-                trendTab.Visible = showCodex || showAntigravity;
-                ledgerTab.Visible = showCodex || showAntigravity;
-                sourceSubtitle.Visible = !showCodex && !showAntigravity;
+                trendTab.Visible = showTabs;
+                ledgerTab.Visible = showTabs;
+                sourceSubtitle.Visible = !showTabs;
                 sourceSubtitle.Text = source == UsageSource.UstcDeepSeek ? "待接入" : "本机会话统计";
                 additionalUsagePanel.SetSource(source);
                 if (showAntigravity) additionalUsagePanel.SetAntigravityPage(ledgerSelected);
+                if (showClaudeCode) additionalUsagePanel.SetClaudeCodePage(ledgerSelected);
                 UpdateHeaderPlanPill();
                 UpdateSourceHeaderAndBody();
                 SyncPageTabThumb(false);
@@ -450,7 +477,7 @@ namespace UsagePeek
                 secondaryCard.ReplayEntrance(95);
                 LoadQuotaChart();
             }
-            else if (showAntigravity)
+            else if (showAntigravity || showClaudeCode)
             {
                 additionalUsagePanel.ReplayRingsEntrance(45);
             }
@@ -500,7 +527,11 @@ namespace UsagePeek
             ledgerTab.Selected = showLedger;
             ApplyQuotaCardLayout();
             codexPanel.ResumeLayout(false);
-            if (additionalUsagePanel != null) additionalUsagePanel.SetAntigravityPage(showLedger);
+            if (additionalUsagePanel != null)
+            {
+                additionalUsagePanel.SetAntigravityPage(showLedger);
+                additionalUsagePanel.SetClaudeCodePage(showLedger);
+            }
             SyncPageTabThumb(true);
             pageHeader.Invalidate();
             AutoScrollPosition = Point.Empty;
@@ -781,7 +812,9 @@ namespace UsagePeek
 
         private void PaintPageHeaderChrome(object sender, PaintEventArgs e)
         {
-            if (currentSource != UsageSource.Codex && currentSource != UsageSource.Antigravity) return;
+            if (currentSource != UsageSource.Codex &&
+                currentSource != UsageSource.Antigravity &&
+                currentSource != UsageSource.ClaudeCode) return;
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(pageHeader, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -825,6 +858,11 @@ namespace UsagePeek
             if (additionalUsagePanel != null) additionalUsagePanel.SetAntigravityLiveTps(atUtc, speed);
         }
 
+        public void SetClaudeCodeLiveTps(DateTime atUtc, double? speed)
+        {
+            if (additionalUsagePanel != null) additionalUsagePanel.SetClaudeCodeLiveTps(atUtc, speed);
+        }
+
         public void ReceiveAntigravityQuota(SourceQuotaSnapshot snapshot)
         {
             if (additionalUsagePanel != null) additionalUsagePanel.ReceiveAntigravityQuotaSnapshot(snapshot);
@@ -852,6 +890,23 @@ namespace UsagePeek
                 {
                     planPill.Visible = false;
                 }
+                return;
+            }
+            if (currentSource == UsageSource.ClaudeCode)
+            {
+                UsageSnapshot cc = BuildClaudeCodeUsageSnapshot();
+                if (cc != null && !string.IsNullOrWhiteSpace(cc.PlanType))
+                {
+                    planPill.Visible = true;
+                    Color accent = cc.Primary == null && cc.Secondary == null
+                        ? UiColors.Accent : UiDrawing.UsageColor(HighestUsage(cc));
+                    planPill.SetValue(cc.PlanType, accent);
+                }
+                else
+                {
+                    planPill.Visible = false;
+                }
+                UpdateSourceHeaderAndBody();
                 return;
             }
             planPill.Visible = false;
@@ -920,6 +975,17 @@ namespace UsagePeek
             UpdateHeaderPlanPill();
         }
 
+        internal void SetClaudeCodePreviewForTesting(
+            SourceQuotaSnapshot quota,
+            AdditionalUsageTotals totals,
+            IList<QuotaHistorySample> quotaHistorySamples = null,
+            DateTime? quotaHistoryUntilUtc = null,
+            UsageSnapshot accountExtras = null)
+        {
+            additionalUsagePanel.SetClaudeCodePreviewForTesting(quota, totals, quotaHistorySamples, quotaHistoryUntilUtc, accountExtras);
+            UpdateHeaderPlanPill();
+        }
+
         protected override void OnWorkingAreaFitted()
         {
             LayoutDashboard();
@@ -936,8 +1002,15 @@ namespace UsagePeek
         {
             bool isCodex = currentSource == UsageSource.Codex;
             bool isAntigravity = currentSource == UsageSource.Antigravity;
-            SetBounds(sourceTitle, 2, 0, isCodex ? 92 : isAntigravity ? 158 : ContentWidth - 140, 38);
-            SetBounds(planPill, isAntigravity ? 160 : 94, 6, 82, 26);
+            bool isClaudeCode = currentSource == UsageSource.ClaudeCode;
+            int titleW = isCodex ? 92
+                : isAntigravity ? 156
+                : isClaudeCode ? (planPill.Visible ? 176 : 238)
+                : ContentWidth - 140;
+            int pillX = isClaudeCode ? 180 : isAntigravity ? 160 : 94;
+            int pillW = isClaudeCode ? 60 : 80;
+            SetBounds(sourceTitle, 2, 0, titleW, 38);
+            SetBounds(planPill, pillX, 6, pillW, 26);
             int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 112 : 520;
             Rectangle targetPanel = new Rectangle(ScaleLogical(ContentInset), ScaleLogical(102),
                 ScaleLogical(ContentWidth), ScaleLogical(sourceHeight));
@@ -965,8 +1038,15 @@ namespace UsagePeek
             SetBounds(pageHeader, ContentInset, 58, ContentWidth, 38);
             bool isCodex = currentSource == UsageSource.Codex;
             bool isAntigravity = currentSource == UsageSource.Antigravity;
-            SetBounds(sourceTitle, 2, 0, isCodex ? 92 : isAntigravity ? 158 : ContentWidth - 140, 38);
-            SetBounds(planPill, isAntigravity ? 160 : 94, 6, 82, 26);
+            bool isClaudeCode = currentSource == UsageSource.ClaudeCode;
+            int titleW = isCodex ? 92
+                : isAntigravity ? 156
+                : isClaudeCode ? (planPill.Visible ? 176 : 238)
+                : ContentWidth - 140;
+            int pillX = isClaudeCode ? 180 : isAntigravity ? 160 : 94;
+            int pillW = isClaudeCode ? 60 : 80;
+            SetBounds(sourceTitle, 2, 0, titleW, 38);
+            SetBounds(planPill, pillX, 6, pillW, 26);
             SetBounds(trendTab, ContentWidth - 175, 3, 84, 32);
             SetBounds(ledgerTab, ContentWidth - 91, 3, 90, 32);
             SetBounds(sourceSubtitle, ContentWidth - 138, 5, 136, 28);
@@ -1069,7 +1149,8 @@ namespace UsagePeek
             if (!wasVisible)
             {
                 if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
-                else if (currentSource == UsageSource.Antigravity) additionalUsagePanel.ReplayEntrance();
+                else if (currentSource == UsageSource.Antigravity || currentSource == UsageSource.ClaudeCode)
+                    additionalUsagePanel.ReplayEntrance();
             }
         }
 
@@ -1092,7 +1173,8 @@ namespace UsagePeek
             if (!wasVisible)
             {
                 if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
-                else if (currentSource == UsageSource.Antigravity) additionalUsagePanel.ReplayEntrance();
+                else if (currentSource == UsageSource.Antigravity || currentSource == UsageSource.ClaudeCode)
+                    additionalUsagePanel.ReplayEntrance();
             }
         }
 

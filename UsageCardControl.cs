@@ -18,6 +18,8 @@ namespace UsagePeek
         private bool hasDisplayedInitial;
         private UsageWindowSnapshot window;
 
+        public bool ShowPendingSyncOnExpiry { get; set; }
+
         public UsageCardControl(string title)
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint |
@@ -35,8 +37,7 @@ namespace UsagePeek
         public void SetWindow(UsageWindowSnapshot value)
         {
             window = value;
-            AccessibleName = WindowLabel + (value == null ? "，暂无额度数据" :
-                "，已用 " + value.UsedPercent + "%");
+            UpdateAccessibility();
             float target = value == null ? 0f : Math.Max(0, Math.Min(100, value.UsedPercent));
             if (UiMotion.ShouldAnimate(this) && value != null)
             {
@@ -155,6 +156,38 @@ namespace UsagePeek
         private string WindowLabel
         {
             get { return window == null || string.IsNullOrWhiteSpace(window.Label) ? windowTitle : window.Label; }
+        }
+
+        private bool IsExpiredReset(DateTime nowUtc)
+        {
+            return ShowPendingSyncOnExpiry && window != null &&
+                window.ResetsAtUtc.HasValue && window.ResetsAtUtc.Value <= nowUtc;
+        }
+
+        internal string FormatResetText(DateTime nowUtc)
+        {
+            if (window == null) return "暂无额度数据";
+            if (IsExpiredReset(nowUtc)) return "已到点 · 待同步";
+            return DisplayFormatting.FormatResetCompact(window.ResetsAtUtc);
+        }
+
+        public void RefreshCountdown()
+        {
+            UpdateAccessibility();
+            Invalidate();
+        }
+
+        private void UpdateAccessibility()
+        {
+            if (window == null)
+            {
+                AccessibleName = WindowLabel + "，暂无额度数据";
+                AccessibleDescription = "暂无额度数据";
+                return;
+            }
+            string resetText = FormatResetText(DateTime.UtcNow);
+            AccessibleName = WindowLabel + "，已用 " + window.UsedPercent + "%";
+            AccessibleDescription = "已用 " + window.UsedPercent + "%，" + resetText;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -312,13 +345,19 @@ namespace UsagePeek
                 return;
             }
 
-            string pace = DisplayFormatting.FormatPace(window);
-            string reset = DisplayFormatting.FormatResetCompact(window.ResetsAtUtc);
-            string runout = DisplayFormatting.FormatRunout(window);
-            bool faster = pace.IndexOf("快", StringComparison.Ordinal) >= 0;
-            bool slower = pace.IndexOf("慢", StringComparison.Ordinal) >= 0;
-            bool exhausting = runout.IndexOf("耗尽", StringComparison.Ordinal) >= 0;
-            Color paceColor = window.UsedPercent >= 90 ? UiColors.Danger
+            DateTime nowUtc = DateTime.UtcNow;
+            bool expiredSync = IsExpiredReset(nowUtc);
+            string pace = expiredSync ? "已到点 · 待同步" : DisplayFormatting.FormatPace(window);
+            string reset = expiredSync ? "等待状态栏下次同步" : DisplayFormatting.FormatResetCompact(window.ResetsAtUtc);
+            string runout = expiredSync
+                ? string.Format(System.Globalization.CultureInfo.CurrentCulture,
+                    "原重置 {0:MM/dd HH:mm}", window.ResetsAtUtc.Value.ToLocalTime())
+                : DisplayFormatting.FormatRunout(window);
+            bool faster = !expiredSync && pace.IndexOf("快", StringComparison.Ordinal) >= 0;
+            bool slower = !expiredSync && pace.IndexOf("慢", StringComparison.Ordinal) >= 0;
+            bool exhausting = !expiredSync && runout.IndexOf("耗尽", StringComparison.Ordinal) >= 0;
+            Color paceColor = expiredSync ? UiColors.Warning
+                : window.UsedPercent >= 90 ? UiColors.Danger
                 : faster ? UiColors.Warning
                 : slower ? UiColors.Success : UiColors.Secondary;
 

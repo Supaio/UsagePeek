@@ -14,6 +14,7 @@ namespace UsagePeek
         private const string UnknownHistoricalModel = "历史记录（模型未知）";
         private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(false);
         private static readonly object AntigravityLedgerSync = new object();
+        private static readonly object ClaudeCodeLedgerSync = new object();
         private static readonly Lazy<OpenAiModelPrices> OfficialPrices = new Lazy<OpenAiModelPrices>(
             () => new OpenAiModelPrices(Path.Combine(Path.GetDirectoryName(ResolveLedgerPath()), "openai-pricing.md")));
         private static readonly Lazy<AntigravityModelPrices> AntigravityPrices = new Lazy<AntigravityModelPrices>(
@@ -96,6 +97,25 @@ namespace UsagePeek
             LocalUsageScanner scanner = new LocalUsageScanner(null, path, null, published);
             PricingCatalog pricing = new PricingCatalog(published == null ? null : published.GetCached(), true,
                 fetchPublished ? AntigravityPrices.Value.GetCached() : null);
+            return scanner.ReconcileAdditional(events, new Dictionary<string, string>(StringComparer.Ordinal),
+                filesScanned, localToday, cancellation, pricing, AntigravityLedgerSync);
+        }
+
+        internal static LocalTokenUsageSnapshot ReconcileClaudeCode(string path,
+            ICollection<UsageLedgerEvent> events, Dictionary<string, string> sessionParents,
+            int filesScanned, DateTime localToday, System.Threading.CancellationToken cancellation, bool fetchPublished)
+        {
+            var scanner = new LocalUsageScanner(null, path, null);
+            var pricing = new PricingCatalog(null, false,
+                fetchPublished ? AntigravityPrices.Value.GetCached() : null, true);
+            return scanner.ReconcileAdditional(events, sessionParents, filesScanned, localToday,
+                cancellation, pricing, ClaudeCodeLedgerSync);
+        }
+
+        private LocalTokenUsageSnapshot ReconcileAdditional(ICollection<UsageLedgerEvent> events,
+            Dictionary<string, string> sessionParents, int filesScanned, DateTime localToday,
+            System.Threading.CancellationToken cancellation, PricingCatalog pricing, object ledgerSync)
+        {
             foreach (UsageLedgerEvent item in events)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -104,15 +124,16 @@ namespace UsagePeek
                 item.EstimatedCostUsd = estimate.GetValueOrDefault();
             }
 
-            lock (AntigravityLedgerSync)
+            lock (ledgerSync)
             {
                 cancellation.ThrowIfCancellationRequested();
-                return scanner.MergeWithPersistentLedger(new LocalTokenUsageSnapshot { FilesScanned = filesScanned },
-                    events, new Dictionary<string, string>(StringComparer.Ordinal), pricing, localToday.Date);
+                return MergeWithPersistentLedger(new LocalTokenUsageSnapshot { FilesScanned = filesScanned },
+                    events, sessionParents, pricing, localToday.Date);
             }
         }
 
-        internal Dictionary<DateTime, LocalUsageDay> ReadDailyHistory(DateTime firstDay, DateTime lastDay)
+        internal Dictionary<DateTime, LocalUsageDay> ReadDailyHistory(DateTime firstDay, DateTime lastDay,
+            bool allowOpaqueSessionIds = false)
         {
             bool fromBackup;
             bool unreadable;
@@ -122,7 +143,7 @@ namespace UsagePeek
             Dictionary<DateTime, LocalUsageDay> daily = new Dictionary<DateTime, LocalUsageDay>();
             if (state == null || state.Events == null) return daily;
 
-            ConversationIndex conversations = new ConversationIndex(state.SessionParents, ReadSessionTitles());
+            ConversationIndex conversations = new ConversationIndex(state.SessionParents, ReadSessionTitles(), allowOpaqueSessionIds);
             firstDay = firstDay.Date;
             lastDay = lastDay.Date;
             HashSet<string> verified = new HashSet<string>(StringComparer.Ordinal);
@@ -377,7 +398,12 @@ namespace UsagePeek
                         if (item.HasPriceEstimate) state.EstimateTotals.AddedUsd += item.EstimatedCostUsd;
                         changed = true;
                     }
-                    else if (MergeEventMetadata(saved, item.Category, item.SessionId)) changed = true;
+                    else
+                    {
+                        changed = MergeEventMetadata(saved, item.Category, item.SessionId) || changed;
+                        if (pricing.IsClaudeCode)
+                            changed = UpdateClaudeCodeEvent(saved, item, state.EstimateTotals, pricing) || changed;
+                    }
                 }
                 foreach (KeyValuePair<string, string> entry in sessionParents)
                 {
@@ -395,6 +421,47 @@ namespace UsagePeek
             }
 
             return BuildLedgerSnapshot(state, current.FilesScanned, ledgerSaved, pricing, localToday);
+        }
+
+        private static bool UpdateClaudeCodeEvent(UsageLedgerEvent saved, UsageLedgerEvent observed,
+            EstimateLedgerTotals totals, PricingCatalog pricing)
+        {
+            bool modelRecovered = saved.Model == "未知模型" && NormalizeModelName(observed.Model) != "未知模型";
+            if (observed.TotalTokens <= saved.TotalTokens && !modelRecovered) return false;
+            decimal previousCost = saved.EstimatedCostUsd;
+            long previousTokens = saved.TotalTokens;
+            bool previouslyPriced = saved.HasPriceEstimate;
+            if (modelRecovered) saved.Model = observed.Model;
+            if (observed.TotalTokens > saved.TotalTokens)
+            {
+                saved.InputTokens = observed.InputTokens;
+                saved.CachedInputTokens = observed.CachedInputTokens;
+                saved.CacheWriteInputTokens = observed.CacheWriteInputTokens;
+                saved.OneHourCacheWriteInputTokens = observed.OneHourCacheWriteInputTokens;
+                saved.OutputTokens = observed.OutputTokens;
+                saved.TotalTokens = observed.TotalTokens;
+                totals.AddedTokens += saved.TotalTokens - previousTokens;
+            }
+            decimal? cost = pricing.Estimate(saved.Model, saved.ToTokenVector());
+            if (cost.HasValue)
+            {
+                saved.HasPriceEstimate = true;
+                saved.EstimatedCostUsd = cost.Value;
+                if (previouslyPriced) totals.AddedUsd += Math.Max(0m, cost.Value - previousCost);
+                else
+                {
+                    decimal backfilled = cost.Value * ((decimal)previousTokens / saved.TotalTokens);
+                    totals.BackfilledTokens += previousTokens;
+                    totals.BackfilledUsd += backfilled;
+                    totals.AddedUsd += cost.Value - backfilled;
+                }
+            }
+            else
+            {
+                saved.HasPriceEstimate = false;
+                saved.EstimatedCostUsd = 0m;
+            }
+            return true;
         }
 
         private UsageLedgerState CreateLedgerState(
@@ -566,7 +633,7 @@ namespace UsagePeek
             Dictionary<DateTime, LocalUsageDay> dailyHistory = includeDailyHistory
                 ? new Dictionary<DateTime, LocalUsageDay>() : null;
             ConversationIndex conversations = includeDailyHistory
-                ? new ConversationIndex(state.SessionParents, ReadSessionTitles()) : null;
+                ? new ConversationIndex(state.SessionParents, ReadSessionTitles(), pricing.IsClaudeCode) : null;
             DateTime last30Start = localToday.AddDays(-29);
             DateTime? firstSeen = state.BaselineFirstSeenAtUtc;
 
@@ -593,7 +660,7 @@ namespace UsagePeek
                 if (!item.HasPriceEstimate)
                 {
                     needsPriceRefresh |= OpenAiModelPrices.IsModelId(item.Model);
-                    if (pricing.IsAntigravity && item.Model != null)
+                    if ((pricing.IsAntigravity || pricing.IsClaudeCode) && item.Model != null)
                     {
                         missingGeminiPrice |= item.Model.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase);
                         missingClaudePrice |= item.Model.StartsWith("claude-", StringComparison.OrdinalIgnoreCase);
@@ -631,7 +698,7 @@ namespace UsagePeek
             }
 
             if (needsPriceRefresh && officialPrices != null) officialPrices.RefreshIfDueAsync();
-            if ((missingGeminiPrice || missingClaudePrice) && officialPrices != null)
+            if ((missingGeminiPrice || missingClaudePrice) && (officialPrices != null || pricing.RefreshClaudePrices))
                 AntigravityPrices.Value.RefreshIfDue(missingGeminiPrice, missingClaudePrice);
 
             return new LocalTokenUsageSnapshot
@@ -859,6 +926,8 @@ namespace UsagePeek
                 item.InputTokens >= 0 &&
                 item.CachedInputTokens >= 0 &&
                 item.CacheWriteInputTokens >= 0 &&
+                item.OneHourCacheWriteInputTokens >= 0 &&
+                item.OneHourCacheWriteInputTokens <= item.CacheWriteInputTokens &&
                 item.OutputTokens >= 0 &&
                 item.ReasoningOutputTokens >= 0 &&
                 item.TotalTokens > 0 &&
@@ -1356,12 +1425,15 @@ namespace UsagePeek
         {
             private readonly Dictionary<string, string> parents;
             private readonly Dictionary<string, string> titles;
+            private readonly bool allowOpaqueSessionIds;
             private readonly Dictionary<string, string> roots = new Dictionary<string, string>(StringComparer.Ordinal);
 
-            public ConversationIndex(Dictionary<string, string> parents, Dictionary<string, string> titles)
+            public ConversationIndex(Dictionary<string, string> parents, Dictionary<string, string> titles,
+                bool allowOpaqueSessionIds)
             {
                 this.parents = parents;
                 this.titles = titles;
+                this.allowOpaqueSessionIds = allowOpaqueSessionIds;
             }
 
             public string FindRoot(string sessionId)
@@ -1370,14 +1442,13 @@ namespace UsagePeek
                 string root;
                 if (roots.TryGetValue(sessionId, out root)) return root;
 
-                Guid parsed;
-                root = Guid.TryParseExact(sessionId, "D", out parsed) ? sessionId : null;
+                root = IsSessionId(sessionId) ? sessionId : null;
                 HashSet<string> seen = null;
                 string parent;
                 while (root != null && parents != null && parents.TryGetValue(root, out parent))
                 {
                     if (seen == null) seen = new HashSet<string>(StringComparer.Ordinal);
-                    if (!seen.Add(root) || !Guid.TryParseExact(parent, "D", out parsed))
+                    if (!seen.Add(root) || !IsSessionId(parent))
                     {
                         root = null;
                         break;
@@ -1386,6 +1457,13 @@ namespace UsagePeek
                 }
                 roots[sessionId] = root;
                 return root;
+            }
+
+            private bool IsSessionId(string value)
+            {
+                if (string.IsNullOrEmpty(value)) return false;
+                Guid parsed;
+                return allowOpaqueSessionIds ? value.Length <= 272 : Guid.TryParseExact(value, "D", out parsed);
             }
 
             public string FindTitle(string sessionId)
@@ -1425,6 +1503,7 @@ namespace UsagePeek
             public long InputTokens { get; set; }
             public long CachedInputTokens { get; set; }
             public long CacheWriteInputTokens { get; set; }
+            public long OneHourCacheWriteInputTokens { get; set; }
             public long OutputTokens { get; set; }
             public long ReasoningOutputTokens { get; set; }
             public long TotalTokens { get; set; }
@@ -1452,6 +1531,7 @@ namespace UsagePeek
                     InputTokens = usage.InputTokens,
                     CachedInputTokens = usage.CachedInputTokens,
                     CacheWriteInputTokens = usage.CacheWriteInputTokens,
+                    OneHourCacheWriteInputTokens = usage.OneHourCacheWriteInputTokens,
                     OutputTokens = usage.OutputTokens,
                     ReasoningOutputTokens = usage.ReasoningOutputTokens,
                     TotalTokens = usage.TotalTokens,
@@ -1467,6 +1547,7 @@ namespace UsagePeek
                     InputTokens = InputTokens,
                     CachedInputTokens = CachedInputTokens,
                     CacheWriteInputTokens = CacheWriteInputTokens,
+                    OneHourCacheWriteInputTokens = OneHourCacheWriteInputTokens,
                     OutputTokens = OutputTokens,
                     ReasoningOutputTokens = ReasoningOutputTokens,
                     TotalTokens = TotalTokens
@@ -1542,6 +1623,7 @@ namespace UsagePeek
             public long InputTokens { get; set; }
             public long CachedInputTokens { get; set; }
             public long CacheWriteInputTokens { get; set; }
+            public long OneHourCacheWriteInputTokens { get; set; }
             public long OutputTokens { get; set; }
             public long ReasoningOutputTokens { get; set; }
             public long TotalTokens { get; set; }
@@ -1593,14 +1675,17 @@ namespace UsagePeek
             private readonly IReadOnlyDictionary<string, ModelTokenPrice> antigravityPrices;
 
             public PricingCatalog(IReadOnlyDictionary<string, ModelTokenPrice> published, bool antigravity = false,
-                IReadOnlyDictionary<string, ModelTokenPrice> antigravityPrices = null)
+                IReadOnlyDictionary<string, ModelTokenPrice> antigravityPrices = null, bool claudeCode = false)
             {
                 this.published = published;
                 IsAntigravity = antigravity;
+                IsClaudeCode = claudeCode;
                 this.antigravityPrices = antigravityPrices;
             }
 
             public bool IsAntigravity { get; private set; }
+            public bool IsClaudeCode { get; private set; }
+            public bool RefreshClaudePrices { get { return IsClaudeCode && antigravityPrices != null; } }
 
             public bool HasPrice(string model)
             {
@@ -1629,20 +1714,35 @@ namespace UsagePeek
                     usage.CacheWriteInputTokens);
                 long regularInput = Math.Max(0L,
                     usage.InputTokens - cached - cacheWrite);
+                long oneHourCache = IsClaudeCode ? Math.Min(cacheWrite, usage.OneHourCacheWriteInputTokens) : 0L;
 
-                if ((regularInput > 0 && !inputRate.HasValue) || (cached > 0 && !cachedRate.HasValue) ||
-                    (cacheWrite > 0 && !cacheWriteRate.HasValue) || (usage.OutputTokens > 0 && !outputRate.HasValue))
+                if (((regularInput > 0 || oneHourCache > 0) && !inputRate.HasValue) ||
+                    (cached > 0 && !cachedRate.HasValue) || (cacheWrite > oneHourCache && !cacheWriteRate.HasValue) ||
+                    (usage.OutputTokens > 0 && !outputRate.HasValue))
                     return null;
 
                 return (regularInput * inputRate.GetValueOrDefault() +
                     cached * cachedRate.GetValueOrDefault() +
-                    cacheWrite * cacheWriteRate.GetValueOrDefault() +
+                    (cacheWrite - oneHourCache) * cacheWriteRate.GetValueOrDefault() +
+                    oneHourCache * inputRate.GetValueOrDefault() * 2m +
                     usage.OutputTokens * outputRate.GetValueOrDefault()) / 1000000m;
             }
 
             private ModelTokenPrice Find(string model)
             {
                 string normalized = (model ?? string.Empty).Trim().ToLowerInvariant();
+                if (IsClaudeCode)
+                {
+                    int date;
+                    if (normalized.Length > 9 && normalized[normalized.Length - 9] == '-' &&
+                        int.TryParse(normalized.Substring(normalized.Length - 8), NumberStyles.None,
+                            CultureInfo.InvariantCulture, out date))
+                        normalized = normalized.Substring(0, normalized.Length - 9);
+                    if (!normalized.StartsWith("claude-", StringComparison.Ordinal)) return null;
+                    ModelTokenPrice claude;
+                    if (antigravityPrices != null && antigravityPrices.TryGetValue(normalized, out claude)) return claude;
+                    return FindAntigravityPrice(normalized);
+                }
                 if (IsAntigravity)
                 {
                     ModelTokenPrice providerPrice = FindAntigravityPrice(normalized);

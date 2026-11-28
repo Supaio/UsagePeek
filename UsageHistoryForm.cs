@@ -297,7 +297,7 @@ namespace UsagePeek
             AddLabel(rankingCard, "会话 · 点击查看明细", 16, 33, 212, 18, 8.2f, UiColors.Secondary);
             AddLabel(rankingCard, "Token · 占比", 232, 33, 106, 18, 8.2f, UiColors.Secondary)
                 .TextAlign = ContentAlignment.MiddleRight;
-            AddLabel(rankingCard, "API 等价估价", 342, 33, 126, 18, 8.2f, UiColors.Secondary)
+            AddLabel(rankingCard, "API 等价估值", 342, 33, 126, 18, 8.2f, UiColors.Secondary)
                 .TextAlign = ContentAlignment.MiddleRight;
             for (int index = 0; index < RankingRows; index++)
             {
@@ -400,16 +400,21 @@ namespace UsagePeek
             displayPrepared = true;
         }
 
+        internal UsageSource CurrentSource { get { return historySource; } }
+
         internal void SetSource(UsageSource source, AntigravityQuotaGroup group = AntigravityQuotaGroup.Gemini)
         {
             bool changed = historySource != source || antigravityGroup != group;
             historySource = source;
             antigravityGroup = group;
             bool isAntigravity = historySource == UsageSource.Antigravity;
+            bool isClaudeCode = historySource == UsageSource.ClaudeCode;
             subtitleLabel.Text = isAntigravity
                 ? "Antigravity 本机 · Token 与分组额度历史"
-                : "OpenAI 与本机 · Token 用量";
-            detailButton.Visible = !isAntigravity;
+                : isClaudeCode
+                    ? "Claude Code 本机 · Token 与额度历史"
+                    : "OpenAI 与本机 · Token 用量";
+            detailButton.Visible = !isAntigravity && !isClaudeCode;
             agGeminiHistoryTab.Visible = isAntigravity;
             agClaudeHistoryTab.Visible = isAntigravity;
             agGeminiHistoryTab.Selected = antigravityGroup == AntigravityQuotaGroup.Gemini;
@@ -420,15 +425,21 @@ namespace UsagePeek
                 : string.Empty;
             sessionTitleLabel.Text = prefix + "5h · 已用趋势";
             weeklyTitleLabel.Text = prefix + "7d · 已用趋势";
-            accountTitleLabel.Text = isAntigravity ? "本机汇总与数据范围" : "官方账号概览";
+            accountTitleLabel.Text = isAntigravity ? "本机汇总与数据范围"
+                : isClaudeCode ? "Claude Code 本机汇总"
+                : "官方账号概览";
             string[] labels = isAntigravity
                 ? new[] { "本机累计 Token", "本机单日峰值", "官方账号累计", "官方用途明细", "重置卡" }
-                : new[] { "累计 Token", "单日峰值", "当前连续使用", "最长连续使用", "最长单轮" };
+                : isClaudeCode
+                    ? new[] { "本机累计 Token", "本机单日峰值", "对话 Token", "子智能体 Token", "活跃天数" }
+                    : new[] { "累计 Token", "单日峰值", "当前连续使用", "最长连续使用", "最长单轮" };
             for (int index = 0; index < accountLabels.Length; index++)
                 accountLabels[index].Text = labels[index];
             footerNoteLabel.Text = isAntigravity
                 ? "Antigravity 本机按 Windows 本地日期汇总  ·  官方账号累计、官方明细与重置卡暂未接入"
-                : "官方按账号日期汇总  ·  本机按 Windows 本地日期汇总";
+                : isClaudeCode
+                    ? "Claude Code 本机按 Windows 本地日期汇总  ·  子智能体用量已归入所属会话"
+                    : "官方按账号日期汇总  ·  本机按 Windows 本地日期汇总";
             tokenLegend.Text = TokenLegendText();
             if (changed)
             {
@@ -462,10 +473,12 @@ namespace UsagePeek
 
         internal Task LoadHistoryAsync()
         {
-            bool canLoad = historySource == UsageSource.Antigravity || quotaHistory != null;
+            bool canLoad = historySource == UsageSource.Antigravity ||
+                historySource == UsageSource.ClaudeCode || quotaHistory != null;
             if (historyReady || !canLoad || IsDisposed || Disposing) return Task.FromResult(0);
+            bool readLedger = historySource == UsageSource.ClaudeCode || (!hasDailySummary && loadingDaily);
             if (historyLoadTask == null || historyLoadTask.IsCompleted)
-                historyLoadTask = ReadHistoryAsync(historyReadRequest, today, !hasDailySummary && loadingDaily,
+                historyLoadTask = ReadHistoryAsync(historyReadRequest, today, readLedger,
                     historySource, antigravityGroup);
             return historyLoadTask;
         }
@@ -477,15 +490,19 @@ namespace UsagePeek
             DateTime untilUtc = readDay.AddDays(1).ToUniversalTime();
             Task<List<QuotaHistorySample>> quotaTask = Task.Run(delegate
             {
-                return source == UsageSource.Antigravity
-                    ? SourceQuotaStatusLine.ReadAntigravityHistory(group, fromUtc, untilUtc)
-                    : quotaHistory.Read(fromUtc, untilUtc);
+                if (source == UsageSource.Antigravity)
+                    return SourceQuotaStatusLine.ReadAntigravityHistory(group, fromUtc, untilUtc);
+                if (source == UsageSource.ClaudeCode)
+                    return SourceQuotaStatusLine.ReadClaudeCodeHistory(fromUtc, untilUtc);
+                return quotaHistory.Read(fromUtc, untilUtc);
             });
             Task<Dictionary<DateTime, LocalUsageDay>> ledgerTask = readLedger ? Task.Run(delegate
             {
-                return source == UsageSource.Antigravity
-                    ? AdditionalUsageReader.ReadAntigravityDailyHistory(DateTime.MinValue, readDay)
-                    : new LocalUsageScanner().ReadDailyHistory(DateTime.MinValue, readDay);
+                if (source == UsageSource.Antigravity)
+                    return AdditionalUsageReader.ReadAntigravityDailyHistory(DateTime.MinValue, readDay);
+                if (source == UsageSource.ClaudeCode)
+                    return AdditionalUsageReader.ReadClaudeCodeDailyHistory(DateTime.MinValue, readDay);
+                return new LocalUsageScanner().ReadDailyHistory(DateTime.MinValue, readDay);
             }) : null;
 
             List<QuotaHistorySample> quota = await quotaTask;
@@ -518,9 +535,49 @@ namespace UsagePeek
             loadingQuota = false;
             historyReady = true;
             dailyTokens = daily;
-            samples = quota;
+            samples = quota ?? new List<QuotaHistorySample>();
             if (historySource == UsageSource.Antigravity) UpdateAntigravityScopeSummary();
+            else if (historySource == UsageSource.ClaudeCode) UpdateClaudeCodeScopeSummary();
             SetRange(localDays.Length);
+        }
+
+        private void UpdateClaudeCodeScopeSummary()
+        {
+            long lifetime = 0L;
+            long peak = 0L;
+            long conversation = 0L;
+            long subagent = 0L;
+            int activeDays = 0;
+            LocalTokenUsageSnapshot local = displayedSnapshot == null ? null : displayedSnapshot.LocalTokenUsage;
+            if (local != null && local.Lifetime != null && local.Lifetime.HasData)
+                lifetime = local.Lifetime.TotalTokens;
+            if (dailyTokens != null && dailyTokens.Count > 0)
+            {
+                long summed = 0L;
+                foreach (LocalUsageDay day in dailyTokens.Values)
+                {
+                    if (day == null || day.TotalTokens <= 0) continue;
+                    activeDays++;
+                    summed += day.TotalTokens;
+                    if (day.TotalTokens > peak) peak = day.TotalTokens;
+                    long convTokens;
+                    if (day.CategoryTokens.TryGetValue(LocalUsageCategory.Conversation, out convTokens))
+                        conversation += convTokens;
+                    long subTokens;
+                    if (day.CategoryTokens.TryGetValue(LocalUsageCategory.Subagent, out subTokens))
+                        subagent += subTokens;
+                }
+                if (lifetime <= 0L) lifetime = summed;
+            }
+            accountValues[0].Text = lifetime > 0L ? DisplayFormatting.FormatTokens(lifetime) : "—";
+            accountValues[1].Text = peak > 0L ? DisplayFormatting.FormatTokens(peak) : "—";
+            accountValues[2].Text = conversation > 0L ? DisplayFormatting.FormatTokens(conversation) : (lifetime > 0L ? "0" : "—");
+            accountValues[3].Text = subagent > 0L ? DisplayFormatting.FormatTokens(subagent) : (lifetime > 0L ? "0" : "—");
+            accountValues[4].Text = activeDays > 0 ? activeDays.ToString("N0") + " 天" : "—";
+            string planSuffix = displayedSnapshot != null && !string.IsNullOrWhiteSpace(displayedSnapshot.PlanType)
+                ? "  ·  会员 " + displayedSnapshot.PlanType.Trim()
+                : string.Empty;
+            accountSource.Text = "Claude Code 本机账本与 5h / 7d 额度历史（子智能体已归入所属会话）" + planSuffix;
         }
 
         private void UpdateAntigravityScopeSummary()
@@ -569,10 +626,13 @@ namespace UsagePeek
             bool resetRange = resetView && (page != 0 || localDays.Length != 7 || daySelect.SelectedIndex != 0);
             if (resetView && categoryFilter >= 0) SetCategoryFilter(-1);
             AccountTokenUsageSnapshot account = snapshot == null ? null : snapshot.AccountTokenUsage;
-            accountSource.Text = account == null ? "官方账号记录暂不可用"
-                : (snapshot.IsStale ? "缓存记录" : "账号同步") + "  ·  " +
-                    (snapshot.FetchedAtUtc == DateTime.MinValue ? "更新时间未知"
-                        : snapshot.FetchedAtUtc.ToLocalTime().ToString("MM/dd HH:mm"));
+            if (historySource == UsageSource.Codex)
+            {
+                accountSource.Text = account == null ? "官方账号记录暂不可用"
+                    : (snapshot.IsStale ? "缓存记录" : "账号同步") + "  ·  " +
+                        (snapshot.FetchedAtUtc == DateTime.MinValue ? "更新时间未知"
+                            : snapshot.FetchedAtUtc.ToLocalTime().ToString("MM/dd HH:mm"));
+            }
             if (!sourceChanged)
             {
                 if (resetRange) SetRange(7, true);
@@ -606,6 +666,10 @@ namespace UsagePeek
             if (historySource == UsageSource.Antigravity)
             {
                 UpdateAntigravityScopeSummary();
+            }
+            else if (historySource == UsageSource.ClaudeCode)
+            {
+                UpdateClaudeCodeScopeSummary();
             }
             else
             {
@@ -707,8 +771,8 @@ namespace UsagePeek
             quotaEndUtc = hasQuotaAnchor ? samples[anchor].AtUtc : (now >= from && now < until ? now : until);
             DateTime sessionStart = quotaEndUtc - SessionChartDuration;
             DateTime weeklyStart = quotaEndUtc - WeeklyChartDuration;
-            showSessionChart = false;
-            for (int index = anchor; hasQuotaAnchor && index >= 0 && samples[index].AtUtc >= sessionStart; index--)
+            showSessionChart = historySource == UsageSource.ClaudeCode;
+            for (int index = anchor; !showSessionChart && hasQuotaAnchor && index >= 0 && samples[index].AtUtc >= sessionStart; index--)
             {
                 if (!samples[index].SessionUsedPercent.HasValue) continue;
                 showSessionChart = true;
@@ -717,6 +781,17 @@ namespace UsagePeek
             ApplyQuotaCardLayout();
             UpdateQuotaNote(sessionChart, sessionNote, sessionStart, false);
             UpdateQuotaNote(weeklyChart, weeklyNote, weeklyStart, true);
+        }
+
+        private bool HasQuotaWindowSamples(bool weekly, DateTime start)
+        {
+            if (!hasQuotaAnchor) return false;
+            int end = FirstQuotaSampleAtOrAfter(quotaEndUtc.AddTicks(1));
+            for (int index = end - 1; index >= 0 && samples[index].AtUtc >= start; index--)
+            {
+                if (samples[index].UsedPercent(weekly).HasValue) return true;
+            }
+            return false;
         }
 
         private void ApplyQuotaCardLayout()
@@ -733,7 +808,7 @@ namespace UsagePeek
         {
             chart.AccessibleDescription = FormatQuotaTime(start) + " – " + FormatQuotaTime(quotaEndUtc);
             if (loadingQuota) note.Text = "正在读取额度记录…";
-            else if (!hasQuotaAnchor) note.Text = "该范围暂无额度采样";
+            else if (!HasQuotaWindowSamples(weekly, start)) note.Text = "该范围暂无额度采样";
             else
             {
                 DateTime? reset = LatestReset(weekly, start);
@@ -979,10 +1054,10 @@ namespace UsagePeek
 
         private string TokenLegendText()
         {
-            if (historySource == UsageSource.Antigravity)
+            if (historySource == UsageSource.Antigravity || historySource == UsageSource.ClaudeCode)
             {
                 string filterName = categoryFilter < 0 ? "本机用途（点分类筛选）"
-                    : (categoryFilter == Categories.Length - 1 ? "未知" : CategoryNames[categoryFilter]) + "（再点取消）";
+                    : (historySource == UsageSource.Antigravity && categoryFilter == Categories.Length - 1 ? "未知" : CategoryNames[categoryFilter]) + "（再点取消）";
                 return "彩柱  " + filterName + "  ·  无官方明细";
             }
             return "灰柱  官方总量    ·    彩柱  " + (categoryFilter < 0
@@ -1024,7 +1099,7 @@ namespace UsagePeek
             string categoryName = category < 0 ? string.Empty
                 : (historySource == UsageSource.Antigravity && category == Categories.Length - 1 ? "未知" : CategoryNames[category]);
             string localLabel = category < 0 ? "本机" : "本机" + categoryName;
-            if (historySource == UsageSource.Antigravity)
+            if (historySource == UsageSource.Antigravity || historySource == UsageSource.ClaudeCode)
                 return localLabel + " " + FormatHistoryTokens(localTotal, exact);
             return "官方 " + FormatHistoryTokens(official, exact) +
                 "   ·   " + localLabel + " " + FormatHistoryTokens(localTotal, exact);

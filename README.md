@@ -32,7 +32,7 @@ Codex 通过本机只读接口和会话元数据获取用量，Claude Code 和 A
 可从 [GitHub Releases](https://github.com/Supaio/UsagePeek/releases) 或
 [GitLab Releases](https://gitlab.com/Supaio/usagepeek/-/releases) 下载同版本单文件版，
 也可以[直接下载最新版 UsagePeek.exe](https://gitlab.com/Supaio/usagepeek/-/releases/permalink/latest/downloads/UsagePeek.exe)。
-也可直接下载 [3.1.1 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v3.1.1/dist/UsagePeek.exe)。
+也可直接下载 [3.2.0 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v3.2.0/dist/UsagePeek.exe)。
 无需安装 UsagePeek；放在个人目录后直接运行。同步 Codex 或 Antigravity 时，请打开并登录对应的 Windows 桌面版。
 Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈希，诊断技术详情可查看完整值。
 
@@ -46,7 +46,8 @@ Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈�
 下的会话与子智能体计数，支持 `CLAUDE_CONFIG_DIR`。Antigravity 读取
 `.gemini/antigravity*/conversations` 下的本机会话数据库，以持久账本记录已采集的 Token 和 API 等价估值。
 
-新版用量面板在 100% 缩放时宽 450 像素。Codex 的 60 秒 TPS 图支持 K 线、柱形和折线，
+用量面板在 100% 缩放时宽约 450 像素。Codex、Claude Code 和 Antigravity 的 TPS 图
+显示最近 30 秒，支持每秒一格的 K 线、柱形和折线，读数采用近 5 秒的本机输出均速。
 5 小时和 7 天额度各有独立图表。近 7 天 Token 图可悬停查看日用量。
 Codex 的图表优先采用官方每日记录，也可显示本机记录。Claude Code 和 Antigravity 的图表使用
 各自的本机记录。
@@ -59,8 +60,10 @@ Codex 使用 Windows 桌面版自带的本地后端读取账户额度。
 桌宠胶囊每 3 秒依次显示 Codex 倒计时、AGY · Gemini 倒计时、AGY · CG（Claude／GPT）倒计时和总 TPS。
 总 TPS 按同一个 5 秒窗口汇总两端的输出；Antigravity 的输出按已写入本机记录的 Token 估算。
 
-Claude Code 通过 CLI 状态栏同步额度。在 Claude Code 页面点击“复制连接设置”，将 `statusLine` 合并到其设置文件并重新打开 Claude Code。已有自定义状态栏时，先保留原配置。
-UsagePeek 只在本机保存额度字段和同步时间。
+Claude Code 页面支持 5 小时和 7 天额度、额度历史、本机用量账本、API 等价估值、模型占比和会话排行。
+本机账本按回复去重，并将子智能体用量归到所属会话。
+在 Claude Code 页面点击“复制连接设置”，将 `statusLine` 合并到 CLI 设置文件并重新打开 Claude Code。已有自定义状态栏时，先保留原配置。
+UsagePeek 从状态栏保存额度、同步时间和可用的网关支出上限。
 [Claude Code 状态栏](https://code.claude.com/docs/en/statusline)
 
 - 5 小时 Session 与 7 天 Weekly 用量、剩余量和重置倒计时。
@@ -270,7 +273,7 @@ cd usagepeek
 
 ```json
 {
-  "version": "3.1.1",
+  "version": "3.2.0",
   "url": "https://example.com/releases/UsagePeek.exe",
   "sha256": "64 位十六进制 SHA-256",
   "notes": "更新说明"

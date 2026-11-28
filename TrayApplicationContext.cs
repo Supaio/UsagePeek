@@ -19,6 +19,7 @@ namespace UsagePeek
         private readonly CodexTpsMonitor tpsMonitor = new CodexTpsMonitor(LocalUsageScanner.ResolveCodexHome());
         private readonly AntigravityTpsMonitor antigravityTpsMonitor = new AntigravityTpsMonitor(
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini"));
+        private readonly ClaudeCodeTpsMonitor claudeCodeTpsMonitor = new ClaudeCodeTpsMonitor();
         private readonly System.Threading.CancellationTokenSource antigravityLifetime = new System.Threading.CancellationTokenSource();
         private readonly ResetCreditNotificationTracker resetCreditNotificationTracker;
         private readonly ExchangeRateService exchangeRateService;
@@ -306,7 +307,7 @@ namespace UsagePeek
                 cache.Save(snapshot);
                 form.ShowSnapshot(snapshot, null);
                 petForm.SetLiveUsage(snapshot);
-                if (historyDialog != null) historyDialog.SetUsage(snapshot);
+                if (historyDialog != null && historyDialog.CurrentSource == UsageSource.Codex) historyDialog.SetUsage(snapshot);
                 UpdateTrayText(snapshot, false);
                 if (resetCreditExpiry != null)
                 {
@@ -316,7 +317,7 @@ namespace UsagePeek
                 {
                     ShowResetCreditGrant(resetCreditGrant);
                 }
-                if (historyDialog != null)
+                if (historyDialog != null && historyDialog.CurrentSource == UsageSource.Codex)
                     await historyDialog.LoadHistoryAsync();
             }
             catch (Exception ex)
@@ -328,7 +329,7 @@ namespace UsagePeek
                     lastSnapshot.IsStale = true;
                     form.ShowSnapshot(lastSnapshot, ex.Message);
                     petForm.SetUsage(lastSnapshot);
-                    if (historyDialog != null) historyDialog.SetUsage(lastSnapshot);
+                    if (historyDialog != null && historyDialog.CurrentSource == UsageSource.Codex) historyDialog.SetUsage(lastSnapshot);
                     UpdateTrayText(lastSnapshot, true);
                 }
                 else
@@ -352,18 +353,22 @@ namespace UsagePeek
 
         private void UpdateTpsPolling()
         {
-            tpsTimer.Enabled = !exiting && (petForm.Visible || form.IsLiveChartVisible || form.IsAntigravityLiveChartVisible);
+            tpsTimer.Enabled = !exiting && (petForm.Visible || form.IsLiveChartVisible ||
+                form.IsAntigravityLiveChartVisible || form.IsClaudeCodeLiveChartVisible);
         }
 
         private async Task PollCodexTpsAsync()
         {
-            if (exiting || pollingTps || (!petForm.Visible && !form.IsLiveChartVisible && !form.IsAntigravityLiveChartVisible)) return;
+            if (exiting || pollingTps || (!petForm.Visible && !form.IsLiveChartVisible &&
+                !form.IsAntigravityLiveChartVisible && !form.IsClaudeCodeLiveChartVisible)) return;
             pollingTps = true;
             try
             {
                 DateTime observedAtUtc = DateTime.UtcNow;
                 bool sampleAntigravity = petForm.Visible || form.IsAntigravityLiveChartVisible;
+                bool sampleClaudeCode = form.IsClaudeCodeLiveChartVisible;
                 double? antigravityRate = null;
+                double? claudeCodeRate = null;
                 SourceQuotaSnapshot antigravityQuota = null;
                 CodexTpsReading reading = await Task.Run(delegate
                 {
@@ -373,6 +378,10 @@ namespace UsagePeek
                         antigravityRate = antigravityTpsMonitor.Poll(observedAtUtc);
                         antigravityQuota = SourceQuotaStatusLine.Load(AdditionalUsageSource.Antigravity);
                     }
+                    if (sampleClaudeCode)
+                    {
+                        claudeCodeRate = claudeCodeTpsMonitor.Poll(observedAtUtc);
+                    }
                     return codex;
                 });
                 if (exiting) return;
@@ -381,6 +390,10 @@ namespace UsagePeek
                 {
                     form.SetAntigravityLiveTps(observedAtUtc, antigravityRate);
                     ApplyAntigravityPetQuota(antigravityQuota);
+                }
+                if (sampleClaudeCode)
+                {
+                    form.SetClaudeCodeLiveTps(observedAtUtc, claudeCodeRate);
                 }
                 if (petForm.Visible && sampleAntigravity)
                 {
@@ -457,6 +470,21 @@ namespace UsagePeek
                         return AdditionalUsageReader.UpdateAntigravityEstimateAudit(agLocal, rateCopy);
                     });
                 }
+                AdditionalUsageTotals ccTotals = form.CurrentClaudeCodeTotals;
+                if (ccTotals != null && ccTotals.LocalUsage != null)
+                {
+                    LocalTokenUsageSnapshot ccLocal = ccTotals.LocalUsage;
+                    CurrencyDisplayState rateCopy = new CurrencyDisplayState
+                    {
+                        ShowCny = currencyState.ShowCny,
+                        UsdToCnyRate = currencyState.UsdToCnyRate,
+                        RateDateUtc = currencyState.RateDateUtc
+                    };
+                    ccTotals.EstimateAudit = await Task.Run(delegate
+                    {
+                        return AdditionalUsageReader.UpdateClaudeCodeEstimateAudit(ccLocal, rateCopy);
+                    });
+                }
                 form.SetCurrencyState(currencyState);
                 string date = rate.RateDateUtc.HasValue
                     ? rate.RateDateUtc.Value.ToLocalTime().ToString("yyyy-MM-dd")
@@ -476,7 +504,10 @@ namespace UsagePeek
                 if (historyDialog != null && historyDialog.Visible)
                 {
                     historyDialog.SetUsage(form.CurrentSource == UsageSource.Antigravity
-                        ? form.BuildAntigravityUsageSnapshot() : lastSnapshot);
+                        ? form.BuildAntigravityUsageSnapshot()
+                        : form.CurrentSource == UsageSource.ClaudeCode
+                            ? form.BuildClaudeCodeUsageSnapshot()
+                            : lastSnapshot);
                 }
             }
         }
@@ -635,12 +666,17 @@ namespace UsagePeek
         {
             if (historyDialog != null && historyDialog.Visible) return;
             bool isAntigravity = form.CurrentSource == UsageSource.Antigravity;
-            UsageSnapshot target = isAntigravity ? form.BuildAntigravityUsageSnapshot() : lastSnapshot;
+            bool isClaudeCode = form.CurrentSource == UsageSource.ClaudeCode;
+            UsageSnapshot target = isAntigravity
+                ? form.BuildAntigravityUsageSnapshot()
+                : isClaudeCode
+                    ? form.BuildClaudeCodeUsageSnapshot()
+                    : lastSnapshot;
             if (target == null || target.LocalTokenUsage == null ||
                 target.LocalTokenUsage.ModelUsage == null ||
                 target.LocalTokenUsage.ModelUsage.Count == 0)
             {
-                if (!isAntigravity) form.ShowSource(UsageSource.Codex);
+                if (!isAntigravity && !isClaudeCode) form.ShowSource(UsageSource.Codex);
                 ShowDetails();
                 form.ShowTransientStatus("暂无模型分组数据，请先刷新。", true);
                 return;
@@ -711,6 +747,11 @@ namespace UsagePeek
                 dialog.SetSource(UsageSource.Antigravity, form.SelectedAntigravityGroup);
                 dialog.SetUsage(form.BuildAntigravityUsageSnapshot(), true);
             }
+            else if (form.CurrentSource == UsageSource.ClaudeCode)
+            {
+                dialog.SetSource(UsageSource.ClaudeCode);
+                dialog.SetUsage(form.BuildClaudeCodeUsageSnapshot(), true);
+            }
             else
             {
                 dialog.SetSource(UsageSource.Codex);
@@ -770,6 +811,13 @@ namespace UsagePeek
                 local = agTotals == null ? null : agTotals.LocalUsage;
                 auditToShow = (agTotals == null ? null : agTotals.EstimateAudit)
                     ?? AdditionalUsageReader.UpdateAntigravityEstimateAudit(local, currencyState);
+            }
+            else if (form.CurrentSource == UsageSource.ClaudeCode)
+            {
+                AdditionalUsageTotals ccTotals = form.CurrentClaudeCodeTotals;
+                local = ccTotals == null ? null : ccTotals.LocalUsage;
+                auditToShow = (ccTotals == null ? null : ccTotals.EstimateAudit)
+                    ?? AdditionalUsageReader.UpdateClaudeCodeEstimateAudit(local, currencyState);
             }
             using (UsageBreakdownForm dialog = UsageBreakdownForm.ForEstimate(auditToShow, local))
             {

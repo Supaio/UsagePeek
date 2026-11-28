@@ -16,9 +16,11 @@ internal static class AdditionalUsageQa
         try
         {
             VerifyClaudeLogs(Path.Combine(root, "projects"));
+            VerifyClaudeTps(Path.Combine(root, "claude-tps"));
             VerifyAntigravityDatabases(Path.Combine(root, "gemini"));
             VerifyAntigravityPublishedPrices();
             VerifyStatusLinePayloads();
+            VerifyClaudeCodeQuotaHistory(Path.Combine(root, "claude-quota-history"));
             VerifyAntigravityQuotaWindows();
             VerifyAntigravityPlan();
             VerifyAntigravityDesktopStatus();
@@ -43,10 +45,11 @@ internal static class AdditionalUsageQa
         string project = Path.Combine(root, "project");
         string agents = Path.Combine(project, "test-session", "subagents");
         Directory.CreateDirectory(agents);
-        File.WriteAllLines(Path.Combine(project, "test-session.jsonl"), new[]
+        string sessionLog = Path.Combine(project, "test-session.jsonl");
+        File.WriteAllLines(sessionLog, new[]
         {
-            ClaudeRecord("msg_1", Day, 30, 1, 15, 10),
-            ClaudeRecord("msg_1", Day, 30, 5, 15, 10),
+            ClaudeRecord("msg_1", Day, 30, 1, 15, 10, "claude-sonnet-4-6", 7),
+            ClaudeRecord("msg_1", Day, 30, 5, 15, 10, "claude-sonnet-4-6", 7),
             ClaudeRecord("msg_2", Day.AddDays(-1), 2, 3, 0, 0),
             ClaudeRecord("msg_3", Day.AddDays(-30), 10, 3, 0, 0),
             "{\"type\":\"assistant\",\"usage\":"
@@ -62,15 +65,56 @@ internal static class AdditionalUsageQa
         Check(totals.RecentDays.Count == 2 && totals.RecentDays[Day] == 64 && totals.RecentDays[Day.AddDays(-1)] == 5,
             "Claude: the activity overview gets dates and deduplicated daily counts");
         Check(!totals.Partial, "Claude: an unfinished final record leaves valid history available");
+        LocalTokenUsageSnapshot usage = totals.LocalUsage;
+        LocalUsageDay today = usage.DailyHistory[Day];
+        Check(usage.ModelUsage.Exists(model => model.Model == "claude-sonnet-4-6" && model.TotalTokens == 60) &&
+            today.CategoryTokens[LocalUsageCategory.Conversation] == 60 &&
+            today.CategoryTokens[LocalUsageCategory.Subagent] == 4 &&
+            today.Conversations["test-session"].TotalTokens == 64 && today.Conversations["test-session"].Subagents.Count == 1,
+            "Claude: deduplicated model and subagent totals roll up to the parent session");
+        Check(usage.Today.PricedTokens == 60 && usage.Today.EstimatedCostUsd == 0.00024m,
+            "Claude: published rates account for input, output, cache hits, and both cache write periods");
+        File.WriteAllLines(sessionLog, new[] { ClaudeRecord("msg_1", Day, 30, 8, 15, 10, "claude-sonnet-4-6", 7) });
+        AdditionalUsageTotals revised = Read(AdditionalUsageSource.ClaudeCode, root);
+        Check(revised.LocalTotal == 85 && revised.Today == 67 && revised.Yesterday == 5 &&
+            revised.LocalUsage.EstimateTotals.AddedTokens == 3 && revised.LocalUsage.Today.EstimatedCostUsd == 0.000285m &&
+            Read(AdditionalUsageSource.ClaudeCode, root).LocalTotal == 85,
+            "Claude: the persistent ledger preserves older logs and only adds newly reported output");
         Check(Read(AdditionalUsageSource.ClaudeCode, Path.Combine(root, "missing")).LocalTotal == 0,
             "Claude: a new installation has no local usage yet");
     }
 
-    private static string ClaudeRecord(string id, DateTime day, int input, int output, int write, int read)
+    private static void VerifyClaudeTps(string root)
     {
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, "live.jsonl");
+        string copy = Path.Combine(root, "copy.jsonl");
+        DateTime now = LocalNoonUtc(Day);
+        string initial = ClaudeRecord("msg_live", Day, 70, 5, 10, 3) + "\n";
+        File.WriteAllText(path, initial);
+        File.WriteAllText(copy, initial);
+        var monitor = new ClaudeCodeTpsMonitor(root);
+        Check(monitor.Poll(now) == 0, "Claude TPS: the first sample establishes a baseline");
+        string updated = ClaudeRecord("msg_live", Day, 70, 25, 10, 3) + "\n";
+        File.AppendAllText(path, updated);
+        File.AppendAllText(copy, updated);
+        Check(monitor.Poll(now.AddSeconds(1)) == 4 && monitor.Poll(now.AddSeconds(2)) == 4 &&
+            monitor.Poll(now.AddSeconds(6)) == 0,
+            "Claude TPS: dated output growth across copies counts once and leaves the five-second window");
+        Check(!new ClaudeCodeTpsMonitor(Path.Combine(root, "missing")).Poll(now).HasValue,
+            "Claude TPS: a missing installation has no sample");
+    }
+
+    private static string ClaudeRecord(string id, DateTime day, int input, int output, int write, int read,
+        string model = null, int oneHourWrite = 0)
+    {
+        string name = model == null ? "" : "\"model\":\"" + model + "\",";
+        string cacheCreation = oneHourWrite == 0 ? "" :
+            ",\"cache_creation\":{\"ephemeral_1h_input_tokens\":" + oneHourWrite +
+            ",\"ephemeral_5m_input_tokens\":" + (write - oneHourWrite) + "}";
         return "{\"type\":\"assistant\",\"timestamp\":\"" + LocalNoonUtc(day).ToString("o", CultureInfo.InvariantCulture) +
-            "\",\"message\":{\"id\":\"" + id + "\",\"usage\":{\"input_tokens\":" + input + ",\"output_tokens\":" +
-            output + ",\"cache_creation_input_tokens\":" + write + ",\"cache_read_input_tokens\":" + read + "}}}";
+            "\",\"message\":{" + name + "\"id\":\"" + id + "\",\"usage\":{\"input_tokens\":" + input + ",\"output_tokens\":" +
+            output + ",\"cache_creation_input_tokens\":" + write + ",\"cache_read_input_tokens\":" + read + cacheCreation + "}}}";
     }
 
     private static void VerifyAntigravityDatabases(string gemini)
@@ -133,6 +177,12 @@ internal static class AdditionalUsageQa
         Check(claude.Windows.Count == 2 && claude.Windows[0].RemainingPercent == 28.5m &&
             claude.Windows[0].ResetsAtUtc == AdditionalUsageReader.FromUnixSeconds(1900000000) &&
             claude.Windows[1].RemainingPercent == 100, "Claude quota: convert used to remaining and preserve zero and reset timestamp");
+        var spendOnly = SourceQuotaStatusLine.ParseClaudeCodeStatusLine(
+            "{\"rate_limits\":{\"spend_limit\":{\"used_percentage\":0,\"used_usd\":0,\"limit_usd\":100}}}", now);
+        Check(claude.ClaudeSpendLimit.UsedPercent == 40 && spendOnly.ClaudeSpendLimit.UsedUsd == 0 &&
+            spendOnly.ClaudeSpendLimit.LimitUsd == 100 && spendOnly.GetClaudeCodeQuota() == null &&
+            SourceQuotaStatusLine.ShouldStoreClaudeCodeQuota(null, spendOnly),
+            "Claude quota: an official gateway budget is stored separately from subscription windows");
 
         SourceQuotaSnapshot google = SourceQuotaStatusLine.ParseAntigravityDesktop(null,
             "{\"response\":{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-weekly\",\"remainingFraction\":0.9378,\"resetInSeconds\":60}," +
@@ -148,6 +198,36 @@ internal static class AdditionalUsageQa
         Check(SourceQuotaStatusLine.BuildConfiguration(AdditionalUsageSource.Antigravity, @"C:\UsagePeek.exe") == null &&
             SourceQuotaStatusLine.TryRun(new[] { "--capture-source-quota", "antigravity" }),
             "Antigravity desktop: the retired CLI hook is ignored and no setup command is offered");
+    }
+
+    private static void VerifyClaudeCodeQuotaHistory(string root)
+    {
+        DateTime now = LocalNoonUtc(Day);
+        SourceQuotaSnapshot initial = SourceQuotaStatusLine.ParseClaudeCodeStatusLine(
+            "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":40,\"resets_at\":1900000000}," +
+            "\"seven_day\":{\"used_percentage\":75,\"resets_at\":1900000500}}}", now);
+        SourceQuotaSnapshot waiting = SourceQuotaStatusLine.ParseClaudeCodeStatusLine("{}", now.AddSeconds(1));
+        Check(!SourceQuotaStatusLine.ShouldStoreClaudeCodeQuota(initial, waiting) &&
+            !SourceQuotaStatusLine.ShouldStoreClaudeCodeQuota(initial, initial),
+            "Claude quota: empty and duplicate responses preserve the last good snapshot");
+
+        SourceQuotaSnapshot partial = SourceQuotaStatusLine.ParseClaudeCodeStatusLine(
+            "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":99,\"resets_at\":1700000000}," +
+            "\"seven_day\":{\"used_percentage\":80,\"resets_at\":1900000500}}}", now.AddMinutes(1));
+        UsageSnapshot quota = partial.GetClaudeCodeQuota();
+        Check(quota.Primary == null && quota.Secondary.UsedPercent == 80 && quota.FetchedAtUtc == now.AddMinutes(1) &&
+            SourceQuotaStatusLine.ShouldStoreClaudeCodeQuota(initial, partial) &&
+            !SourceQuotaStatusLine.ShouldStoreClaudeCodeQuota(partial, initial),
+            "Claude quota: an expired 5-hour window stays unavailable alongside a fresh weekly window");
+
+        var history = new QuotaHistory(root);
+        history.Record(initial.GetClaudeCodeQuota());
+        history.Record(quota);
+        var samples = history.Read(now, now.AddMinutes(2));
+        Check(samples.Count == 2 && samples[0].SessionUsedPercent == 40 && samples[0].WeeklyUsedPercent == 75 &&
+            samples[1].SessionUsedPercent == null && samples[1].WeeklyUsedPercent == 80 &&
+            samples[1].WeeklyResetsAtUtc == AdditionalUsageReader.FromUnixSeconds(1900000500),
+            "Claude quota history: both windows are recorded independently with reset times");
     }
 
     private static void VerifyAntigravityPublishedPrices()
@@ -300,7 +380,7 @@ internal static class AdditionalUsageQa
         DateTime now = DateTime.UtcNow;
         string sql = "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);";
         string first = "INSERT INTO gen_metadata VALUES(1," + SqlBlob(GenerationAt(10, now.AddSeconds(-1))) + ");";
-        string incomplete = SqlBlob(Generation(1532, 1, 1, 0, Day, false));
+        const string incomplete = "zeroblob(8388609)";
         string damagedRow = "INSERT INTO gen_metadata VALUES(3," + incomplete + ");";
         IntPtr a = Open(Path.Combine(store, "conversation.db"), "PRAGMA journal_mode=WAL;" + sql + first + damagedRow);
         IntPtr b = Open(Path.Combine(backup, "conversation.db"), "PRAGMA journal_mode=WAL;" + sql + first + damagedRow);
@@ -308,12 +388,12 @@ internal static class AdditionalUsageQa
         {
             var monitor = new AntigravityTpsMonitor(root);
             Check(monitor.Poll(now) == 0, "Antigravity TPS: one unreadable row does not prevent a usable baseline");
-            string sample = SqlBlob(GenerationAt(40, now.AddSeconds(-20)));
+            string sample = SqlBlob(GenerationAt(40, now.AddDays(-3)));
             string second = "INSERT INTO gen_metadata VALUES(2," + sample + ");";
             Execute(a, second);
             Execute(b, second);
             Check(monitor.Poll(now.AddSeconds(1)) == 8,
-                "Antigravity TPS: newly committed output counts once across stores, even after a long generation");
+                "Antigravity TPS: newly committed output counts once across stores, independent of its stored timestamp");
 
             Execute(a, "UPDATE gen_metadata SET data=" + incomplete + " WHERE idx=2;");
             Execute(b, "UPDATE gen_metadata SET data=" + incomplete + " WHERE idx=2;");
@@ -323,6 +403,13 @@ internal static class AdditionalUsageQa
             Check(monitor.Poll(now.AddSeconds(3)) == 8, "Antigravity TPS: a recovered row is not counted again");
             Check(monitor.Poll(now.AddSeconds(6)) == 0,
                 "Antigravity TPS: completed output leaves the same 5-second sampling window as Codex");
+
+            string large = SqlBlob(Message(1, Message(2, new byte[2 * 1024 * 1024]),
+                Message(4, Value(3, 60))));
+            Execute(a, "INSERT INTO gen_metadata VALUES(4," + large + ");");
+            Execute(b, "INSERT INTO gen_metadata VALUES(4," + large + ");");
+            Check(monitor.Poll(now.AddSeconds(7)) == 12,
+                "Antigravity TPS: large output records without a timestamp contribute to the live rate");
         }
         finally { Close(a); Close(b); }
 

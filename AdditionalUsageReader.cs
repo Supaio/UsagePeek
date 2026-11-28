@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Security;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -38,88 +39,65 @@ namespace UsagePeek
                     RecentDays[day.Key] = day.Value.TotalTokens;
         }
 
-        public void Add(long tokens, DateTime recordedAtUtc, DateTime localToday)
-        {
-            DateTime day = recordedAtUtc.ToLocalTime().Date;
-            if (day > localToday || tokens <= 0) return;
-            if (tokens > long.MaxValue - LocalTotal)
-            {
-                Partial = true;
-                return;
-            }
-
-            LocalTotal += tokens;
-            if (day == localToday) Today += tokens;
-            if (day == localToday.AddDays(-1)) Yesterday += tokens;
-            if (day >= localToday.AddDays(-29)) Last30Days += tokens;
-            if (day >= localToday.AddDays(-6))
-            {
-                long existing;
-                RecentDays.TryGetValue(day, out existing);
-                RecentDays[day] = existing + tokens;
-            }
-        }
     }
 
     internal static class AdditionalUsageReader
     {
-        private const int MaximumLogLineLength = 8 * 1024 * 1024;
+        internal const int MaximumLogLineLength = 8 * 1024 * 1024;
         private static readonly DateTime UnixEpoch =
             new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        private static readonly object AntigravityAuditSync = new object();
-
-        private struct UsageEvent
-        {
-            public long Tokens;
-            public DateTime AtUtc;
-        }
+        private static readonly object EstimateAuditSync = new object();
 
         public static AdditionalUsageTotals Read(AdditionalUsageSource source, CancellationToken cancellation)
         {
-            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string config = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
-            string root = source == AdditionalUsageSource.ClaudeCode
-                ? Path.Combine(string.IsNullOrWhiteSpace(config) ? Path.Combine(home, ".claude") : config, "projects")
-                : Path.Combine(home, ".gemini");
-            AdditionalUsageTotals totals = Read(source, root, DateTime.Today, cancellation, AntigravityLedgerPath());
-            if (source == AdditionalUsageSource.Antigravity)
-                totals.EstimateAudit = UpdateAntigravityEstimateAudit(totals.LocalUsage, null);
+            bool claudeCode = source == AdditionalUsageSource.ClaudeCode;
+            string root = claudeCode ? ResolveClaudeCodeProjects()
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini");
+            AdditionalUsageTotals totals = Read(source, root, DateTime.Today, cancellation,
+                claudeCode ? ClaudeCodeLedgerPath() : AntigravityLedgerPath());
+            totals.EstimateAudit = claudeCode ? UpdateClaudeCodeEstimateAudit(totals.LocalUsage, null)
+                : UpdateAntigravityEstimateAudit(totals.LocalUsage, null);
             return totals;
         }
 
+        internal static string ResolveClaudeCodeProjects()
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string config = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+            return Path.Combine(string.IsNullOrWhiteSpace(config) ? Path.Combine(home, ".claude") : config, "projects");
+        }
+
         internal static AdditionalUsageTotals Read(AdditionalUsageSource source, string root,
-            DateTime localToday, CancellationToken cancellation, string antigravityLedgerPath = null)
+            DateTime localToday, CancellationToken cancellation, string persistentLedgerPath = null)
         {
             AdditionalUsageTotals totals = new AdditionalUsageTotals();
             if (source == AdditionalUsageSource.Antigravity)
             {
-                string path = antigravityLedgerPath ?? Path.Combine(root, "usagepeek-antigravity-ledger.json");
-                ReadAntigravity(root, path, localToday, totals, cancellation, antigravityLedgerPath != null);
+                string path = persistentLedgerPath ?? Path.Combine(root, "usagepeek-antigravity-ledger.json");
+                ReadAntigravity(root, path, localToday, totals, cancellation, persistentLedgerPath != null);
                 return totals;
             }
 
-            Dictionary<string, UsageEvent> events = new Dictionary<string, UsageEvent>(StringComparer.Ordinal);
+            var events = new Dictionary<string, LocalUsageScanner.UsageLedgerEvent>(StringComparer.Ordinal);
+            var sessionParents = new Dictionary<string, string>(StringComparer.Ordinal);
+            int filesScanned = 0;
             try
             {
                 JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = MaximumLogLineLength };
                 foreach (string path in FindClaudeLogs(root, totals))
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    ReadClaudeLog(path, json, totals, events, cancellation);
+                    if (ReadClaudeLog(path, json, totals, events, cancellation, sessionParents, 0)) filesScanned++;
                 }
             }
             catch (DirectoryNotFoundException) { }
             catch (IOException) { totals.Partial = true; }
             catch (UnauthorizedAccessException) { totals.Partial = true; }
             catch (SecurityException) { totals.Partial = true; }
-            catch (DllNotFoundException) { totals.Partial = true; }
-            catch (EntryPointNotFoundException) { totals.Partial = true; }
-
-            foreach (UsageEvent item in events.Values)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                totals.Add(item.Tokens, item.AtUtc, localToday);
-            }
+            string claudeLedger = persistentLedgerPath ?? Path.Combine(root, "usagepeek-claude-code-ledger.json");
+            totals.SetLocalUsage(LocalUsageScanner.ReconcileClaudeCode(claudeLedger,
+                events.Values.Where(item => item.EventUtc.ToLocalTime().Date <= localToday.Date).ToList(),
+                sessionParents, filesScanned, localToday, cancellation, persistentLedgerPath != null), localToday);
             return totals;
         }
 
@@ -130,9 +108,25 @@ namespace UsagePeek
 
         public static EstimateAudit UpdateAntigravityEstimateAudit(LocalTokenUsageSnapshot usage, CurrencyDisplayState currency)
         {
-            lock (AntigravityAuditSync)
+            return UpdateEstimateAudit("antigravity-estimate-audit.json", usage, currency);
+        }
+
+        public static Dictionary<DateTime, LocalUsageDay> ReadClaudeCodeDailyHistory(DateTime firstDay, DateTime lastDay)
+        {
+            return new LocalUsageScanner(null, ClaudeCodeLedgerPath(), null).ReadDailyHistory(firstDay, lastDay, true);
+        }
+
+        public static EstimateAudit UpdateClaudeCodeEstimateAudit(LocalTokenUsageSnapshot usage, CurrencyDisplayState currency)
+        {
+            return UpdateEstimateAudit("claude-code-estimate-audit.json", usage, currency);
+        }
+
+        private static EstimateAudit UpdateEstimateAudit(string fileName, LocalTokenUsageSnapshot usage,
+            CurrencyDisplayState currency)
+        {
+            lock (EstimateAuditSync)
             {
-                var cache = new UsageCache(Path.Combine(Path.GetDirectoryName(AntigravityLedgerPath()), "antigravity-estimate-audit.json"));
+                var cache = new UsageCache(Path.Combine(Path.GetDirectoryName(AntigravityLedgerPath()), fileName));
                 UsageSnapshot saved = cache.Load();
                 EstimateAudit audit = (saved == null ? null : saved.EstimateAudit) ?? new EstimateAudit();
                 CurrencyDisplayState rate = currency ?? new CurrencyDisplayState
@@ -155,6 +149,11 @@ namespace UsagePeek
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "UsagePeek", "antigravity-usage-ledger.json");
+        }
+
+        private static string ClaudeCodeLedgerPath()
+        {
+            return Path.Combine(Path.GetDirectoryName(AntigravityLedgerPath()), "claude-code-usage-ledger.json");
         }
 
         private static void ReadAntigravity(string root, string ledgerPath, DateTime localToday,
@@ -210,7 +209,7 @@ namespace UsagePeek
                     yield return database;
         }
 
-        private static IEnumerable<string> FindClaudeLogs(string root, AdditionalUsageTotals totals)
+        internal static IEnumerable<string> FindClaudeLogs(string root, AdditionalUsageTotals totals)
         {
             Stack<string> directories = new Stack<string>();
             directories.Push(root);
@@ -243,59 +242,111 @@ namespace UsagePeek
             return new string[0];
         }
 
-        private static void ReadClaudeLog(string path, JavaScriptSerializer json, AdditionalUsageTotals totals,
-            Dictionary<string, UsageEvent> events, CancellationToken cancellation)
+        internal static bool ReadClaudeLog(string path, JavaScriptSerializer json, AdditionalUsageTotals totals,
+            Dictionary<string, LocalUsageScanner.UsageLedgerEvent> events, CancellationToken cancellation,
+            Dictionary<string, string> sessionParents, int tailBytes)
         {
             try
             {
+                DirectoryInfo folder = Directory.GetParent(path);
+                string logId = ClaudeIdentifier(Path.GetFileNameWithoutExtension(path));
+                string parentSession = folder.Name == "subagents" && folder.Parent != null
+                    ? ClaudeIdentifier(folder.Parent.Name) : null;
                 using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader reader = new StreamReader(stream))
                 {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
+                    bool partialLine = tailBytes > 0 && stream.Length > tailBytes;
+                    if (partialLine)
                     {
-                        cancellation.ThrowIfCancellationRequested();
-                        if (line.Length > MaximumLogLineLength)
+                        stream.Position = stream.Length - tailBytes - 1;
+                        partialLine = stream.ReadByte() != '\n';
+                    }
+                    using (StreamReader reader = new StreamReader(stream))
+                    {
+                        if (partialLine) reader.ReadLine();
+                        string line;
+                        while ((line = reader.ReadLine()) != null)
                         {
-                            totals.Partial = true;
-                            continue;
+                            cancellation.ThrowIfCancellationRequested();
+                            if (line.Length > MaximumLogLineLength) { totals.Partial = true; continue; }
+                            if (line.IndexOf("\"assistant\"", StringComparison.Ordinal) < 0 ||
+                                line.IndexOf("\"usage\"", StringComparison.Ordinal) < 0) continue;
+                            ReadClaudeUsage(ParseObject(json, line), logId, parentSession, events, sessionParents, totals);
                         }
-                        if (line.IndexOf("\"assistant\"", StringComparison.Ordinal) < 0 ||
-                            line.IndexOf("\"usage\"", StringComparison.Ordinal) < 0) continue;
-
-                        IDictionary<string, object> record = ParseObject(json, line);
-                        if (ReadText(record, "type") != "assistant") continue;
-                        IDictionary<string, object> message = ReadObject(record, "message");
-                        IDictionary<string, object> usage = ReadObject(message, "usage");
-                        string id = ReadText(message, "id");
-                        DateTime timestamp;
-                        if (usage == null || string.IsNullOrWhiteSpace(id) ||
-                            !DateTime.TryParse(ReadText(record, "timestamp"), CultureInfo.InvariantCulture,
-                                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out timestamp)) continue;
-
-                        decimal tokens = (decimal)Count(usage, "input_tokens") + Count(usage, "output_tokens") +
-                            Count(usage, "cache_creation_input_tokens") + Count(usage, "cache_read_input_tokens");
-                        if (tokens <= long.MaxValue) Merge(events, id, (long)tokens, timestamp);
-                        else totals.Partial = true;
                     }
                 }
+                return true;
             }
-            catch (IOException) { totals.Partial = true; }
-            catch (UnauthorizedAccessException) { totals.Partial = true; }
+            catch (IOException) { totals.Partial = true; return false; }
+            catch (UnauthorizedAccessException) { totals.Partial = true; return false; }
         }
 
-        private static void Merge(Dictionary<string, UsageEvent> events, string id, long tokens, DateTime timestamp)
+        private static void ReadClaudeUsage(IDictionary<string, object> record, string logId, string parentSession,
+            Dictionary<string, LocalUsageScanner.UsageLedgerEvent> events, Dictionary<string, string> parents,
+            AdditionalUsageTotals totals)
         {
-            if (tokens <= 0) return;
-            UsageEvent previous;
+            if (ReadText(record, "type") != "assistant") return;
+            var message = ReadObject(record, "message");
+            var usage = ReadObject(message, "usage");
+            string id = ClaudeIdentifier(ReadText(message, "id"));
+            DateTime timestamp;
+            if (usage == null || id == null || !DateTime.TryParse(ReadText(record, "timestamp"),
+                CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out timestamp)) return;
+
+            var creation = ReadObject(usage, "cache_creation");
+            long oneHour = Count(creation, "ephemeral_1h_input_tokens");
+            decimal write = Math.Max(Count(usage, "cache_creation_input_tokens"),
+                (decimal)oneHour + Count(creation, "ephemeral_5m_input_tokens"));
+            long cached = Count(usage, "cache_read_input_tokens");
+            decimal input = Count(usage, "input_tokens") + write + cached;
+            long output = Count(usage, "output_tokens");
+            decimal total = input + output;
+            if (total > long.MaxValue) { totals.Partial = true; return; }
+            if (total == 0) return;
+
+            string session = ClaudeIdentifier(ReadText(record, "sessionId")) ?? logId;
+            object sidechain;
+            bool subagent = parentSession != null || record.TryGetValue("isSidechain", out sidechain) && true.Equals(sidechain);
+            if (subagent)
+            {
+                string rootSession = parentSession ?? session;
+                string agent = ClaudeIdentifier(ReadText(record, "agentId")) ?? (parentSession == null ? null : logId);
+                if (rootSession != null && agent != null)
+                {
+                    session = rootSession + ":agent:" + agent;
+                    if (parents != null) parents[session] = rootSession;
+                }
+            }
+            string model = ClaudeIdentifier(ReadText(message, "model"));
+            if (model != null && !model.StartsWith("claude-", StringComparison.OrdinalIgnoreCase)) model = null;
+            var item = LocalUsageScanner.UsageLedgerEvent.From(id, timestamp, model ?? "未知模型",
+                subagent ? LocalUsageCategory.Subagent : LocalUsageCategory.Conversation, new LocalUsageScanner.TokenVector
+                {
+                    TotalTokens = (long)total, InputTokens = (long)input, CachedInputTokens = cached,
+                    CacheWriteInputTokens = (long)write, OneHourCacheWriteInputTokens = oneHour, OutputTokens = output
+                }, session, null);
+            LocalUsageScanner.UsageLedgerEvent previous;
             if (events.TryGetValue(id, out previous))
             {
-                // The same response can be logged once per content block and copied into a branch.
-                tokens = Math.Max(tokens, previous.Tokens);
-                if (previous.AtUtc < timestamp) timestamp = previous.AtUtc;
+                var owner = previous.Category == LocalUsageCategory.Conversation || item.Category != LocalUsageCategory.Conversation
+                    ? previous : item;
+                var largest = item.TotalTokens > previous.TotalTokens ? item : previous;
+                largest.EventUtc = previous.EventUtc < item.EventUtc ? previous.EventUtc : item.EventUtc;
+                largest.Category = owner.Category;
+                largest.SessionId = owner.SessionId;
+                if (largest.Model == "未知模型") largest.Model = previous.Model == "未知模型" ? item.Model : previous.Model;
+                item = largest;
             }
-            events[id] = new UsageEvent { Tokens = tokens, AtUtc = timestamp };
+            events[id] = item;
+        }
+
+        private static string ClaudeIdentifier(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.Length > 128) return null;
+            foreach (char ch in value)
+                if ((ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') &&
+                    ch != '-' && ch != '_' && ch != '.') return null;
+            return value;
         }
 
         internal static IDictionary<string, object> ParseObject(JavaScriptSerializer json, string text)
