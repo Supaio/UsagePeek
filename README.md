@@ -32,7 +32,7 @@ Codex 通过本机只读接口和会话元数据获取用量，Claude Code 和 A
 可从 [GitHub Releases](https://github.com/Supaio/UsagePeek/releases) 或
 [GitLab Releases](https://gitlab.com/Supaio/usagepeek/-/releases) 下载同版本单文件版，
 也可以[直接下载最新版 UsagePeek.exe](https://gitlab.com/Supaio/usagepeek/-/releases/permalink/latest/downloads/UsagePeek.exe)。
-也可直接下载 [3.1.0 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v3.1.0/dist/UsagePeek.exe)。
+也可直接下载 [3.1.1 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v3.1.1/dist/UsagePeek.exe)。
 无需安装 UsagePeek；放在个人目录后直接运行。同步 Codex 或 Antigravity 时，请打开并登录对应的 Windows 桌面版。
 Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈希，诊断技术详情可查看完整值。
 
@@ -56,7 +56,7 @@ Antigravity 从正在运行的 Windows 桌面版读取会员等级、AI Credits�
 
 Codex 使用 Windows 桌面版自带的本地后端读取账户额度。
 
-桌宠胶囊轮流显示 Codex 倒计时、Antigravity 倒计时和总 TPS。Antigravity 的两组额度在每轮交替显示。
+桌宠胶囊每 3 秒依次显示 Codex 倒计时、AGY · Gemini 倒计时、AGY · CG（Claude／GPT）倒计时和总 TPS。
 总 TPS 按同一个 5 秒窗口汇总两端的输出；Antigravity 的输出按已写入本机记录的 Token 估算。
 
 Claude Code 通过 CLI 状态栏同步额度。在 Claude Code 页面点击“复制连接设置”，将 `statusLine` 合并到其设置文件并重新打开 Claude Code。已有自定义状态栏时，先保留原配置。
@@ -270,7 +270,7 @@ cd usagepeek
 
 ```json
 {
-  "version": "3.1.0",
+  "version": "3.1.1",
   "url": "https://example.com/releases/UsagePeek.exe",
   "sha256": "64 位十六进制 SHA-256",
   "notes": "更新说明"

@@ -45,6 +45,7 @@ namespace UsagePeek
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
+            EnableModalEntrance = true;
 
             BrandMarkControl brandMark = new BrandMarkControl();
             brandMark.Location = new Point(20, 21);

@@ -50,6 +50,14 @@ namespace UsagePeek
         private DateTime liveEndUtc;
         private float? livePointer;
         private double liveScrollSeconds;
+        private readonly Stopwatch motionWatch = new Stopwatch();
+        private float revealProgress = 1f;
+        private bool revealAnimating;
+        private float ripplePhase = -1f;
+        private SpringFloat guideX = new SpringFloat(0f, 520f, 38f);
+        private SpringFloat guideY = new SpringFloat(0f, 520f, 38f);
+        private bool guideInitialized;
+        private bool guideActive;
 
         private struct LivePoint
         {
@@ -199,6 +207,76 @@ namespace UsagePeek
             Invalidate();
         }
 
+        public void ReplayReveal()
+        {
+            if (!UiMotion.ShouldAnimate(this))
+            {
+                revealProgress = 1f;
+                revealAnimating = false;
+                ripplePhase = -1f;
+                UiMotionHub.Unregister(this);
+                Invalidate();
+                return;
+            }
+            revealProgress = 0f;
+            revealAnimating = true;
+            ripplePhase = -1f;
+            motionWatch.Restart();
+            StartMotionClock();
+            Invalidate();
+        }
+
+        private void StartMotionClock()
+        {
+            if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this)) return;
+            UiMotionHub.Register(this, this, StepMotion);
+        }
+
+        private bool StepMotion(float dt)
+        {
+            if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this))
+            {
+                revealProgress = 1f;
+                revealAnimating = false;
+                ripplePhase = -1f;
+                return false;
+            }
+
+            bool moving = false;
+            if (revealAnimating)
+            {
+                float elapsed = (float)motionWatch.Elapsed.TotalSeconds;
+                const float revealDuration = 0.26f;
+                const float rippleStart = 0.22f;
+                const float rippleEnd = 0.68f;
+                revealProgress = elapsed >= revealDuration ? 1f : UiMotion.EaseOutQuint(elapsed / revealDuration);
+                if (elapsed >= rippleStart && elapsed < rippleEnd)
+                {
+                    ripplePhase = (elapsed - rippleStart) / (rippleEnd - rippleStart);
+                    moving = true;
+                }
+                else if (elapsed >= rippleEnd)
+                {
+                    revealProgress = 1f;
+                    revealAnimating = false;
+                    ripplePhase = -1f;
+                }
+                else
+                {
+                    moving = true;
+                }
+            }
+
+            if (guideActive)
+            {
+                moving |= guideX.Step(dt);
+                moving |= guideY.Step(dt);
+            }
+
+            Invalidate();
+            return moving;
+        }
+
         public void SetPeriod(UsageChartPeriod period)
         {
             if (Period == period) return;
@@ -206,8 +284,11 @@ namespace UsagePeek
             selected = -1;
             quotaPointer = null;
             livePointer = null;
+            guideInitialized = false;
+            guideActive = false;
             UpdateDescription();
             UpdateLiveScroll();
+            if (UiMotion.ShouldAnimate(this)) ReplayReveal();
         }
 
         public void SetLiveStyle(LiveChartStyle style)
@@ -217,7 +298,10 @@ namespace UsagePeek
             if (Period != UsageChartPeriod.LiveTps) return;
             selected = -1;
             livePointer = null;
+            guideInitialized = false;
+            guideActive = false;
             UpdateDescription();
+            if (UiMotion.ShouldAnimate(this)) ReplayReveal();
         }
 
         public void SetQuotaLoading()
@@ -344,6 +428,8 @@ namespace UsagePeek
             if (!Focused || quotaPointer.HasValue || livePointer.HasValue) SetSelected(-1);
             quotaPointer = null;
             livePointer = null;
+            guideInitialized = false;
+            guideActive = false;
             Invalidate();
         }
 
@@ -351,6 +437,15 @@ namespace UsagePeek
         {
             base.OnVisibleChanged(e);
             UpdateLiveScroll();
+            if (!Visible)
+            {
+                revealProgress = 1f;
+                revealAnimating = false;
+                ripplePhase = -1f;
+                guideInitialized = false;
+                guideActive = false;
+                UiMotionHub.Unregister(this);
+            }
         }
 
         private void UpdateLiveScroll()
@@ -370,7 +465,11 @@ namespace UsagePeek
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && liveScrollTimer != null) liveScrollTimer.Dispose();
+            if (disposing)
+            {
+                UiMotionHub.Unregister(this);
+                if (liveScrollTimer != null) liveScrollTimer.Dispose();
+            }
             base.Dispose(disposing);
         }
 
@@ -379,6 +478,8 @@ namespace UsagePeek
             base.OnLostFocus(e);
             quotaPointer = null;
             livePointer = null;
+            guideInitialized = false;
+            guideActive = false;
             SetSelected(-1);
             Invalidate();
         }
@@ -600,6 +701,15 @@ namespace UsagePeek
                 current.Add(GetPoint(index, plot, column));
             }
 
+            bool animate = UiMotion.ShouldAnimate(this);
+            bool clippingReveal = animate && revealProgress < 0.999f;
+            GraphicsState revealState = clippingReveal ? graphics.Save() : null;
+            if (clippingReveal)
+            {
+                graphics.SetClip(RectangleF.FromLTRB(plot.Left - 8f, plot.Top - 10f,
+                    plot.Left + (plot.Width + 16f) * revealProgress, plot.Bottom + 10f), CombineMode.Intersect);
+            }
+
             using (LinearGradientBrush area = new LinearGradientBrush(plot,
                 UiDrawing.WithAlpha(accent, UiTheme.IsDark ? 82 : 58),
                 UiDrawing.WithAlpha(accent, 0), LinearGradientMode.Vertical))
@@ -642,6 +752,17 @@ namespace UsagePeek
                     PointF point = GetPoint(index, plot, column);
                     if (isLast && !isSel)
                     {
+                        if (animate && ripplePhase >= 0f && ripplePhase <= 1f)
+                        {
+                            float rippleRadius = 5f + 9.5f * UiMotion.EaseOutQuint(ripplePhase);
+                            int rippleAlpha = (int)Math.Round((1f - ripplePhase) * (UiTheme.IsDark ? 115 : 85));
+                            if (rippleAlpha > 2)
+                            {
+                                using (Pen ring = new Pen(UiDrawing.WithAlpha(accent, rippleAlpha), 1.4f))
+                                    graphics.DrawEllipse(ring, point.X - rippleRadius, point.Y - rippleRadius,
+                                        rippleRadius * 2f, rippleRadius * 2f);
+                            }
+                        }
                         using (SolidBrush aura = new SolidBrush(UiDrawing.WithAlpha(accent, UiTheme.IsDark ? 56 : 42)))
                             graphics.FillEllipse(aura, point.X - 6.5f, point.Y - 6.5f, 13f, 13f);
                     }
@@ -650,6 +771,8 @@ namespace UsagePeek
                         radius * 2 + 2.8f, radius * 2 + 2.8f);
                     graphics.FillEllipse(pointBrush, point.X - radius, point.Y - radius, radius * 2, radius * 2);
                 }
+
+                if (revealState != null) graphics.Restore(revealState);
 
                 if (selected >= 0)
                 {
@@ -933,7 +1056,10 @@ namespace UsagePeek
         private void DrawLiveBuckets(Graphics graphics, RectangleF plot, double maximum)
         {
             GraphicsState state = graphics.Save();
-            graphics.SetClip(RectangleF.FromLTRB(plot.Left, plot.Top - 2, plot.Right, plot.Bottom + 2),
+            float clipRight = UiMotion.ShouldAnimate(this) && revealProgress < 0.999f
+                ? plot.Left + plot.Width * revealProgress
+                : plot.Right;
+            graphics.SetClip(RectangleF.FromLTRB(plot.Left, plot.Top - 2, clipRight, plot.Bottom + 2),
                 CombineMode.Intersect);
             float bucketWidth = plot.Width * LiveBucketSeconds / LiveChartSeconds;
             float barWidth = bucketWidth * 0.54f;
@@ -1005,7 +1131,11 @@ namespace UsagePeek
         {
             if (livePoints.Count == 0) return;
             GraphicsState canvas = graphics.Save();
-            graphics.SetClip(RectangleF.FromLTRB(plot.Left, plot.Top - 8, plot.Right + 8, plot.Bottom + 8), CombineMode.Intersect);
+            bool animate = UiMotion.ShouldAnimate(this);
+            float clipRight = animate && revealProgress < 0.999f
+                ? plot.Left + (plot.Width + 8f) * revealProgress
+                : plot.Right + 8f;
+            graphics.SetClip(RectangleF.FromLTRB(plot.Left, plot.Top - 8, clipRight, plot.Bottom + 8), CombineMode.Intersect);
             using (LinearGradientBrush fill = new LinearGradientBrush(plot,
                 UiDrawing.WithAlpha(UiColors.Accent, 37), UiDrawing.WithAlpha(UiColors.Accent, 3), LinearGradientMode.Vertical))
             using (Pen rising = new Pen(UiColors.Success, 2.15f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
@@ -1041,8 +1171,17 @@ namespace UsagePeek
                     if (latest.Speed.Value == 0)
                         graphics.DrawLine(unchanged, mark.X, plot.Bottom, plot.Right, plot.Bottom);
                     Color marker = latest.Speed.Value == 0 ? UiColors.Muted : UiColors.Accent;
-                    using (SolidBrush halo = new SolidBrush(UiDrawing.WithAlpha(marker, 45)))
-                        graphics.FillEllipse(halo, mark.X - 7, mark.Y - 7, 14, 14);
+                    float haloRadius = 7f;
+                    int haloAlpha = 45;
+                    if (animate && liveScrollTimer != null && liveScrollTimer.Enabled && latest.Speed.Value > 0)
+                    {
+                        double phase = (Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency) * 3.1d;
+                        float breath = 0.5f + 0.5f * (float)Math.Sin(phase);
+                        haloRadius = 5.5f + 3.2f * breath;
+                        haloAlpha = (int)Math.Round(26 + 34 * (1f - breath * 0.45f));
+                    }
+                    using (SolidBrush halo = new SolidBrush(UiDrawing.WithAlpha(marker, haloAlpha)))
+                        graphics.FillEllipse(halo, mark.X - haloRadius, mark.Y - haloRadius, haloRadius * 2f, haloRadius * 2f);
                     using (SolidBrush markerFill = new SolidBrush(marker))
                         graphics.FillEllipse(markerFill, mark.X - 3, mark.Y - 3, 6, 6);
                 }
@@ -1175,6 +1314,15 @@ namespace UsagePeek
             bool hasReset = false;
             if (quotaHistory == null) return false;
 
+            bool animate = UiMotion.ShouldAnimate(this);
+            bool clippingReveal = animate && revealProgress < 0.999f;
+            GraphicsState revealState = clippingReveal ? graphics.Save() : null;
+            if (clippingReveal)
+            {
+                graphics.SetClip(RectangleF.FromLTRB(plot.Left - 8f, plot.Top - 10f,
+                    plot.Left + (plot.Width + 16f) * revealProgress, plot.Bottom + 10f), CombineMode.Intersect);
+            }
+
             using (LinearGradientBrush area = new LinearGradientBrush(plot,
                 UiDrawing.WithAlpha(accent, UiTheme.IsDark ? 76 : 52),
                 UiDrawing.WithAlpha(accent, 0), LinearGradientMode.Vertical))
@@ -1237,12 +1385,24 @@ namespace UsagePeek
                 if (lastDrawn.HasValue)
                 {
                     PointF end = lastDrawn.Value;
+                    if (animate && ripplePhase >= 0f && ripplePhase <= 1f)
+                    {
+                        float rippleRadius = 4.5f + 9f * UiMotion.EaseOutQuint(ripplePhase);
+                        int rippleAlpha = (int)Math.Round((1f - ripplePhase) * (UiTheme.IsDark ? 115 : 85));
+                        if (rippleAlpha > 2)
+                        {
+                            using (Pen ring = new Pen(UiDrawing.WithAlpha(accent, rippleAlpha), 1.4f))
+                                graphics.DrawEllipse(ring, end.X - rippleRadius, end.Y - rippleRadius,
+                                    rippleRadius * 2f, rippleRadius * 2f);
+                        }
+                    }
                     using (SolidBrush aura = new SolidBrush(UiDrawing.WithAlpha(accent, UiTheme.IsDark ? 56 : 42)))
                         graphics.FillEllipse(aura, end.X - 6f, end.Y - 6f, 12f, 12f);
                     graphics.FillEllipse(backdrop, end.X - 4.2f, end.Y - 4.2f, 8.4f, 8.4f);
                     graphics.FillEllipse(dot, end.X - 2.8f, end.Y - 2.8f, 5.6f, 5.6f);
                 }
             }
+            if (revealState != null) graphics.Restore(revealState);
             return hasReset;
         }
 
@@ -1259,10 +1419,31 @@ namespace UsagePeek
 
         private void DrawGuide(Graphics graphics, RectangleF plot, Pen guide, PointF point, string label, Font font, Color accent)
         {
-            graphics.DrawLine(guide, point.X, plot.Top, point.X, plot.Bottom);
+            PointF drawn = point;
+            if (UiMotion.ShouldAnimate(this))
+            {
+                if (!guideInitialized)
+                {
+                    guideX.Snap(point.X);
+                    guideY.Snap(point.Y);
+                    guideInitialized = true;
+                    guideActive = true;
+                }
+                else if (Math.Abs(guideX.Target - point.X) > 0.25f || Math.Abs(guideY.Target - point.Y) > 0.25f)
+                {
+                    guideX.Target = point.X;
+                    guideY.Target = point.Y;
+                    guideActive = true;
+                    StartMotionClock();
+                }
+                drawn = new PointF(
+                    Math.Max(plot.Left, Math.Min(plot.Right, guideX.Value)),
+                    Math.Max(plot.Top, Math.Min(plot.Bottom, guideY.Value)));
+            }
+            graphics.DrawLine(guide, drawn.X, plot.Top, drawn.X, plot.Bottom);
             if (string.IsNullOrEmpty(label)) return;
-            graphics.DrawLine(guide, plot.Left, point.Y, plot.Right, point.Y);
-            Rectangle bounds = new Rectangle((int)Math.Round(plot.Right + 3), (int)Math.Round(point.Y - 10), 56, 21);
+            graphics.DrawLine(guide, plot.Left, drawn.Y, plot.Right, drawn.Y);
+            Rectangle bounds = new Rectangle((int)Math.Round(plot.Right + 3), (int)Math.Round(drawn.Y - 10), 56, 21);
             using (GraphicsPath pill = UiDrawing.RoundedRectangle(bounds, 6))
             using (SolidBrush fill = new SolidBrush(accent))
                 graphics.FillPath(fill, pill);

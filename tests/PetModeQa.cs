@@ -795,13 +795,26 @@ internal static class PetModeQa
                 "combined capsule starts on Codex dates");
             form.UpdateTpsPage(3000);
             Check(provider.GetValue(form) == gemini && text.GetValue(form) == null,
-                "Antigravity dates are between Codex and total TPS");
+                "Gemini dates follow Codex");
             form.UpdateTpsPage(6000);
+            Check(provider.GetValue(form) == claude && text.GetValue(form) == null,
+                "Claude/GPT dates follow Gemini in the same rotation");
+            form.UpdateTpsPage(9000);
             Check(provider.GetValue(form) == null && (string)text.GetValue(form) == "≈ 32.5 TPS" &&
                 (string)caption.GetValue(form) == "总 TPS · Codex + AGY", "total TPS combines both measured sources");
             form.UpdateTpsPage(12000);
+            Check(provider.GetValue(form) == null && text.GetValue(form) == null,
+                "the four-page rotation returns to Codex after twelve seconds");
+            form.UpdateTpsPage(15000);
+            Check(provider.GetValue(form) == gemini, "every rotation visits Gemini before Claude/GPT");
+
+            form.SetAntigravityQuotas(null, claude);
+            form.UpdateTpsPage(3000);
             Check(provider.GetValue(form) == claude,
-                "the next Antigravity slot displays the other model group");
+                "the available Antigravity group follows Codex when the other is missing");
+            form.UpdateTpsPage(6000);
+            Check(provider.GetValue(form) == null && (string)text.GetValue(form) == "≈ 32.5 TPS",
+                "total TPS follows the only available Antigravity group");
         }
     }
 

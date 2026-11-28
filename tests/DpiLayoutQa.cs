@@ -38,6 +38,7 @@ internal static class DpiLayoutQa
         VerifyAccessibleButtons();
         VerifyThemeChanges();
         VerifyRoundedRepaint();
+        VerifySpringMotion();
 
         if (failures > 0)
         {
@@ -410,6 +411,8 @@ internal static class DpiLayoutQa
             AssertEqual(false, planBadge.Visible,
                 "Antigravity hides the plan pill when PlanType is empty");
             List<AntigravityQuotaGroupCard> agGroups = AllControls(panel).OfType<AntigravityQuotaGroupCard>().ToList();
+            AssertEqual(true, form.IsAntigravityLiveChartVisible && FindControl<GlyphButtonControl>(panel, "TPS").Selected,
+                "Antigravity defaults to the live TPS chart just like Codex");
             AssertEqual(2, agGroups.Count, "Antigravity renders both Gemini and Claude/GPT quota group cards");
             AssertEqual(true, agGroups[0].Visible && agGroups[1].Visible && agGroups[0].Right < agGroups[1].Left,
                 "Antigravity places the two model group ring cards side by side");
@@ -1226,6 +1229,58 @@ internal static class DpiLayoutQa
         MethodInfo handler = control.GetType().GetMethod(hovered ? "OnMouseEnter" : "OnMouseLeave",
             BindingFlags.Instance | BindingFlags.NonPublic);
         handler.Invoke(control, new object[] { EventArgs.Empty });
+    }
+
+    private static void VerifySpringMotion()
+    {
+        SpringFloat spring = new SpringFloat(0f, 320f, 30f);
+        spring.Target = 100f;
+        bool running = true;
+        for (int frame = 0; frame < 120 && running; frame++)
+            running = spring.Step(1f / 60f);
+        AssertEqual(false, running, "spring physics settles cleanly within 2 seconds");
+        AssertEqual(100f, spring.Value, "settled spring lands exactly on target");
+        AssertEqual(0f, spring.Velocity, "settled spring clears velocity for zero idle drift");
+
+        SpringFloat clamped = new SpringFloat(0f, 380f, 34f);
+        clamped.Target = 50f;
+        clamped.Step(0.5f);
+        AssertEqual(true, !float.IsNaN(clamped.Value) && !float.IsInfinity(clamped.Value) &&
+            clamped.Value > 0f && clamped.Value < 100f,
+            "spring physics substeps large frame deltas without blowing up");
+
+        using (Control dummy = new Control())
+        using (AnimatedSegmentChrome dockChrome = new AnimatedSegmentChrome(dummy, null, 220f, 24f))
+        {
+            dockChrome.SetTargetExternal(3f, 112f, true);
+            dockChrome.SetTargetExternal(83f, 112f, false);
+            bool midMoving = dockChrome.StepExternal(0.08f);
+            float midX = dockChrome.CurrentThumb(2, 30).X;
+            AssertEqual(true, midMoving && midX > 8f && midX < 78f,
+                "dock segment pill glides smoothly through intermediate positions");
+            for (int f = 0; f < 180 && midMoving; f++) midMoving = dockChrome.StepExternal(1f / 60f);
+            AssertEqual(false, midMoving, "dock segment pill settles cleanly");
+            AssertEqual(83f, dockChrome.CurrentThumb(2, 30).X, "dock segment pill lands on exact target X");
+        }
+
+        using (MainForm form = new MainForm())
+        {
+            form.Opacity = 0d;
+            form.Show();
+            AssertEqual(false, UiMotion.ShouldAnimate(form), "zero-opacity test forms stay deterministic");
+            UsageCardControl card = FindControl<UsageCardControl>(form);
+            UsageActivityControl activity = FindControl<UsageActivityControl>(form);
+            AdditionalUsagePanel panel = FindControl<AdditionalUsagePanel>(form);
+            card.ReplayEntrance(0);
+            activity.ReplayReveal();
+            panel.ReplayEntrance();
+            form.Hide();
+            form.Opacity = 1d;
+            form.Location = new Point(-10000, -10000);
+            form.Show();
+            AssertEqual(false, UiMotion.ShouldAnimate(form), "off-screen render previews stay deterministic");
+            form.Hide();
+        }
     }
 
     private static bool CornersMatch(Control control, Color backdrop)

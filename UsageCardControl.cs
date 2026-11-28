@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -9,6 +10,12 @@ namespace UsagePeek
     {
         internal const int RowHeight = 120;
         private readonly string windowTitle;
+        private readonly Stopwatch staggerWatch = new Stopwatch();
+        private SpringFloat ringPercent = new SpringFloat(0f, 220f, 25f);
+        private SpringFloat hoverBlend = new SpringFloat(0f, 380f, 34f);
+        private int staggerDelayMs;
+        private bool hovered;
+        private bool hasDisplayedInitial;
         private UsageWindowSnapshot window;
 
         public UsageCardControl(string title)
@@ -30,7 +37,119 @@ namespace UsagePeek
             window = value;
             AccessibleName = WindowLabel + (value == null ? "，暂无额度数据" :
                 "，已用 " + value.UsedPercent + "%");
+            float target = value == null ? 0f : Math.Max(0, Math.Min(100, value.UsedPercent));
+            if (UiMotion.ShouldAnimate(this) && value != null)
+            {
+                if (!hasDisplayedInitial)
+                {
+                    hasDisplayedInitial = true;
+                    ringPercent.Snap(0f);
+                }
+                ringPercent.Target = target;
+                staggerDelayMs = 0;
+                StartAnimClock();
+            }
+            else
+            {
+                hasDisplayedInitial = value != null;
+                ringPercent.Snap(target);
+                staggerDelayMs = 0;
+                if (hoverBlend.IsSettled) UiMotionHub.Unregister(this);
+            }
             Invalidate();
+        }
+
+        public void ReplayEntrance(int delayMs)
+        {
+            float target = window == null ? 0f : Math.Max(0, Math.Min(100, window.UsedPercent));
+            if (!UiMotion.ShouldAnimate(this) || window == null)
+            {
+                ringPercent.Snap(target);
+                staggerDelayMs = 0;
+                Invalidate();
+                return;
+            }
+            hasDisplayedInitial = true;
+            ringPercent.Snap(0f);
+            ringPercent.Target = target;
+            staggerDelayMs = Math.Max(0, delayMs);
+            staggerWatch.Restart();
+            StartAnimClock();
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            hovered = true;
+            if (UiMotion.ShouldAnimate(this))
+            {
+                hoverBlend.Target = 1f;
+                StartAnimClock();
+            }
+            else
+            {
+                hoverBlend.Snap(1f);
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hovered = false;
+            if (UiMotion.ShouldAnimate(this))
+            {
+                hoverBlend.Target = 0f;
+                StartAnimClock();
+            }
+            else
+            {
+                hoverBlend.Snap(0f);
+                Invalidate();
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible)
+            {
+                UiMotionHub.Unregister(this);
+                staggerDelayMs = 0;
+                ringPercent.Snap(window == null ? 0f : Math.Max(0, Math.Min(100, window.UsedPercent)));
+                hoverBlend.Snap(0f);
+                hovered = false;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) UiMotionHub.Unregister(this);
+            base.Dispose(disposing);
+        }
+
+        private void StartAnimClock()
+        {
+            if (IsDisposed || Disposing) return;
+            UiMotionHub.Register(this, this, StepAnimation);
+        }
+
+        private bool StepAnimation(float dt)
+        {
+            if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this)) return false;
+            bool moving = hoverBlend.Step(dt);
+            if (staggerDelayMs > 0 && staggerWatch.Elapsed.TotalMilliseconds < staggerDelayMs)
+            {
+                moving = true;
+            }
+            else
+            {
+                staggerDelayMs = 0;
+                moving |= ringPercent.Step(dt);
+            }
+            Invalidate();
+            return moving;
         }
 
         private string WindowLabel
@@ -54,7 +173,16 @@ namespace UsagePeek
                 return;
             }
 
-            UiDrawing.DrawAppleCard(graphics, new Rectangle(0, 0, width - 1, height - 2), 15);
+            bool animate = UiMotion.ShouldAnimate(this);
+            float cardHighlight = animate ? hoverBlend.Value : (hovered ? 1f : 0f);
+            float displayedPercent = window == null ? 0f
+                : animate ? Math.Max(0f, Math.Min(100f, ringPercent.Value))
+                : Math.Max(0, Math.Min(100, window.UsedPercent));
+            int displayedRounded = window == null ? 0
+                : animate ? Math.Max(0, Math.Min(100, (int)Math.Round(displayedPercent)))
+                : window.UsedPercent;
+
+            UiDrawing.DrawAppleCard(graphics, new Rectangle(0, 0, width - 1, height - 2), 15, cardHighlight);
 
             UsageProjectionSnapshot projection = window == null
                 ? null
@@ -68,10 +196,10 @@ namespace UsagePeek
             int ringSize = wide ? 84 : 64;
             int ringX = wide ? 20 : 9;
             int ringY = (height - 2 - ringSize) / 2;
-            DrawRingArc(graphics, new RectangleF(ringX, ringY, ringSize, ringSize), startColor, endColor, projection);
+            DrawRingArc(graphics, new RectangleF(ringX, ringY, ringSize, ringSize), startColor, endColor, projection, displayedPercent);
             graphics.Restore(state);
 
-            DrawRingLabels(graphics, new Rectangle(ringX, ringY, ringSize, ringSize));
+            DrawRingLabels(graphics, new Rectangle(ringX, ringY, ringSize, ringSize), displayedRounded);
             DrawTelemetry(graphics, ringX + ringSize + (wide ? 20 : 8), width - 5, height - 2, wide);
         }
 
@@ -109,16 +237,17 @@ namespace UsagePeek
             RectangleF bounds,
             Color startColor,
             Color endColor,
-            UsageProjectionSnapshot projection)
+            UsageProjectionSnapshot projection,
+            float displayedPercent)
         {
             const float stroke = 7.4f;
             RectangleF arcBounds = RectangleF.Inflate(bounds, -stroke / 2f - 1f, -stroke / 2f - 1f);
             using (Pen track = new Pen(UiColors.Track, stroke))
                 graphics.DrawEllipse(track, arcBounds);
 
-            if (window != null && window.UsedPercent > 0)
+            if (window != null && displayedPercent > 0.25f)
             {
-                float sweep = Math.Max(4f, 360f * Math.Min(100, window.UsedPercent) / 100f);
+                float sweep = Math.Max(4f, 360f * Math.Min(100f, displayedPercent) / 100f);
                 using (LinearGradientBrush gradient = new LinearGradientBrush(bounds, startColor, endColor, 45f))
                 using (Pen arcPen = new Pen(gradient, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                     graphics.DrawArc(arcPen, arcBounds, -90f, sweep);
@@ -142,11 +271,11 @@ namespace UsagePeek
             }
         }
 
-        private void DrawRingLabels(Graphics graphics, Rectangle bounds)
+        private void DrawRingLabels(Graphics graphics, Rectangle bounds, int displayedPercent)
         {
-            string valueText = window == null ? "—" : window.UsedPercent + "%";
+            string valueText = window == null ? "—" : displayedPercent + "%";
             Color numberColor = window != null && window.UsedPercent >= 90 ? UiColors.Danger : UiColors.Text;
-            float numberSize = window != null && window.UsedPercent >= 100 ? 13.5f : 15.5f;
+            float numberSize = window != null && displayedPercent >= 100 ? 13.5f : 15.5f;
             TextFormatFlags center = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
             if (window == null)

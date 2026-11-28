@@ -59,6 +59,12 @@ namespace UsagePeek
         private readonly UsageSourceButton[] sourceButtons = new UsageSourceButton[4];
         private readonly ToolTip sourceToolTip = new ToolTip();
         private readonly QuotaHistory quotaHistory;
+        private readonly AnimatedSegmentChrome pageTabChrome;
+        private readonly AnimatedSegmentChrome chartRangeChrome;
+        private readonly AnimatedSegmentChrome liveStyleChrome;
+        private readonly AnimatedSegmentChrome dockThumbChrome;
+        private readonly SpringFloat[] dockWidths = new SpringFloat[4];
+        private bool dockAnimating;
         private UsageSource currentSource;
         private UsageSnapshot currentSnapshot;
         private bool systemRoundedCorners;
@@ -143,9 +149,19 @@ namespace UsagePeek
             AutoScroll = true;
             Padding = new Padding(0);
 
-            sidebar = new Panel { BackColor = UiColors.Background };
+            sidebar = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
             sidebar.Paint += PaintProviderDock;
             Controls.Add(sidebar);
+            dockThumbChrome = new AnimatedSegmentChrome(sidebar, delegate
+            {
+                sidebar.Invalidate();
+                if (!dockAnimating)
+                {
+                    foreach (UsageSourceButton b in sourceButtons) if (b != null) b.Invalidate();
+                }
+            }, 280f, 28f);
+            for (int i = 0; i < dockWidths.Length; i++)
+                dockWidths[i] = new SpringFloat(i == 0 ? 112f : 38f, 280f, 28f);
             AddSourceButton(sidebar, UsageSource.Codex, "Codex", "ProviderCodex.png", new Rectangle(6, 6, 91, 92));
             AddSourceButton(sidebar, UsageSource.Antigravity, "Antigravity", "ProviderAntigravity.png", new Rectangle(67, 84, 404, 372));
             AddSourceButton(sidebar, UsageSource.ClaudeCode, "Claude Code", "ProviderClaude.png", new Rectangle(4, 2, 933, 935));
@@ -177,9 +193,15 @@ namespace UsagePeek
             closeButton.AccessibleName = "关闭用量面板";
             Controls.Add(closeButton);
 
-            pageHeader = new Panel { BackColor = UiColors.Background };
+            pageHeader = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
             pageHeader.Paint += PaintPageHeaderChrome;
             Controls.Add(pageHeader);
+            pageTabChrome = new AnimatedSegmentChrome(pageHeader, delegate
+            {
+                pageHeader.Invalidate();
+                if (trendTab != null) trendTab.Invalidate();
+                if (ledgerTab != null) ledgerTab.Invalidate();
+            });
             sourceTitle = CreateLabel(pageHeader, "Codex", Rectangle.Empty, 17.8f, true, "Segoe UI");
             sourceTitle.AccessibleName = "当前用量来源 · Codex";
             sourceSubtitle = CreateLabel(pageHeader, "本机会话统计", Rectangle.Empty, 8.8f, false);
@@ -213,6 +235,19 @@ namespace UsagePeek
             chartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 15 };
             chartCard.Paint += PaintChartCardChrome;
             trendPage.Controls.Add(chartCard);
+            chartRangeChrome = new AnimatedSegmentChrome(chartCard, delegate
+            {
+                chartCard.Invalidate();
+                if (tpsRange != null) tpsRange.Invalidate();
+                if (tokenRange != null) tokenRange.Invalidate();
+                if (sessionRange != null) sessionRange.Invalidate();
+                if (weeklyRange != null) weeklyRange.Invalidate();
+            });
+            liveStyleChrome = new AnimatedSegmentChrome(chartCard, delegate
+            {
+                chartCard.Invalidate();
+                foreach (GlyphButtonControl tab in liveStyleTabs) if (tab != null) tab.Invalidate();
+            });
 
             chartTitleLabel = CreateLabel(chartCard, "实时输出速度 · TPS", Rectangle.Empty, 9.5f, true);
             chartTitleLabel.ForeColor = UiColors.Secondary;
@@ -319,7 +354,7 @@ namespace UsagePeek
             Controls.Add(additionalUsagePanel);
 
             MouseDown += DragWindow;
-            sidebar.MouseDown += DragWindow;
+            sidebar.MouseDown += HandleSidebarMouseDown;
             codexPanel.MouseDown += DragWindow;
             trendPage.MouseDown += DragWindow;
             ledgerPage.MouseDown += DragWindow;
@@ -352,6 +387,7 @@ namespace UsagePeek
             Resize += delegate { UpdateRoundedRegion(); };
             VisibleChanged += delegate
             {
+                if (!Visible) FinishDockAnimation();
                 if (quotaChartReadAtUtc < DateTime.UtcNow.AddMinutes(-1)) quotaChartDirty = true;
                 LoadQuotaChart();
                 OnLiveChartVisibilityChanged();
@@ -370,6 +406,7 @@ namespace UsagePeek
             UsageSourceButton button = new UsageSourceButton(title, resource, artwork, source == UsageSource.UstcDeepSeek)
             {
                 DockMode = true,
+                ExternalDockThumb = true,
                 AccessibleDescription = source == UsageSource.UstcDeepSeek ? "中科大 DeepSeek 待接入" : "查看" + title + "用量"
             };
             button.Click += delegate { ShowSource(source); };
@@ -401,12 +438,22 @@ namespace UsagePeek
                 additionalUsagePanel.SetSource(source);
                 if (showAntigravity) additionalUsagePanel.SetAntigravityPage(ledgerSelected);
                 UpdateHeaderPlanPill();
-                LayoutDashboard();
-                sidebar.Invalidate();
+                UpdateSourceHeaderAndBody();
+                SyncPageTabThumb(false);
                 pageHeader.Invalidate();
             }
             finally { ResumeLayout(true); }
-            LoadQuotaChart();
+            AnimateDockToCurrentSource(UiMotion.ShouldAnimate(sidebar));
+            if (showCodex)
+            {
+                primaryCard.ReplayEntrance(45);
+                secondaryCard.ReplayEntrance(95);
+                LoadQuotaChart();
+            }
+            else if (showAntigravity)
+            {
+                additionalUsagePanel.ReplayRingsEntrance(45);
+            }
             OnLiveChartVisibilityChanged();
         }
 
@@ -433,6 +480,7 @@ namespace UsagePeek
             GlyphButtonControl tab = new GlyphButtonControl(name, false)
             {
                 VisualStyle = GlyphButtonStyle.Segment,
+                ExternalSegmentThumb = true,
                 Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
                 AccessibleRole = AccessibleRole.PageTab
             };
@@ -453,9 +501,14 @@ namespace UsagePeek
             ApplyQuotaCardLayout();
             codexPanel.ResumeLayout(false);
             if (additionalUsagePanel != null) additionalUsagePanel.SetAntigravityPage(showLedger);
+            SyncPageTabThumb(true);
             pageHeader.Invalidate();
             AutoScrollPosition = Point.Empty;
-            if (!showLedger) LoadQuotaChart();
+            if (!showLedger)
+            {
+                LoadQuotaChart();
+                if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
+            }
             OnLiveChartVisibilityChanged();
         }
 
@@ -464,6 +517,7 @@ namespace UsagePeek
             GlyphButtonControl tab = new GlyphButtonControl(text, false)
             {
                 VisualStyle = GlyphButtonStyle.Segment,
+                ExternalSegmentThumb = true,
                 Font = new Font("Segoe UI", 9.0f, FontStyle.Regular),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = label
@@ -478,7 +532,8 @@ namespace UsagePeek
         {
             GlyphButtonControl tab = new GlyphButtonControl(text, false)
             {
-                VisualStyle = GlyphButtonStyle.PillTab,
+                VisualStyle = GlyphButtonStyle.Segment,
+                ExternalSegmentThumb = true,
                 Font = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = label
@@ -494,6 +549,7 @@ namespace UsagePeek
             liveStyleTabs[0].Selected = style == LiveChartStyle.Candlesticks;
             liveStyleTabs[1].Selected = style == LiveChartStyle.Bars;
             liveStyleTabs[2].Selected = style == LiveChartStyle.Line;
+            SyncLiveStyleThumb(true);
         }
 
         private void SelectChartPeriod(UsageChartPeriod period)
@@ -511,8 +567,181 @@ namespace UsagePeek
                     : "实时输出速度 · TPS";
             }
             UpdateLiveStyleVisibility();
+            SyncChartRangeThumb(true);
+            SyncLiveStyleThumb(false);
             LoadQuotaChart();
             OnLiveChartVisibilityChanged();
+        }
+
+        private void SyncPageTabThumb(bool allowAnimate)
+        {
+            if (pageTabChrome == null || pageHeader == null) return;
+            int w = UiDrawing.LogicalWidth(pageHeader);
+            if (w < 180) w = ContentWidth;
+            float x = ledgerSelected ? w - 91 : w - 174;
+            float width = ledgerSelected ? 89f : 83f;
+            pageTabChrome.SetTarget(x, width, allowAnimate);
+        }
+
+        private void SyncChartRangeThumb(bool allowAnimate)
+        {
+            if (chartRangeChrome == null || chartCard == null) return;
+            int cardWidth = UiDrawing.LogicalWidth(chartCard);
+            if (cardWidth < 40) cardWidth = ContentWidth;
+            bool weeklyOnly = IsWeeklyOnly();
+            int segInnerWidth = cardWidth - 28;
+            int segCount = weeklyOnly ? 3 : 4;
+            int segW = segInnerWidth / segCount;
+            int index = activity.Period == UsageChartPeriod.LiveTps ? 0
+                : activity.Period == UsageChartPeriod.Tokens ? 1
+                : weeklyOnly ? 2
+                : activity.Period == UsageChartPeriod.SessionQuota ? 2 : 3;
+            int x = 14 + segW * index;
+            int width = index == segCount - 1 ? segInnerWidth - segW * (segCount - 1) : segW;
+            chartRangeChrome.SetTarget(x, width, allowAnimate);
+        }
+
+        private void SyncLiveStyleThumb(bool allowAnimate)
+        {
+            if (liveStyleChrome == null || chartCard == null) return;
+            int cardWidth = UiDrawing.LogicalWidth(chartCard);
+            if (cardWidth < 180) cardWidth = ContentWidth;
+            int index = activity.LiveStyle == LiveChartStyle.Candlesticks ? 0
+                : activity.LiveStyle == LiveChartStyle.Bars ? 1 : 2;
+            liveStyleChrome.SetTarget(cardWidth - 14 - 144 + index * 48, 48f, allowAnimate);
+        }
+
+        private void HandleSidebarMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            if (dockAnimating)
+            {
+                float scale = Math.Max(1f, DpiScaleFactor);
+                float lx = e.X / scale;
+                float[] widths = ComputeCurrentDockWidths();
+                float cursorX = 3f;
+                for (int i = 0; i < widths.Length; i++)
+                {
+                    if (lx >= cursorX && lx <= cursorX + widths[i])
+                    {
+                        ShowSource((UsageSource)i);
+                        return;
+                    }
+                    cursorX += widths[i] + 2f;
+                }
+            }
+            DragWindow(sender, e);
+        }
+
+        private float[] ComputeCurrentDockWidths()
+        {
+            const float dockTotalButtonsWidth = 226f; // 112 + 38 * 3
+            float[] result = new float[sourceButtons.Length];
+            float sum = 0f;
+            for (int i = 0; i < dockWidths.Length; i++) sum += dockWidths[i].Value;
+            float norm = sum > 1f ? dockTotalButtonsWidth / sum : 1f;
+            float remaining = dockTotalButtonsWidth;
+            for (int i = 0; i < sourceButtons.Length; i++)
+            {
+                float w = i == sourceButtons.Length - 1
+                    ? Math.Max(30f, remaining)
+                    : Math.Max(30f, dockWidths[i].Value * norm);
+                remaining -= w;
+                result[i] = w;
+            }
+            return result;
+        }
+
+        private void ApplySettledDockButtonBounds()
+        {
+            int active = (int)currentSource;
+            int cursorX = 3;
+            sidebar.SuspendLayout();
+            try
+            {
+                for (int i = 0; i < sourceButtons.Length; i++)
+                {
+                    int w = i == active ? 112 : 38;
+                    Rectangle target = new Rectangle(ScaleLogical(cursorX), ScaleLogical(3), ScaleLogical(w), ScaleLogical(30));
+                    if (sourceButtons[i].Bounds != target) sourceButtons[i].Bounds = target;
+                    cursorX += w + 2;
+                }
+            }
+            finally { sidebar.ResumeLayout(false); }
+        }
+
+        private void AnimateDockToCurrentSource(bool allowAnimate)
+        {
+            int active = (int)currentSource;
+            float targetX = 3f;
+            for (int i = 0; i < active; i++) targetX += 38f + 2f;
+            ApplySettledDockButtonBounds();
+            if (!allowAnimate)
+            {
+                FinishDockAnimation();
+                return;
+            }
+            for (int i = 0; i < dockWidths.Length; i++)
+                dockWidths[i].Target = i == active ? 112f : 38f;
+            dockThumbChrome.SetTargetExternal(targetX, 112f, false);
+            dockAnimating = true;
+            for (int i = 0; i < sourceButtons.Length; i++)
+                if (sourceButtons[i] != null && sourceButtons[i].Visible) sourceButtons[i].Visible = false;
+            UiMotionHub.Register(dockWidths, sidebar, StepDockMorph);
+            sidebar.Invalidate();
+        }
+
+        private void FinishDockAnimation()
+        {
+            UiMotionHub.Unregister(dockWidths);
+            dockAnimating = false;
+            int active = (int)currentSource;
+            float targetX = 3f;
+            for (int i = 0; i < active; i++) targetX += 38f + 2f;
+            for (int i = 0; i < dockWidths.Length; i++)
+                dockWidths[i].Snap(i == active ? 112f : 38f);
+            dockThumbChrome.SetTargetExternal(targetX, 112f, true);
+            ApplySettledDockButtonBounds();
+            for (int i = 0; i < sourceButtons.Length; i++)
+                if (sourceButtons[i] != null && !sourceButtons[i].Visible) sourceButtons[i].Visible = true;
+            sidebar.Invalidate();
+        }
+
+        private bool StepDockMorph(float dt)
+        {
+            if (IsDisposed || Disposing || sidebar.IsDisposed || !UiMotion.ShouldAnimate(sidebar))
+            {
+                FinishDockAnimation();
+                return false;
+            }
+            bool moving = false;
+            for (int i = 0; i < dockWidths.Length; i++)
+                moving |= dockWidths[i].Step(dt);
+            moving |= dockThumbChrome.StepExternal(dt);
+            if (!moving)
+            {
+                FinishDockAnimation();
+                return false;
+            }
+            sidebar.Invalidate();
+            return true;
+        }
+
+        private void SyncDockThumb(bool allowAnimate)
+        {
+            if (dockThumbChrome == null) return;
+            int active = (int)currentSource;
+            float targetX = 3f;
+            for (int i = 0; i < active; i++) targetX += 38f + 2f;
+            dockThumbChrome.SetTargetExternal(targetX, 112f, !allowAnimate);
+        }
+
+        private void ReplayCodexEntrance()
+        {
+            if (!UiMotion.ShouldAnimate(this)) return;
+            primaryCard.ReplayEntrance(0);
+            secondaryCard.ReplayEntrance(55);
+            activity.ReplayReveal();
         }
 
         private void UpdateLiveStyleVisibility()
@@ -530,9 +759,23 @@ namespace UsagePeek
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int w = UiDrawing.LogicalWidth(sidebar);
             int h = UiDrawing.LogicalHeight(sidebar);
-            using (GraphicsPath track = UiDrawing.RoundedRectangle(new Rectangle(0, 0, w - 1, h - 1), 11))
-            using (SolidBrush brush = new SolidBrush(UiColors.Field))
-                e.Graphics.FillPath(brush, track);
+            dockThumbChrome.Paint(e.Graphics, new Rectangle(0, 0, w - 1, h - 1), 11, 9);
+            if (dockAnimating)
+            {
+                float[] widths = ComputeCurrentDockWidths();
+                int active = (int)currentSource;
+                float cursorX = 3f;
+                for (int i = 0; i < sourceButtons.Length; i++)
+                {
+                    if (sourceButtons[i] != null)
+                    {
+                        sourceButtons[i].PaintDockContent(
+                            e.Graphics, sidebar, new RectangleF(cursorX, 3f, widths[i], 30f),
+                            i == active, false, false, false, true);
+                    }
+                    cursorX += widths[i] + 2f;
+                }
+            }
             e.Graphics.Restore(state);
         }
 
@@ -543,9 +786,7 @@ namespace UsagePeek
             UiDrawing.BeginLogicalPaint(pageHeader, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int w = UiDrawing.LogicalWidth(pageHeader);
-            using (GraphicsPath segTrack = UiDrawing.RoundedRectangle(new Rectangle(w - 176, 3, 176, 32), 9))
-            using (SolidBrush brush = new SolidBrush(UiColors.Field))
-                e.Graphics.FillPath(brush, segTrack);
+            pageTabChrome.Paint(e.Graphics, new Rectangle(w - 176, 3, 176, 32), 9, 7);
             e.Graphics.Restore(state);
         }
 
@@ -558,15 +799,9 @@ namespace UsagePeek
             int h = UiDrawing.LogicalHeight(chartCard);
             if (!ledgerSelected && activity.Period == UsageChartPeriod.LiveTps && w > 180)
             {
-                using (GraphicsPath styleTrack = UiDrawing.RoundedRectangle(
-                    new Rectangle(w - 14 - 146, 10, 146, 26), 8))
-                using (SolidBrush brush = new SolidBrush(UiColors.Field))
-                    e.Graphics.FillPath(brush, styleTrack);
+                liveStyleChrome.Paint(e.Graphics, new Rectangle(w - 14 - 146, 10, 146, 26), 8, 6);
             }
-            using (GraphicsPath bottomTrack = UiDrawing.RoundedRectangle(
-                new Rectangle(12, h - 40, Math.Max(1, w - 24), 30), 9))
-            using (SolidBrush brush = new SolidBrush(UiColors.Field))
-                e.Graphics.FillPath(brush, bottomTrack);
+            chartRangeChrome.Paint(e.Graphics, new Rectangle(12, h - 40, Math.Max(1, w - 24), 30), 9, 7);
             e.Graphics.Restore(state);
         }
 
@@ -697,18 +932,30 @@ namespace UsagePeek
                 (currentSnapshot.Secondary != null || currentSnapshot.IsProPlan());
         }
 
-        private void LayoutDashboard()
+        private void UpdateSourceHeaderAndBody()
+        {
+            bool isCodex = currentSource == UsageSource.Codex;
+            bool isAntigravity = currentSource == UsageSource.Antigravity;
+            SetBounds(sourceTitle, 2, 0, isCodex ? 92 : isAntigravity ? 158 : ContentWidth - 140, 38);
+            SetBounds(planPill, isAntigravity ? 160 : 94, 6, 82, 26);
+            int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 112 : 520;
+            Rectangle targetPanel = new Rectangle(ScaleLogical(ContentInset), ScaleLogical(102),
+                ScaleLogical(ContentWidth), ScaleLogical(sourceHeight));
+            if (additionalUsagePanel.Bounds != targetPanel)
+            {
+                additionalUsagePanel.Bounds = targetPanel;
+                additionalUsagePanel.Arrange(DpiScaleFactor);
+            }
+        }
+
+        private void LayoutDashboard(bool snapDock = true)
         {
             if (additionalUsagePanel == null) return;
             const int dockWidth = 238;
             SetBounds(sidebar, ContentInset, 14, dockWidth, 36);
-            int cursorX = 3;
-            for (int index = 0; index < sourceButtons.Length; index++)
+            if (snapDock && !dockAnimating)
             {
-                bool active = index == (int)currentSource;
-                int buttonWidth = active ? 112 : 38;
-                SetBounds(sourceButtons[index], cursorX, 3, buttonWidth, 30);
-                cursorX += buttonWidth + 2;
+                FinishDockAnimation();
             }
 
             SetBounds(historyButton, DashboardWidth - ContentInset - 156, 16, 72, 32);
@@ -750,6 +997,9 @@ namespace UsagePeek
             SetBounds(additionalUsagePanel, ContentInset, 102, ContentWidth, sourceHeight);
             additionalUsagePanel.Arrange(DpiScaleFactor);
             ApplyQuotaCardLayout();
+            SyncPageTabThumb(false);
+            SyncChartRangeThumb(false);
+            SyncLiveStyleThumb(false);
         }
 
         private void SetBounds(Control control, int x, int y, int width, int height)
@@ -811,10 +1061,16 @@ namespace UsagePeek
                 Math.Max(workArea.Left + 8, workArea.Right - Width - 12),
                 Math.Max(workArea.Top + 8, workArea.Bottom - Height - 12));
 
-            if (!Visible) Show();
+            bool wasVisible = Visible;
+            if (!wasVisible) ShowWithPopoverEntrance(8);
             WindowState = FormWindowState.Normal;
             BringToFront();
             Activate();
+            if (!wasVisible)
+            {
+                if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
+                else if (currentSource == UsageSource.Antigravity) additionalUsagePanel.ReplayEntrance();
+            }
         }
 
         public void ShowNearAnchor(Rectangle anchor)
@@ -828,10 +1084,16 @@ namespace UsagePeek
             int top = Math.Max(workArea.Top + 8, Math.Min(anchor.Bottom - Height, workArea.Bottom - Height - 8));
             Location = new Point(left, top);
 
-            if (!Visible) Show();
+            bool wasVisible = Visible;
+            if (!wasVisible) ShowWithPopoverEntrance(8);
             WindowState = FormWindowState.Normal;
             BringToFront();
             Activate();
+            if (!wasVisible)
+            {
+                if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
+                else if (currentSource == UsageSource.Antigravity) additionalUsagePanel.ReplayEntrance();
+            }
         }
 
         public void ToggleNearTray()
@@ -953,6 +1215,11 @@ namespace UsagePeek
             if (disposing)
             {
                 if (countdownTimer != null) countdownTimer.Dispose();
+                UiMotionHub.Unregister(dockWidths);
+                if (dockThumbChrome != null) dockThumbChrome.Dispose();
+                if (pageTabChrome != null) pageTabChrome.Dispose();
+                if (chartRangeChrome != null) chartRangeChrome.Dispose();
+                if (liveStyleChrome != null) liveStyleChrome.Dispose();
                 sourceToolTip.Dispose();
             }
             base.Dispose(disposing);
@@ -1100,6 +1367,7 @@ namespace UsagePeek
 
         protected override void OnDpiScaleChanged()
         {
+            FinishDockAnimation();
             LayoutDashboard();
             UpdateRoundedRegion();
             base.OnDpiScaleChanged();

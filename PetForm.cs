@@ -371,12 +371,12 @@ namespace UsagePeek
             UsageSnapshot antigravity = null;
             if (combinedTpsMode)
             {
-                bool hasAntigravity = geminiQuota != null || claudeGptQuota != null;
-                int pages = 1 + (hasAntigravity ? 1 : 0) + (latestTpsText != null ? 1 : 0);
+                int quotaPages = (geminiQuota != null ? 1 : 0) + (claudeGptQuota != null ? 1 : 0);
+                int pages = 1 + quotaPages + (latestTpsText != null ? 1 : 0);
                 int page = (int)(slot % pages);
-                if (hasAntigravity && page == 1)
-                    antigravity = (slot / pages) % 2 == 0 ? geminiQuota ?? claudeGptQuota : claudeGptQuota ?? geminiQuota;
-                showTps = page > (hasAntigravity ? 1 : 0);
+                if (page > 0 && page <= quotaPages)
+                    antigravity = page == 1 && geminiQuota != null ? geminiQuota : claudeGptQuota;
+                showTps = page > quotaPages;
             }
             string text = showTps ? latestTpsText : null;
             string caption = showTps ? latestTpsCaption : null;
@@ -2274,7 +2274,7 @@ namespace UsagePeek
                                 FontStyle.Bold, GraphicsUnit.Pixel))
                             {
                                 format.Alignment = StringAlignment.Center;
-                                string name = provider == geminiQuota ? "AGY · Gemini" : "AGY · Claude/GPT";
+                                string name = provider == geminiQuota ? "AGY · Gemini" : "AGY · CG";
                                 textGraphics.DrawString(name, providerFont, dateBrush,
                                     new RectangleF(0, firstRowTop, pill.Width, headerHeight), format);
                                 format.Alignment = StringAlignment.Near;

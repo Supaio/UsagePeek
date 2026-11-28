@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace UsagePeek
@@ -18,6 +20,18 @@ namespace UsagePeek
         private int currentDpi = DesignDpi;
         private bool layoutInitialized;
         private bool initialScaleApplied;
+        private readonly Stopwatch entranceWatch = new Stopwatch();
+        private volatile bool entranceActive;
+        private int entranceToken;
+        private int entrancePending;
+        private int entranceTargetTop;
+        private int entranceStartTop;
+        private bool modalEntrancePending;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
+        protected bool EnableModalEntrance { get; set; }
 
         public DpiAwareForm()
         {
@@ -55,10 +69,11 @@ namespace UsagePeek
         public void BringToForeground()
         {
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            bool wasVisible = Visible;
             bool keepOnTop = TopMost;
             try
             {
-                if (!Visible) Show();
+                if (!wasVisible) ShowWithPopoverEntrance();
                 if (!keepOnTop) TopMost = true;
                 BringToFront();
                 Activate();
@@ -68,6 +83,104 @@ namespace UsagePeek
             {
                 if (!keepOnTop && !IsDisposed) TopMost = false;
             }
+        }
+
+        protected void ShowWithPopoverEntrance(int logicalSlideOffset = 8)
+        {
+            if (Visible || Opacity <= 0.01d || !SystemInformation.UIEffectsEnabled ||
+                !SystemInformation.VirtualScreen.IntersectsWith(Bounds))
+            {
+                if (!Visible) Show();
+                return;
+            }
+            entranceTargetTop = Top;
+            int offset = ScaleLogical(logicalSlideOffset);
+            Rectangle workArea = Screen.FromPoint(Location).WorkingArea;
+            entranceStartTop = Math.Min(workArea.Bottom - Height, entranceTargetTop + offset);
+            Top = entranceStartTop;
+            // Start at 0.06 so child controls immediately see Opacity > 0.01 and play synced entrances.
+            Opacity = 0.06d;
+            entranceActive = true;
+            modalEntrancePending = false;
+            Show();
+            StartEntranceClock();
+        }
+
+        private void StartEntranceClock()
+        {
+            entranceWatch.Restart();
+            Interlocked.Exchange(ref entrancePending, 0);
+            int token = Interlocked.Increment(ref entranceToken);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                while (entranceActive && Volatile.Read(ref entranceToken) == token && !IsDisposed && !Disposing)
+                {
+                    long before = Stopwatch.GetTimestamp();
+                    int hr = -1;
+                    try { hr = DwmFlush(); }
+                    catch { hr = -1; }
+                    double ms = (Stopwatch.GetTimestamp() - before) * 1000d / Stopwatch.Frequency;
+                    if (hr != 0 || ms < 3.2d) Thread.Sleep(7);
+                    if (!entranceActive || Volatile.Read(ref entranceToken) != token || IsDisposed || Disposing || !IsHandleCreated) break;
+                    if (Interlocked.CompareExchange(ref entrancePending, 1, 0) != 0) continue;
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            try
+                            {
+                                if (Volatile.Read(ref entranceToken) == token) StepPopoverEntrance();
+                            }
+                            finally { Interlocked.Exchange(ref entrancePending, 0); }
+                        });
+                    }
+                    catch
+                    {
+                        Interlocked.Exchange(ref entrancePending, 0);
+                        break;
+                    }
+                }
+            });
+        }
+
+        private void StepPopoverEntrance()
+        {
+            if (!entranceActive || IsDisposed || Disposing || !Visible)
+            {
+                StopPopoverEntrance(false);
+                return;
+            }
+            const float durationSeconds = 0.17f;
+            float raw = (float)(entranceWatch.Elapsed.TotalSeconds / durationSeconds);
+            if (raw >= 1f)
+            {
+                Top = entranceTargetTop;
+                Opacity = 1d;
+                StopPopoverEntrance(false);
+                return;
+            }
+            float clamped = raw < 0f ? 0f : raw > 1f ? 1f : raw;
+            float inv = 1f - clamped;
+            float eased = 1f - inv * inv * inv * inv;
+            Top = (int)Math.Round(entranceStartTop + (entranceTargetTop - entranceStartTop) * eased);
+            Opacity = 0.06d + 0.94d * eased;
+        }
+
+        protected void StopPopoverEntrance(bool snap = true)
+        {
+            if (!entranceActive) return;
+            entranceActive = false;
+            if (snap && !IsDisposed && !Disposing)
+            {
+                Top = entranceTargetTop;
+                if (Opacity > 0.01d) Opacity = 1d;
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible && entranceActive) StopPopoverEntrance(true);
         }
 
         protected void InitializeDpiLayout()
@@ -151,10 +264,34 @@ namespace UsagePeek
             UiTheme.ApplyTitleBar(this);
         }
 
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            if (EnableModalEntrance && !entranceActive && Opacity > 0.01d &&
+                SystemInformation.UIEffectsEnabled &&
+                SystemInformation.VirtualScreen.IntersectsWith(Bounds))
+            {
+                entranceTargetTop = Top;
+                int offset = ScaleLogical(6);
+                Rectangle workArea = Screen.FromPoint(Location).WorkingArea;
+                entranceStartTop = Math.Min(workArea.Bottom - Height, entranceTargetTop + offset);
+                Top = entranceStartTop;
+                Opacity = 0.06d;
+                entranceActive = true;
+                modalEntrancePending = true;
+            }
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             FitToWorkingArea(Screen.FromControl(this).WorkingArea);
+            if (modalEntrancePending)
+            {
+                modalEntrancePending = false;
+                if (entranceActive && Visible && !IsDisposed && !Disposing)
+                    StartEntranceClock();
+            }
         }
 
         protected override void WndProc(ref Message message)
@@ -184,7 +321,11 @@ namespace UsagePeek
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) UiTheme.Changed -= HandleThemeChanged;
+            if (disposing)
+            {
+                UiTheme.Changed -= HandleThemeChanged;
+                entranceActive = false;
+            }
             base.Dispose(disposing);
             if (disposing)
             {

@@ -19,6 +19,9 @@ namespace UsagePeek
         private readonly Bitmap mark;
         private readonly Rectangle artwork;
         private readonly bool circular;
+        private Bitmap bakedDockIcon;
+        private float bakedIconScale;
+        private int bakedIconLogicalSize;
         private bool hovered;
         private bool selected;
 
@@ -112,6 +115,7 @@ namespace UsagePeek
         }
 
         public bool DockMode { get; set; }
+        public bool ExternalDockThumb { get; set; }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -197,73 +201,168 @@ namespace UsagePeek
             }
         }
 
-        private void PaintDockPill(Graphics graphics, int width, int height)
+        private Bitmap EnsureBakedDockIcon(Control host, int logicalSize)
         {
-            Rectangle pill = new Rectangle(1, 1, width - 2, height - 2);
-            using (GraphicsPath tile = UiDrawing.RoundedRectangle(pill, 9))
-            {
-                if (selected)
-                {
-                    if (!UiTheme.IsDark)
-                    {
-                        using (GraphicsPath shadow = UiDrawing.RoundedRectangle(
-                            new Rectangle(pill.X, pill.Y + 1, pill.Width, pill.Height), 9))
-                        using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(18, 15, 23, 42)))
-                            graphics.FillPath(shadowBrush, shadow);
-                    }
-                    using (SolidBrush bg = new SolidBrush(UiColors.SegmentActive))
-                        graphics.FillPath(bg, tile);
-                    using (Pen outline = new Pen(UiTheme.IsDark
-                        ? Color.FromArgb(26, 255, 255, 255)
-                        : Color.FromArgb(20, 15, 23, 42)))
-                        graphics.DrawPath(outline, tile);
-                }
-                else if (hovered)
-                {
-                    using (SolidBrush bg = new SolidBrush(UiDrawing.WithAlpha(UiColors.Surface, UiTheme.IsDark ? 85 : 155)))
-                        graphics.FillPath(bg, tile);
-                }
-                if (Focused && ShowFocusCues)
-                using (Pen focus = new Pen(UiColors.Accent))
-                    graphics.DrawPath(focus, tile);
-            }
+            if (mark == null) return null;
+            DpiAwareForm form = host as DpiAwareForm ?? (host == null ? null : host.FindForm() as DpiAwareForm);
+            float dpiScale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+            if (bakedDockIcon != null && bakedIconLogicalSize == logicalSize &&
+                Math.Abs(bakedIconScale - dpiScale) < 0.01f)
+                return bakedDockIcon;
 
-            bool showText = selected && width >= 68;
-            float iconSize = circular ? 19f : 18f;
-            float iconCenter = showText ? 17f : width / 2f;
-            if (mark != null)
+            if (bakedDockIcon != null)
             {
-                float scale = iconSize / Math.Max(artwork.Width, artwork.Height);
-                float iw = artwork.Width * scale;
-                float ih = artwork.Height * scale;
-                RectangleF target = new RectangleF(iconCenter - iw / 2f, (height - ih) / 2f, iw, ih);
-                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                bakedDockIcon.Dispose();
+                bakedDockIcon = null;
+            }
+            float aspectScale = logicalSize / (float)Math.Max(artwork.Width, artwork.Height);
+            int pixelW = Math.Max(1, (int)Math.Round(artwork.Width * aspectScale * dpiScale));
+            int pixelH = Math.Max(1, (int)Math.Round(artwork.Height * aspectScale * dpiScale));
+            Bitmap baked = new Bitmap(pixelW, pixelH, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(baked))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 if (circular)
                 {
                     using (GraphicsPath circle = new GraphicsPath())
                     {
-                        GraphicsState st = graphics.Save();
-                        circle.AddEllipse(target);
-                        graphics.SetClip(circle, CombineMode.Intersect);
-                        graphics.DrawImage(mark, target, artwork, GraphicsUnit.Pixel);
-                        graphics.Restore(st);
+                        circle.AddEllipse(0f, 0f, pixelW, pixelH);
+                        g.SetClip(circle, CombineMode.Intersect);
+                        g.DrawImage(mark, new Rectangle(0, 0, pixelW, pixelH), artwork, GraphicsUnit.Pixel);
                     }
                 }
-                else graphics.DrawImage(mark, target, artwork, GraphicsUnit.Pixel);
+                else
+                {
+                    g.DrawImage(mark, new Rectangle(0, 0, pixelW, pixelH), artwork, GraphicsUnit.Pixel);
+                }
+            }
+            bakedDockIcon = baked;
+            bakedIconLogicalSize = logicalSize;
+            bakedIconScale = dpiScale;
+            return bakedDockIcon;
+        }
+
+        private void PaintDockPill(Graphics graphics, int width, int height)
+        {
+            PaintDockContent(graphics, this, new RectangleF(0f, 0f, width, height), selected, hovered, !ExternalDockThumb, Focused && ShowFocusCues, false);
+        }
+
+        internal void PaintDockContent(
+            Graphics graphics,
+            Control host,
+            RectangleF bounds,
+            bool drawSelected,
+            bool drawHovered,
+            bool drawOwnPill,
+            bool drawFocus,
+            bool subpixelMotion)
+        {
+            float x = bounds.X;
+            float y = bounds.Y;
+            float width = bounds.Width;
+            float height = bounds.Height;
+            if (width < 2f || height < 2f) return;
+
+            RectangleF pill = new RectangleF(x + 1f, y + 1f, width - 2f, height - 2f);
+            if ((drawSelected && drawOwnPill) || (!drawSelected && drawHovered) || drawFocus)
+            {
+                using (GraphicsPath tile = UiDrawing.RoundedRectangleF(pill, 9f))
+                {
+                    if (drawSelected && drawOwnPill)
+                    {
+                        if (!UiTheme.IsDark)
+                        {
+                            using (GraphicsPath shadow = UiDrawing.RoundedRectangleF(
+                                new RectangleF(pill.X, pill.Y + 1f, pill.Width, pill.Height), 9f))
+                            using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(18, 15, 23, 42)))
+                                graphics.FillPath(shadowBrush, shadow);
+                        }
+                        using (SolidBrush bg = new SolidBrush(UiColors.SegmentActive))
+                            graphics.FillPath(bg, tile);
+                        using (Pen outline = new Pen(UiTheme.IsDark
+                            ? Color.FromArgb(26, 255, 255, 255)
+                            : Color.FromArgb(20, 15, 23, 42)))
+                            graphics.DrawPath(outline, tile);
+                    }
+                    else if (!drawSelected && drawHovered)
+                    {
+                        using (SolidBrush bg = new SolidBrush(UiDrawing.WithAlpha(UiColors.Surface, UiTheme.IsDark ? 75 : 140)))
+                            graphics.FillPath(bg, tile);
+                    }
+                    if (drawFocus)
+                    using (Pen focus = new Pen(UiColors.Accent))
+                        graphics.DrawPath(focus, tile);
+                }
             }
 
-            if (showText)
+            float expandT = UiMotion.Clamp01((width - 38f) / 74f);
+            int iconLogical = circular ? 19 : 18;
+            float iconCenter = x + UiMotion.Lerp(width / 2f, 17f, expandT);
+            Bitmap baked = EnsureBakedDockIcon(host, iconLogical);
+            if (baked != null)
             {
+                float scale = iconLogical / (float)Math.Max(artwork.Width, artwork.Height);
+                float iw = artwork.Width * scale;
+                float ih = artwork.Height * scale;
+                RectangleF target = new RectangleF(iconCenter - iw / 2f, y + (height - ih) / 2f, iw, ih);
+                InterpolationMode prevInterp = graphics.InterpolationMode;
+                PixelOffsetMode prevOffset = graphics.PixelOffsetMode;
+                graphics.InterpolationMode = InterpolationMode.Bilinear;
+                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                graphics.DrawImage(baked, target);
+                graphics.InterpolationMode = prevInterp;
+                graphics.PixelOffsetMode = prevOffset;
+            }
+
+            if (width >= 54f)
+            {
+                float textFade = UiMotion.Clamp01((width - 52f) / 42f);
                 string shortTitle = Text == "中科大 DeepSeek" ? "DeepSeek" : Text == "Claude Code" ? "Claude" : Text;
-                UiDrawing.DrawCrispText(this, graphics, shortTitle, "Microsoft YaHei UI", 9.0f, FontStyle.Bold,
-                    UiColors.Text, new Rectangle(30, 0, Math.Max(1, width - 35), height),
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                if (subpixelMotion)
+                {
+                    int alpha = (int)Math.Round(255f * textFade);
+                    if (alpha > 4)
+                    {
+                        System.Drawing.Text.TextRenderingHint prevHint = graphics.TextRenderingHint;
+                        graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                        Font f = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 9.0f, FontStyle.Bold);
+                        using (SolidBrush brush = new SolidBrush(UiDrawing.WithAlpha(UiColors.Text, alpha)))
+                        using (StringFormat fmt = new StringFormat(StringFormatFlags.NoWrap)
+                        {
+                            Alignment = StringAlignment.Near,
+                            LineAlignment = StringAlignment.Center,
+                            Trimming = StringTrimming.None
+                        })
+                        {
+                            graphics.DrawString(shortTitle, f, brush,
+                                new RectangleF(x + 28.5f, y, Math.Max(1f, width - 33f), height), fmt);
+                        }
+                        graphics.TextRenderingHint = prevHint;
+                    }
+                }
+                else
+                {
+                    Color textColor = UiMotion.LerpColor(
+                        drawSelected ? UiColors.SegmentActive : UiColors.Field, UiColors.Text, textFade);
+                    TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                        TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+                    if (width >= 106f) flags |= TextFormatFlags.EndEllipsis;
+                    UiDrawing.DrawCrispText(host, graphics, shortTitle, "Microsoft YaHei UI", 9.0f, FontStyle.Bold,
+                        textColor, new Rectangle((int)Math.Round(x + 30f), (int)Math.Round(y),
+                            Math.Max(1, (int)Math.Round(width - 35f)), (int)Math.Round(height)), flags);
+                }
             }
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && mark != null) mark.Dispose();
+            if (disposing)
+            {
+                if (bakedDockIcon != null) { bakedDockIcon.Dispose(); bakedDockIcon = null; }
+                if (mark != null) mark.Dispose();
+            }
             base.Dispose(disposing);
         }
     }

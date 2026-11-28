@@ -1,6 +1,6 @@
 {
-  "version": "3.1.0",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v3.1.0/downloads/UsagePeek.exe",
-  "sha256": "A28CD81847831DF042D7DFC4B265FE866FC4C09C54D4BB11B11DE3534204DFA8",
-  "notes": "- Codex 与 Antigravity 只通过 Windows 桌面版读取账户用量。Antigravity 页面显示会员等级、AI Credits，以及 Gemini 和 Claude／GPT 的 5 小时和 7 天额度。\n- 新增 Antigravity 用量历史、模型占比、会话排行、去重账本和 API 等价估值。公开价格明确的新模型会自动补价。\n- 桌宠依次显示 Codex 倒计时、Antigravity 倒计时和总 TPS。AGY 的本机采样可继续读取同一批中的有效记录。\n- 整理多来源面板与设置的浅色、深色和缩放布局，修复刷新期间快速切换来源时可能崩溃的问题。\n- 中科大 DeepSeek 仍为预留入口。Antigravity 的 Token、TPS 和估值依据本机记录。"
+  "version": "3.1.1",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v3.1.1/downloads/UsagePeek.exe",
+  "sha256": "0E1592B70F79A1108F01CC89454D35DA096AD4E7E9875D7905B1EE4E5740D4CB",
+  "notes": "- 优化窗口弹出、面板切换、额度圆环和用量图表的过渡动画，提升界面流畅度。\n- 改进 Antigravity 页面后台刷新，快速切换来源、隐藏窗口或重新打开时更稳定。\n- 桌宠气泡依次显示 Codex、AGY·Gemini、AGY·CG 和总 TPS。"
 }

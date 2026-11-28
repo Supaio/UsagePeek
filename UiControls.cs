@@ -1,11 +1,479 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 
 namespace UsagePeek
 {
+    internal static class UiMotion
+    {
+        public static bool ShouldAnimate(Control control)
+        {
+            if (control == null || control.IsDisposed || control.Disposing ||
+                !control.IsHandleCreated || !control.Visible || !SystemInformation.UIEffectsEnabled)
+                return false;
+            Form form = control as Form ?? control.FindForm();
+            return form != null && !form.IsDisposed && !form.Disposing &&
+                form.Visible && form.Opacity > 0.01d &&
+                SystemInformation.VirtualScreen.IntersectsWith(form.Bounds);
+        }
+
+        public static float Clamp01(float value)
+        {
+            return value < 0f ? 0f : value > 1f ? 1f : value;
+        }
+
+        public static double Clamp01(double value)
+        {
+            return value < 0d ? 0d : value > 1d ? 1d : value;
+        }
+
+        public static float EaseOutQuint(float t)
+        {
+            float inv = 1f - Clamp01(t);
+            return 1f - inv * inv * inv * inv;
+        }
+
+        public static float Lerp(float a, float b, float t)
+        {
+            return a + (b - a) * t;
+        }
+
+        public static Color LerpColor(Color a, Color b, float t)
+        {
+            float c = Clamp01(t);
+            return Color.FromArgb(
+                (int)Math.Round(a.A + (b.A - a.A) * c),
+                (int)Math.Round(a.R + (b.R - a.R) * c),
+                (int)Math.Round(a.G + (b.G - a.G) * c),
+                (int)Math.Round(a.B + (b.B - a.B) * c));
+        }
+    }
+
+    internal static class UiMotionHub
+    {
+        private sealed class Entry
+        {
+            public object Key;
+            public Control Owner;
+            public Func<float, bool> Step;
+            public bool ImmediateFlush;
+        }
+
+        private static readonly List<Entry> Entries = new List<Entry>();
+        private static readonly Stopwatch Clock = new Stopwatch();
+        private static readonly ManualResetEventSlim WakeEvent = new ManualResetEventSlim(false);
+        private static readonly object Sync = new object();
+        private static Control marshalControl;
+        private static Thread pacerThread;
+        private static int framePending;
+        private static long lastTick;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
+        private const uint RdwUpdateNow = 0x0100;
+        private const uint RdwAllChildren = 0x0080;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWaitableTimerEx(
+            IntPtr attributes, string name, uint flags, uint desiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetWaitableTimer(SafeWaitHandle timer,
+            ref long dueTime, int period, IntPtr callback, IntPtr state, bool resume);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
+
+        public static void Register(object key, Control owner, Func<float, bool> step, bool immediateFlush = true)
+        {
+            if (key == null || owner == null || step == null) return;
+            bool wasEmpty = Entries.Count == 0;
+            bool found = false;
+            for (int i = 0; i < Entries.Count; i++)
+            {
+                if (ReferenceEquals(Entries[i].Key, key))
+                {
+                    Entries[i].Owner = owner;
+                    Entries[i].Step = step;
+                    Entries[i].ImmediateFlush = immediateFlush;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                Entries.Add(new Entry { Key = key, Owner = owner, Step = step, ImmediateFlush = immediateFlush });
+            }
+            if (wasEmpty)
+            {
+                Clock.Restart();
+                lastTick = 0;
+            }
+            EnsurePacer(owner);
+        }
+
+        public static void Unregister(object key)
+        {
+            if (key == null) return;
+            for (int i = Entries.Count - 1; i >= 0; i--)
+            {
+                if (ReferenceEquals(Entries[i].Key, key))
+                    Entries.RemoveAt(i);
+            }
+            if (Entries.Count == 0)
+            {
+                lock (Sync)
+                {
+                    WakeEvent.Reset();
+                }
+            }
+        }
+
+        private static void EnsurePacer(Control owner)
+        {
+            lock (Sync)
+            {
+                if (owner != null && !owner.IsDisposed && owner.IsHandleCreated)
+                    marshalControl = owner;
+                if (pacerThread == null)
+                {
+                    pacerThread = new Thread(PacerLoop)
+                    {
+                        IsBackground = true,
+                        Priority = ThreadPriority.AboveNormal,
+                        Name = "UsagePeek VSync Motion Hub"
+                    };
+                    pacerThread.Start();
+                }
+                WakeEvent.Set();
+            }
+        }
+
+        private static void PacerLoop()
+        {
+            IntPtr rawTimer = IntPtr.Zero;
+            try { rawTimer = CreateWaitableTimerEx(IntPtr.Zero, null, 2, 0x00100002); }
+            catch { rawTimer = IntPtr.Zero; }
+            SafeWaitHandle fallbackTimer = rawTimer != IntPtr.Zero ? new SafeWaitHandle(rawTimer, true) : null;
+            try
+            {
+                while (true)
+                {
+                    WakeEvent.Wait();
+                    long before = Stopwatch.GetTimestamp();
+                    int hr = -1;
+                    try { hr = DwmFlush(); }
+                    catch { hr = -1; }
+                    double elapsedMs = (Stopwatch.GetTimestamp() - before) * 1000d / Stopwatch.Frequency;
+                    if (hr != 0 || elapsedMs < 3.2d)
+                    {
+                        // Guard against headless/DWM-off/360Hz busy spin: pace cleanly at ~120-165Hz.
+                        double padMs = hr != 0 ? 8.0d : Math.Max(1.0d, 6.0d - elapsedMs);
+                        SleepHighRes(fallbackTimer, padMs);
+                    }
+                    if (!WakeEvent.IsSet) continue;
+                    QueueFrame();
+                }
+            }
+            finally
+            {
+                if (fallbackTimer != null) fallbackTimer.Dispose();
+            }
+        }
+
+        private static void SleepHighRes(SafeWaitHandle timer, double milliseconds)
+        {
+            if (timer != null && !timer.IsInvalid)
+            {
+                long due = -(long)Math.Ceiling(milliseconds * 10000d);
+                if (SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+                {
+                    WaitForSingleObject(timer, 50u);
+                    return;
+                }
+            }
+            Thread.Sleep(Math.Max(1, (int)Math.Round(milliseconds)));
+        }
+
+        private static void QueueFrame()
+        {
+            Control target;
+            lock (Sync)
+            {
+                target = marshalControl;
+            }
+            if (target == null || target.IsDisposed || !target.IsHandleCreated)
+            {
+                lock (Sync) { WakeEvent.Reset(); }
+                return;
+            }
+            if (Interlocked.CompareExchange(ref framePending, 1, 0) != 0) return;
+            try
+            {
+                target.BeginInvoke((MethodInvoker)OnVSyncFrame);
+            }
+            catch
+            {
+                Interlocked.Exchange(ref framePending, 0);
+            }
+        }
+
+        private static void OnVSyncFrame()
+        {
+            try
+            {
+                if (Entries.Count == 0)
+                {
+                    lock (Sync) { WakeEvent.Reset(); }
+                    return;
+                }
+                long now = Clock.ElapsedTicks;
+                float dt = lastTick == 0
+                    ? 1f / 120f
+                    : (float)((now - lastTick) / (double)Stopwatch.Frequency);
+                lastTick = now;
+                if (dt < 0.001f) dt = 1f / 120f;
+                if (dt > 0.05f) dt = 0.05f;
+
+                Entry[] snapshot = Entries.ToArray();
+                List<Control> toFlush = null;
+                Control nextMarshal = null;
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    Entry entry = snapshot[i];
+                    bool keep = false;
+                    if (entry.Owner != null && !entry.Owner.IsDisposed && !entry.Owner.Disposing &&
+                        entry.Owner.IsHandleCreated && entry.Owner.Visible)
+                    {
+                        keep = entry.Step(dt);
+                        if (entry.ImmediateFlush && !entry.Owner.IsDisposed && entry.Owner.Visible)
+                        {
+                            if (toFlush == null) toFlush = new List<Control>(4);
+                            if (!toFlush.Contains(entry.Owner)) toFlush.Add(entry.Owner);
+                        }
+                        if (keep && nextMarshal == null) nextMarshal = entry.Owner;
+                    }
+                    if (!keep) Unregister(entry.Key);
+                }
+
+                if (toFlush != null)
+                {
+                    for (int i = 0; i < toFlush.Count; i++)
+                    {
+                        Control c = toFlush[i];
+                        if (!c.IsDisposed && !c.Disposing && c.IsHandleCreated && c.Visible)
+                            RedrawWindow(c.Handle, IntPtr.Zero, IntPtr.Zero, RdwUpdateNow | RdwAllChildren);
+                    }
+                }
+
+                lock (Sync)
+                {
+                    if (nextMarshal != null) marshalControl = nextMarshal;
+                    if (Entries.Count == 0) WakeEvent.Reset();
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref framePending, 0);
+            }
+        }
+    }
+
+    internal struct SpringFloat
+    {
+        public float Value;
+        public float Target;
+        public float Velocity;
+        public float Stiffness;
+        public float Damping;
+
+        public SpringFloat(float initial, float stiffness = 320f, float damping = 30f)
+        {
+            Value = initial;
+            Target = initial;
+            Velocity = 0f;
+            Stiffness = stiffness;
+            Damping = damping;
+        }
+
+        public bool IsSettled
+        {
+            get { return Math.Abs(Target - Value) < 0.004f && Math.Abs(Velocity) < 0.02f; }
+        }
+
+        public void Snap(float value)
+        {
+            Value = Target = value;
+            Velocity = 0f;
+        }
+
+        public bool Step(float dt)
+        {
+            if (dt <= 0f) return !IsSettled;
+            float remaining = Math.Min(dt, 0.08f);
+            while (remaining > 0f)
+            {
+                float step = Math.Min(remaining, 0.012f);
+                float force = (Target - Value) * Stiffness - Velocity * Damping;
+                Velocity += force * step;
+                Value += Velocity * step;
+                remaining -= step;
+            }
+            if (IsSettled)
+            {
+                Value = Target;
+                Velocity = 0f;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    internal sealed class AnimatedSegmentChrome : IDisposable
+    {
+        private readonly Control owner;
+        private readonly Action invalidate;
+        private SpringFloat thumbX;
+        private SpringFloat thumbW;
+        private bool initialized;
+        private bool disposed;
+
+        public AnimatedSegmentChrome(Control owner, Action invalidateRegion, float stiffness = 280f, float damping = 28f)
+        {
+            this.owner = owner;
+            invalidate = invalidateRegion;
+            thumbX = new SpringFloat(0f, stiffness, damping);
+            thumbW = new SpringFloat(0f, stiffness, damping);
+        }
+
+        public bool HasThumb { get { return initialized && thumbW.Value > 1f; } }
+
+        public RectangleF CurrentThumb(int y, int height)
+        {
+            return new RectangleF(thumbX.Value, y, Math.Max(1f, thumbW.Value), Math.Max(1f, height));
+        }
+
+        public void SetTargetExternal(float x, float width, bool snap)
+        {
+            UiMotionHub.Unregister(this);
+            if (!initialized || snap)
+            {
+                initialized = true;
+                thumbX.Snap(x);
+                thumbW.Snap(width);
+                return;
+            }
+            thumbX.Target = x;
+            thumbW.Target = width;
+        }
+
+        public bool StepExternal(float dt)
+        {
+            if (!initialized) return false;
+            bool movingX = thumbX.Step(dt);
+            bool movingW = thumbW.Step(dt);
+            return movingX || movingW;
+        }
+
+        public void SetTarget(float x, float width, bool allowAnimate)
+        {
+            if (!initialized || !allowAnimate || !UiMotion.ShouldAnimate(owner))
+            {
+                initialized = true;
+                thumbX.Snap(x);
+                thumbW.Snap(width);
+                UiMotionHub.Unregister(this);
+                if (invalidate != null) invalidate();
+                return;
+            }
+            thumbX.Target = x;
+            thumbW.Target = width;
+            if (thumbX.IsSettled && thumbW.IsSettled)
+            {
+                thumbX.Snap(x);
+                thumbW.Snap(width);
+                UiMotionHub.Unregister(this);
+                if (invalidate != null) invalidate();
+                return;
+            }
+            UiMotionHub.Register(this, owner, StepFrame);
+        }
+
+        public void Paint(Graphics graphics, Rectangle trackBounds, int trackRadius, int pillRadius)
+        {
+            if (trackBounds.Width < 4 || trackBounds.Height < 4) return;
+            PixelOffsetMode prevOffset = graphics.PixelOffsetMode;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            using (GraphicsPath track = UiDrawing.RoundedRectangle(trackBounds, trackRadius))
+            using (SolidBrush trackFill = new SolidBrush(UiColors.Field))
+                graphics.FillPath(trackFill, track);
+
+            if (!HasThumb)
+            {
+                graphics.PixelOffsetMode = prevOffset;
+                return;
+            }
+            RectangleF pill = new RectangleF(
+                thumbX.Value,
+                trackBounds.Y + 2f,
+                Math.Max(4f, thumbW.Value),
+                Math.Max(4f, trackBounds.Height - 4f));
+            float radius = Math.Max(1f, Math.Min((float)pillRadius, pill.Height / 2f));
+            if (!UiTheme.IsDark)
+            {
+                using (GraphicsPath shadow = UiDrawing.RoundedRectangleF(
+                    new RectangleF(pill.X, pill.Y + 1f, pill.Width, pill.Height), radius))
+                using (SolidBrush sb = new SolidBrush(Color.FromArgb(18, 15, 23, 42)))
+                    graphics.FillPath(sb, shadow);
+            }
+            using (GraphicsPath pillPath = UiDrawing.RoundedRectangleF(pill, radius))
+            using (SolidBrush fill = new SolidBrush(UiColors.SegmentActive))
+            using (Pen border = new Pen(UiTheme.IsDark
+                ? Color.FromArgb(34, 255, 255, 255)
+                : Color.FromArgb(18, 15, 23, 42)))
+            {
+                graphics.FillPath(fill, pillPath);
+                graphics.DrawPath(border, pillPath);
+            }
+            float sheenInset = Math.Min(radius, pill.Width / 2f);
+            if (pill.Width > sheenInset * 2f + 2f)
+            {
+                using (Pen sheen = new Pen(UiTheme.IsDark
+                    ? Color.FromArgb(26, 255, 255, 255)
+                    : Color.FromArgb(190, 255, 255, 255), 1f))
+                    graphics.DrawLine(sheen, pill.Left + sheenInset, pill.Top + 1f, pill.Right - sheenInset, pill.Top + 1f);
+            }
+            graphics.PixelOffsetMode = prevOffset;
+        }
+
+        private bool StepFrame(float dt)
+        {
+            if (disposed || owner.IsDisposed || owner.Disposing) return false;
+            bool movingX = thumbX.Step(dt);
+            bool movingW = thumbW.Step(dt);
+            if (invalidate != null) invalidate();
+            return movingX || movingW;
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            UiMotionHub.Unregister(this);
+        }
+    }
+
     internal static class UiDrawing
     {
         public static float BeginLogicalPaint(Control control, Graphics graphics)
@@ -92,6 +560,22 @@ namespace UsagePeek
             return path;
         }
 
+        public static GraphicsPath RoundedRectangleF(RectangleF bounds, float radius)
+        {
+            float safeRadius = Math.Max(0.5f, Math.Min(radius,
+                Math.Min(bounds.Width, bounds.Height) / 2f));
+            float diameter = safeRadius * 2f;
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180f, 90f);
+            path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270f, 90f);
+            path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter,
+                diameter, diameter, 0f, 90f);
+            path.AddArc(bounds.Left, bounds.Bottom - diameter,
+                diameter, diameter, 90f, 90f);
+            path.CloseFigure();
+            return path;
+        }
+
         public static Color UsageColor(int usedPercent)
         {
             if (usedPercent >= 90)
@@ -114,8 +598,14 @@ namespace UsagePeek
 
         public static void DrawAppleCard(Graphics graphics, Rectangle bounds, int radius, bool hovered = false)
         {
+            DrawAppleCard(graphics, bounds, radius, hovered ? 1f : 0f);
+        }
+
+        public static void DrawAppleCard(Graphics graphics, Rectangle bounds, int radius, float highlightBlend)
+        {
             if (bounds.Width < 4 || bounds.Height < 4) return;
             bool dark = UiTheme.IsDark;
+            float blend = UiMotion.Clamp01(highlightBlend);
             if (!dark)
             {
                 Rectangle shadow = new Rectangle(bounds.X, bounds.Y + 1, bounds.Width, bounds.Height);
@@ -123,11 +613,14 @@ namespace UsagePeek
                 using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(13, 15, 23, 42)))
                     graphics.FillPath(shadowBrush, shadowPath);
             }
+            Color restBorder = dark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(18, 15, 23, 42);
+            Color activeBorder = WithAlpha(UiColors.Accent, dark ? 150 : 120);
+            Color borderColor = blend <= 0.001f ? restBorder
+                : blend >= 0.999f ? activeBorder
+                : UiMotion.LerpColor(restBorder, activeBorder, blend);
             using (GraphicsPath path = RoundedRectangle(bounds, radius))
             using (SolidBrush fill = new SolidBrush(UiColors.Surface))
-            using (Pen border = new Pen(hovered
-                ? WithAlpha(UiColors.Accent, dark ? 150 : 120)
-                : (dark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(18, 15, 23, 42))))
+            using (Pen border = new Pen(borderColor))
             {
                 graphics.FillPath(fill, path);
                 graphics.DrawPath(border, path);
@@ -135,7 +628,10 @@ namespace UsagePeek
             int inset = Math.Min(radius, bounds.Width / 2);
             if (bounds.Width > inset * 2 + 2)
             {
-                using (Pen sheen = new Pen(dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(215, 255, 255, 255), 1f))
+                int sheenAlpha = dark
+                    ? (int)Math.Round(24 + 16 * blend)
+                    : (int)Math.Round(215 + 30 * blend);
+                using (Pen sheen = new Pen(Color.FromArgb(sheenAlpha, 255, 255, 255), 1f))
                     graphics.DrawLine(sheen, bounds.Left + inset, bounds.Top + 1, bounds.Right - inset, bounds.Top + 1);
             }
         }
@@ -149,6 +645,29 @@ namespace UsagePeek
                 if (parent.BackColor.A == 255) return parent.BackColor;
             }
             return UiColors.Background;
+        }
+
+        private static readonly Dictionary<string, Font> CrispFontCache =
+            new Dictionary<string, Font>(StringComparer.Ordinal);
+
+        internal static Font CachedLogicalFont(string family, float pointSize, FontStyle style)
+        {
+            return GetCachedCrispFont(family, pointSize * 96f / 72f, style);
+        }
+
+        private static Font GetCachedCrispFont(string family, float pixelSize, FontStyle style)
+        {
+            float clamped = Math.Max(1f, pixelSize);
+            int keySize = (int)Math.Round(clamped * 10f);
+            string key = family + "|" + keySize + "|" + (int)style;
+            lock (CrispFontCache)
+            {
+                Font cached;
+                if (CrispFontCache.TryGetValue(key, out cached)) return cached;
+                Font created = new Font(family, clamped, style, GraphicsUnit.Pixel);
+                if (CrispFontCache.Count < 96) CrispFontCache[key] = created;
+                return created;
+            }
         }
 
         public static void DrawCrispText(
@@ -169,10 +688,8 @@ namespace UsagePeek
                 (int)Math.Round(logicalBounds.Y * scale, MidpointRounding.AwayFromZero),
                 Math.Max(1, (int)Math.Round(logicalBounds.Width * scale, MidpointRounding.AwayFromZero)),
                 Math.Max(1, (int)Math.Round(logicalBounds.Height * scale, MidpointRounding.AwayFromZero)));
-            using (Font font = new Font(family, Math.Max(1f, pointSize * 96f / 72f * scale), style, GraphicsUnit.Pixel))
-            {
-                TextRenderer.DrawText(graphics, text, font, physical, color, flags | TextFormatFlags.NoPrefix);
-            }
+            Font font = GetCachedCrispFont(family, pointSize * 96f / 72f * scale, style);
+            TextRenderer.DrawText(graphics, text, font, physical, color, flags | TextFormatFlags.NoPrefix);
         }
 
         public static Size MeasureCrispText(
@@ -182,11 +699,9 @@ namespace UsagePeek
             FontStyle style)
         {
             if (string.IsNullOrEmpty(text)) return Size.Empty;
-            using (Font font = new Font(family, Math.Max(1f, pointSize * 96f / 72f), style, GraphicsUnit.Pixel))
-            {
-                return TextRenderer.MeasureText(text, font, new Size(int.MaxValue, int.MaxValue),
-                    TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-            }
+            Font font = GetCachedCrispFont(family, pointSize * 96f / 72f, style);
+            return TextRenderer.MeasureText(text, font, new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
         }
 
         private static float GetScale(Control control)
@@ -408,6 +923,9 @@ namespace UsagePeek
 
     internal sealed class SwitchCheckBox : CheckBox
     {
+        private SpringFloat knob = new SpringFloat(0f, 380f, 32f);
+        private bool pressed;
+
         public SwitchCheckBox()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint |
@@ -423,7 +941,49 @@ namespace UsagePeek
         protected override void OnCheckedChanged(EventArgs e)
         {
             base.OnCheckedChanged(e);
+            float target = Checked ? 1f : 0f;
+            if (!UiMotion.ShouldAnimate(this))
+            {
+                knob.Snap(target);
+                UiMotionHub.Unregister(this);
+                Invalidate();
+                return;
+            }
+            knob.Target = target;
+            UiMotionHub.Register(this, this, StepSwitch);
             Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs mevent)
+        {
+            if (mevent.Button == MouseButtons.Left && Enabled) { pressed = true; Invalidate(); }
+            base.OnMouseDown(mevent);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs mevent)
+        {
+            if (pressed) { pressed = false; Invalidate(); }
+            base.OnMouseUp(mevent);
+        }
+
+        protected override void OnMouseLeave(EventArgs eventargs)
+        {
+            if (pressed) { pressed = false; Invalidate(); }
+            base.OnMouseLeave(eventargs);
+        }
+
+        private bool StepSwitch(float dt)
+        {
+            if (IsDisposed || Disposing) return false;
+            bool moving = knob.Step(dt);
+            Invalidate();
+            return moving;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) UiMotionHub.Unregister(this);
+            base.Dispose(disposing);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -434,24 +994,43 @@ namespace UsagePeek
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int width = UiDrawing.LogicalWidth(this);
             int height = UiDrawing.LogicalHeight(this);
+            float progress = UiMotion.ShouldAnimate(this) ? UiMotion.Clamp01(knob.Value) : (Checked ? 1f : 0f);
             Rectangle track = new Rectangle(width - 42, (height - 22) / 2, 40, 22);
+            Color trackColor = !Enabled ? UiColors.Border
+                : UiMotion.LerpColor(UiColors.SwitchOff, UiColors.Success, progress);
             using (GraphicsPath path = UiDrawing.RoundedRectangle(track, 11))
-            using (SolidBrush fill = new SolidBrush(!Enabled ? UiColors.Border :
-                Checked ? UiColors.Success : UiColors.SwitchOff))
-            using (SolidBrush knob = new SolidBrush(Color.White))
+            using (SolidBrush fill = new SolidBrush(trackColor))
+            using (SolidBrush knobBrush = new SolidBrush(Color.White))
             using (Font font = UiDrawing.LogicalFont(this,
                 "Microsoft YaHei UI", 8.5f, FontStyle.Regular))
             using (SolidBrush text = new SolidBrush(Enabled ? UiColors.Text : UiColors.Muted))
             using (StringFormat format = new StringFormat())
             {
                 e.Graphics.FillPath(fill, path);
-                int knobX = Checked ? track.Right - 19 : track.Left + 3;
-                int knobY = track.Top + 3;
-                e.Graphics.FillEllipse(knob, knobX, knobY, 16, 16);
-                if (!UiTheme.IsDark)
+                float knobW = pressed && Enabled ? 20f : 16f;
+                float knobTravel = track.Width - 6f - knobW;
+                float knobX = track.Left + 3f + knobTravel * progress;
+                float knobY = track.Top + 3f;
+                if (knobW > 16.5f)
                 {
-                    using (Pen rim = new Pen(Color.FromArgb(26, 0, 0, 0), 0.75f))
-                        e.Graphics.DrawEllipse(rim, knobX, knobY, 16, 16);
+                    Rectangle pillRect = new Rectangle((int)Math.Round(knobX), (int)Math.Round(knobY),
+                        (int)Math.Round(knobW), 16);
+                    using (GraphicsPath pill = UiDrawing.RoundedRectangle(pillRect, 8))
+                    {
+                        e.Graphics.FillPath(knobBrush, pill);
+                        if (!UiTheme.IsDark)
+                        using (Pen rim = new Pen(Color.FromArgb(26, 0, 0, 0), 0.75f))
+                            e.Graphics.DrawPath(rim, pill);
+                    }
+                }
+                else
+                {
+                    e.Graphics.FillEllipse(knobBrush, knobX, knobY, 16f, 16f);
+                    if (!UiTheme.IsDark)
+                    {
+                        using (Pen rim = new Pen(Color.FromArgb(26, 0, 0, 0), 0.75f))
+                            e.Graphics.DrawEllipse(rim, knobX, knobY, 16f, 16f);
+                    }
                 }
                 format.LineAlignment = StringAlignment.Center;
                 format.FormatFlags = StringFormatFlags.NoWrap;
@@ -629,6 +1208,7 @@ namespace UsagePeek
         public bool Primary { get; private set; }
         public bool Flat { get; set; }
         public GlyphButtonStyle VisualStyle { get; set; }
+        public bool ExternalSegmentThumb { get; set; }
         public bool Selected
         {
             get { return selected; }
@@ -780,24 +1360,27 @@ namespace UsagePeek
                 radius = Math.Min(7, bounds.Height / 2);
                 if (Selected)
                 {
-                    if (!UiTheme.IsDark)
+                    if (!ExternalSegmentThumb)
                     {
-                        using (GraphicsPath shadow = UiDrawing.RoundedRectangle(
-                            new Rectangle(bounds.X, bounds.Y + 1, bounds.Width, bounds.Height), Math.Max(1, radius)))
-                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(16, 15, 23, 42)))
-                            e.Graphics.FillPath(sb, shadow);
+                        if (!UiTheme.IsDark)
+                        {
+                            using (GraphicsPath shadow = UiDrawing.RoundedRectangle(
+                                new Rectangle(bounds.X, bounds.Y + 1, bounds.Width, bounds.Height), Math.Max(1, radius)))
+                            using (SolidBrush sb = new SolidBrush(Color.FromArgb(16, 15, 23, 42)))
+                                e.Graphics.FillPath(sb, shadow);
+                        }
+                        background = UiColors.SegmentActive;
+                        border = UiTheme.IsDark
+                            ? Color.FromArgb(26, 255, 255, 255)
+                            : Color.FromArgb(18, 15, 23, 42);
                     }
-                    background = UiColors.SegmentActive;
-                    border = UiTheme.IsDark
-                        ? Color.FromArgb(26, 255, 255, 255)
-                        : Color.FromArgb(18, 15, 23, 42);
                     textColor = UiColors.Text;
                     boldText = true;
                 }
                 else
                 {
                     background = pressed ? UiColors.FieldHover
-                        : hovered ? UiDrawing.WithAlpha(UiColors.Surface, UiTheme.IsDark ? 70 : 140) : Color.Transparent;
+                        : hovered ? UiDrawing.WithAlpha(UiColors.Surface, UiTheme.IsDark ? 60 : 120) : Color.Transparent;
                     textColor = hovered ? UiColors.Text : UiColors.Muted;
                 }
             }

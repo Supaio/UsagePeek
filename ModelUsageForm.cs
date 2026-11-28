@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
@@ -17,6 +18,7 @@ namespace UsagePeek
         private readonly FlowLayoutPanel rowsPanel;
         private readonly Label privacyLabel;
         private readonly GlyphButtonControl returnButton;
+        private readonly Stopwatch barWatch = new Stopwatch();
         private bool systemRoundedCorners;
 
         [DllImport("user32.dll")]
@@ -43,6 +45,7 @@ namespace UsagePeek
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
+            EnableModalEntrance = true;
 
             BrandMarkControl brandMark = new BrandMarkControl();
             brandMark.Location = new Point(22, 21);
@@ -326,11 +329,67 @@ namespace UsagePeek
             UpdateRoundedRegion();
             base.OnDpiScaleChanged();
         }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (!UiMotion.ShouldAnimate(this)) return;
+            bool hasRows = false;
+            foreach (Control child in rowsPanel.Controls)
+            {
+                ModelUsageRowControl row = child as ModelUsageRowControl;
+                if (row != null)
+                {
+                    row.SetRevealProgress(0f);
+                    hasRows = true;
+                }
+            }
+            if (!hasRows) return;
+            barWatch.Restart();
+            UiMotionHub.Register(this, this, StepBarCascade);
+        }
+
+        private bool StepBarCascade(float dt)
+        {
+            if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this)) return false;
+            double elapsedMs = barWatch.Elapsed.TotalMilliseconds;
+            const double staggerMs = 36d;
+            const double durationMs = 340d;
+            bool anyActive = false;
+            int index = 0;
+            foreach (Control child in rowsPanel.Controls)
+            {
+                ModelUsageRowControl row = child as ModelUsageRowControl;
+                if (row == null) continue;
+                double local = (elapsedMs - index * staggerMs) / durationMs;
+                if (local < 1d)
+                {
+                    anyActive = true;
+                    float progress = local <= 0d ? 0f : UiMotion.EaseOutQuint((float)local);
+                    row.SetRevealProgress(progress);
+                }
+                else
+                {
+                    row.SetRevealProgress(1f);
+                }
+                index++;
+            }
+            return anyActive;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) UiMotionHub.Unregister(this);
+            base.Dispose(disposing);
+        }
     }
 
     internal sealed class ModelUsageRowControl : Control
     {
         private readonly ModelTokenUsageSnapshot usage;
+        private SpringFloat hoverBlend = new SpringFloat(0f, 380f, 34f);
+        private float revealProgress = 1f;
+        private bool hovered;
 
         public ModelUsageRowControl(ModelTokenUsageSnapshot value)
         {
@@ -344,6 +403,54 @@ namespace UsagePeek
             Size = new Size(382, 66);
         }
 
+        internal void SetRevealProgress(float progress)
+        {
+            float clamped = UiMotion.Clamp01(progress);
+            if (Math.Abs(revealProgress - clamped) < 0.002f) return;
+            revealProgress = clamped;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            hovered = true;
+            UpdateHover(1f);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hovered = false;
+            UpdateHover(0f);
+        }
+
+        private void UpdateHover(float target)
+        {
+            if (!UiMotion.ShouldAnimate(this))
+            {
+                hoverBlend.Snap(target);
+                Invalidate();
+                return;
+            }
+            hoverBlend.Target = target;
+            UiMotionHub.Register(this, this, StepHover);
+        }
+
+        private bool StepHover(float dt)
+        {
+            if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this)) return false;
+            bool moving = hoverBlend.Step(dt);
+            Invalidate();
+            return moving;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) UiMotionHub.Unregister(this);
+            base.Dispose(disposing);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
@@ -352,7 +459,9 @@ namespace UsagePeek
 
             int logicalWidth = UiDrawing.LogicalWidth(this);
             int logicalHeight = UiDrawing.LogicalHeight(this);
-            UiDrawing.DrawAppleCard(e.Graphics, new Rectangle(0, 0, logicalWidth - 1, logicalHeight - 2), 13);
+            bool animate = UiMotion.ShouldAnimate(this);
+            UiDrawing.DrawAppleCard(e.Graphics, new Rectangle(0, 0, logicalWidth - 1, logicalHeight - 2), 13,
+                animate ? hoverBlend.Value : (hovered ? 1f : 0f));
 
             using (Font modelFont = UiDrawing.LogicalFont(
                 this, "Segoe UI", 9.2f, FontStyle.Bold))
@@ -396,7 +505,8 @@ namespace UsagePeek
                 using (Pen trackPen = new Pen(UiColors.Track, 5.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                     e.Graphics.DrawLine(trackPen, inset, barY, inset + length, barY);
                 float ratio = (float)(Math.Min(100d, Math.Max(0d, usage.Percentage)) / 100d);
-                if (ratio > 0f)
+                if (animate) ratio *= revealProgress;
+                if (ratio > 0.002f)
                 {
                     float endX = inset + Math.Max(2f, length * ratio);
                     using (LinearGradientBrush grad = new LinearGradientBrush(
