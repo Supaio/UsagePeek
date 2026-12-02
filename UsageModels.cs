@@ -9,6 +9,7 @@ namespace UsagePeek
         public string Key { get; set; }
         public string Label { get; set; }
         public int UsedPercent { get; set; }
+        public decimal? RemainingPercentExact { get; set; }
         public long? WindowDurationMinutes { get; set; }
         public DateTime? ResetsAtUtc { get; set; }
 

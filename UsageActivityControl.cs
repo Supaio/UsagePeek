@@ -45,11 +45,11 @@ namespace UsagePeek
         private UsageSnapshot snapshot;
         private readonly List<LivePoint> livePoints = new List<LivePoint>();
         private readonly List<LiveBucket> liveBuckets = new List<LiveBucket>();
-        private readonly Stopwatch liveScrollClock = new Stopwatch();
-        private readonly Timer liveScrollTimer;
+        private readonly Stopwatch liveSampleAge = new Stopwatch();
         private DateTime liveEndUtc;
+        private DateTime liveDisplayUtc;
+        private bool liveDisplayInitialized;
         private float? livePointer;
-        private double liveScrollSeconds;
         private readonly Stopwatch motionWatch = new Stopwatch();
         private float revealProgress = 1f;
         private bool revealAnimating;
@@ -124,15 +124,6 @@ namespace UsagePeek
             AccessibleRole = AccessibleRole.Graphic;
             TabStop = true;
             Cursor = Cursors.Cross;
-            liveScrollTimer = new Timer { Interval = 33 };
-            liveScrollTimer.Tick += delegate
-            {
-                double elapsed = Math.Min(1.15, liveScrollClock.Elapsed.TotalSeconds);
-                if (elapsed <= liveScrollSeconds) return;
-                liveScrollSeconds = elapsed;
-                if (livePointer.HasValue) selected = FindLivePoint(livePointer.Value, PlotBounds());
-                InvalidateLivePlot();
-            };
             SetSnapshot(null);
         }
 
@@ -247,6 +238,12 @@ namespace UsagePeek
             UiMotionHub.Register(this, this, StepMotion);
         }
 
+        private bool ShouldRunLiveScroll()
+        {
+            return Visible && Period == UsageChartPeriod.LiveTps &&
+                livePoints.Count > 0 && UiMotion.ShouldAnimate(this);
+        }
+
         private bool StepMotion(float dt)
         {
             if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this))
@@ -254,10 +251,12 @@ namespace UsagePeek
                 revealProgress = 1f;
                 revealAnimating = false;
                 ripplePhase = -1f;
+                liveDisplayUtc = liveEndUtc;
                 return false;
             }
 
             bool moving = false;
+            bool fullInvalidate = false;
             if (revealAnimating)
             {
                 float elapsed = (float)motionWatch.Elapsed.TotalSeconds;
@@ -280,16 +279,63 @@ namespace UsagePeek
                 {
                     moving = true;
                 }
+                fullInvalidate = true;
             }
 
             if (guideActive)
             {
-                moving |= guideX.Step(dt);
-                moving |= guideY.Step(dt);
+                bool guideMoving = guideX.Step(dt) | guideY.Step(dt);
+                moving |= guideMoving;
+                if (guideMoving) fullInvalidate = true;
             }
 
-            Invalidate();
+            bool scrolling = ShouldRunLiveScroll();
+            if (scrolling)
+            {
+                AdvanceLiveClock(dt);
+                if (livePointer.HasValue)
+                {
+                    selected = FindLivePoint(livePointer.Value, PlotBounds());
+                    fullInvalidate = true;
+                }
+                moving = true;
+            }
+
+            if (fullInvalidate) Invalidate();
+            else if (scrolling) InvalidateLivePlot();
             return moving;
+        }
+
+        internal void AdvanceLiveClock(float dt)
+        {
+            if (liveEndUtc == DateTime.MinValue) return;
+            double age = Math.Min(2.2d, liveSampleAge.IsRunning ? liveSampleAge.Elapsed.TotalSeconds : 0d);
+            DateTime targetUtc = liveEndUtc.AddSeconds(age);
+            if (!liveDisplayInitialized)
+            {
+                liveDisplayUtc = targetUtc;
+                liveDisplayInitialized = true;
+                return;
+            }
+            double drift = (targetUtc - liveDisplayUtc).TotalSeconds;
+            if (Math.Abs(drift) > 3.0d)
+            {
+                liveDisplayUtc = targetUtc;
+                return;
+            }
+            if (age >= 2.2d && drift <= 0.0005d)
+            {
+                liveDisplayUtc = targetUtc;
+                return;
+            }
+            // Gently phase-lock display time to real wall time without backward snaps or freeze steps.
+            double rate = Math.Max(0.82d, Math.Min(1.22d, 1.0d + drift * 1.4d));
+            liveDisplayUtc = liveDisplayUtc.AddSeconds(dt * rate);
+        }
+
+        internal DateTime LiveDisplayUtcForTesting
+        {
+            get { return liveDisplayInitialized ? liveDisplayUtc : liveEndUtc; }
         }
 
         public void SetPeriod(UsageChartPeriod period)
@@ -350,7 +396,7 @@ namespace UsagePeek
                 }
             }
             if (selected >= quotaPoints.Count) selected = -1;
-            AccessibleName = IsWeekly ? "7 天已用额度" : "5 小时已用额度";
+            AccessibleName = IsWeekly ? "7 天剩余额度" : "5 小时剩余额度";
             AccessibleDescription = (IsWeekly ? "横轴为近 7 天。" : "横轴为近 5 小时。") +
                 start.ToLocalTime().ToString("MM/dd HH:mm") + " – " +
                 QuotaEndUtc.ToLocalTime().ToString("MM/dd HH:mm") + "。方向键查看采样，Home 返回最新值。";
@@ -376,8 +422,13 @@ namespace UsagePeek
                 if (Period == UsageChartPeriod.LiveTps && LiveStyle == LiveChartStyle.Line && selected >= 0) selected--;
             }
             liveEndUtc = atUtc;
-            liveScrollSeconds = 0;
-            liveScrollClock.Restart();
+            liveSampleAge.Restart();
+            if (!liveDisplayInitialized || !UiMotion.ShouldAnimate(this) ||
+                Math.Abs((atUtc - liveDisplayUtc).TotalSeconds) > 3.0d)
+            {
+                liveDisplayUtc = atUtc;
+                liveDisplayInitialized = true;
+            }
             livePoints.Add(new LivePoint { AtUtc = atUtc, Speed = speed });
             RebuildLiveBuckets();
             if (Period == UsageChartPeriod.LiveTps)
@@ -470,14 +521,22 @@ namespace UsagePeek
                 ripplePhase = -1f;
                 guideInitialized = false;
                 guideActive = false;
+                liveDisplayInitialized = false;
                 UiMotionHub.Unregister(this);
             }
         }
 
         private void UpdateLiveScroll()
         {
-            if (liveScrollTimer != null && !Disposing && !IsDisposed)
-                liveScrollTimer.Enabled = Visible && Period == UsageChartPeriod.LiveTps && livePoints.Count > 0;
+            if (Disposing || IsDisposed) return;
+            if (ShouldRunLiveScroll())
+            {
+                StartMotionClock();
+            }
+            else if (!revealAnimating && !guideActive)
+            {
+                UiMotionHub.Unregister(this);
+            }
         }
 
         private void InvalidateLivePlot()
@@ -494,7 +553,6 @@ namespace UsagePeek
             if (disposing)
             {
                 UiMotionHub.Unregister(this);
-                if (liveScrollTimer != null) liveScrollTimer.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -573,10 +631,10 @@ namespace UsagePeek
             if (IsQuota)
             {
                 if (selected >= 0) return quotaPoints[selected].AtUtc.ToLocalTime().ToString("MM/dd HH:mm") +
-                    "  ·  已用 " + quotaPoints[selected].UsedPercent(IsWeekly).Value + "%";
+                    "  ·  剩余 " + RemainingFromUsed(quotaPoints[selected].UsedPercent(IsWeekly).Value) + "%";
                 if (quotaPointer.HasValue) return "此处暂无采样";
-                int? used = CurrentQuotaPercent();
-                return used.HasValue ? "已用 " + used.Value + "%" : "暂无采样";
+                int? remaining = CurrentQuotaPercent();
+                return remaining.HasValue ? "剩余 " + remaining.Value + "%" : "暂无采样";
             }
             string value = selected >= 0 ? DescribeDay(selected) :
                 sampleCount == 0 ? "暂无记录" : total.ToString("N0", CultureInfo.CurrentCulture) + " Token";
@@ -919,7 +977,8 @@ namespace UsagePeek
 
         private float LiveX(DateTime atUtc, RectangleF plot)
         {
-            return plot.Right - plot.Width * (float)(((liveEndUtc - atUtc).TotalSeconds + liveScrollSeconds) / LiveChartSeconds);
+            DateTime rightEdge = UiMotion.ShouldAnimate(this) && liveDisplayInitialized ? liveDisplayUtc : liveEndUtc;
+            return plot.Right - plot.Width * (float)((rightEdge - atUtc).TotalSeconds / LiveChartSeconds);
         }
 
         private double BucketValue(LiveBucket bucket)
@@ -989,9 +1048,9 @@ namespace UsagePeek
                 livePointer.HasValue ? "此处暂无采样" : hasSelection && !speed.HasValue ? "暂未读到本机采样" : interval;
             string value = speed.HasValue ? FormatLiveSpeed(speed.Value) : "—";
 
-            using (Font font = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 8.8f, FontStyle.Regular))
-            using (Font heading = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.2f, FontStyle.Bold))
-            using (Font metric = UiDrawing.LogicalFont(this, "Segoe UI", 24f, FontStyle.Bold))
+            Font font = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 8.8f, FontStyle.Regular);
+            Font heading = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 9.2f, FontStyle.Bold);
+            Font metric = UiDrawing.CachedLogicalFont("Segoe UI", 24f, FontStyle.Bold);
             using (SolidBrush ink = new SolidBrush(UiColors.Text))
             using (SolidBrush muted = new SolidBrush(UiColors.Muted))
             using (SolidBrush dot = new SolidBrush(accent))
@@ -1155,11 +1214,11 @@ namespace UsagePeek
 
         private static void FillRoundedBar(Graphics graphics, Brush brush, float x, float y, float width, float height)
         {
-            Rectangle rect = new Rectangle((int)Math.Round(x), (int)Math.Round(y),
-                Math.Max(1, (int)Math.Round(width)), Math.Max(1, (int)Math.Round(height)));
-            if (rect.Width >= 5 && rect.Height >= 5)
+            if (width <= 0.05f || height <= 0.05f) return;
+            if (width >= 4.5f && height >= 4.5f)
             {
-                using (GraphicsPath rounded = UiDrawing.RoundedRectangle(rect, Math.Min(3, Math.Min(rect.Width, rect.Height) / 2)))
+                float radius = Math.Min(3f, Math.Min(width, height) * 0.5f);
+                using (GraphicsPath rounded = UiDrawing.RoundedRectangleF(new RectangleF(x, y, width, height), radius))
                     graphics.FillPath(brush, rounded);
             }
             else
@@ -1214,7 +1273,7 @@ namespace UsagePeek
                     Color marker = latest.Speed.Value == 0 ? UiColors.Muted : UiColors.Accent;
                     float haloRadius = 7f;
                     int haloAlpha = 45;
-                    if (animate && liveScrollTimer != null && liveScrollTimer.Enabled && latest.Speed.Value > 0)
+                    if (animate && ShouldRunLiveScroll() && latest.Speed.Value > 0)
                     {
                         double phase = (Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency) * 3.1d;
                         float breath = 0.5f + 0.5f * (float)Math.Sin(phase);
@@ -1253,10 +1312,20 @@ namespace UsagePeek
                 ? nearest : -1;
         }
 
+        private static int RemainingFromUsed(int usedPercent)
+        {
+            return Math.Max(0, 100 - Math.Min(100, usedPercent));
+        }
+
         private int? CurrentQuotaPercent()
         {
-            if (currentQuota != null) return currentQuota.UsedPercent;
-            return quotaPoints.Count > 0 ? quotaPoints[quotaPoints.Count - 1].UsedPercent(IsWeekly) : null;
+            if (currentQuota != null) return currentQuota.RemainingPercent;
+            if (quotaPoints.Count > 0)
+            {
+                int? used = quotaPoints[quotaPoints.Count - 1].UsedPercent(IsWeekly);
+                return used.HasValue ? (int?)RemainingFromUsed(used.Value) : null;
+            }
+            return null;
         }
 
         private void PaintQuota(Graphics graphics)
@@ -1264,9 +1333,10 @@ namespace UsagePeek
             RectangleF plot = PlotBounds();
             DateTime start = QuotaStartUtc;
             QuotaHistorySample point = selected >= 0 ? quotaPoints[selected] : null;
-            string title = IsWeekly ? "7 天额度 · 已用" : "5 小时额度 · 已用";
-            int? used = point != null ? point.UsedPercent(IsWeekly) : quotaPointer.HasValue ? null : CurrentQuotaPercent();
-            string value = used.HasValue ? used.Value + "%" : "—";
+            string title = IsWeekly ? "7 天额度 · 剩余" : "5 小时额度 · 剩余";
+            int? remaining = point != null ? (int?)RemainingFromUsed(point.UsedPercent(IsWeekly).Value)
+                : quotaPointer.HasValue ? null : CurrentQuotaPercent();
+            string value = remaining.HasValue ? remaining.Value + "%" : "—";
             string summary;
             if (point != null)
                 summary = "采样  " + point.AtUtc.ToLocalTime().ToString("MM/dd HH:mm");
@@ -1325,7 +1395,8 @@ namespace UsagePeek
                 if (point != null)
                 {
                     PointF mark = QuotaCoordinates(point, start, plot);
-                    DrawGuide(graphics, plot, guide, mark, point.UsedPercent(IsWeekly).Value + "%", font, accent);
+                    DrawGuide(graphics, plot, guide, mark,
+                        RemainingFromUsed(point.UsedPercent(IsWeekly).Value) + "%", font, accent);
                     using (SolidBrush dot = new SolidBrush(accent))
                         graphics.FillEllipse(dot, mark.X - 3.5f, mark.Y - 3.5f, 7, 7);
                 }
@@ -1454,8 +1525,9 @@ namespace UsagePeek
 
         private PointF QuotaCoordinates(QuotaHistorySample sample, DateTime start, RectangleF plot)
         {
+            int remaining = RemainingFromUsed(sample.UsedPercent(IsWeekly).Value);
             return new PointF(QuotaX(sample.AtUtc, start, plot),
-                plot.Bottom - plot.Height * sample.UsedPercent(IsWeekly).Value / 100f);
+                plot.Bottom - plot.Height * remaining / 100f);
         }
 
         private void DrawGuide(Graphics graphics, RectangleF plot, Pen guide, PointF point, string label, Font font, Color accent)

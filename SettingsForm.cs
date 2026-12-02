@@ -78,7 +78,7 @@ namespace UsagePeek
             {
                 DisplayMode = UsageDisplayMode.Pet,
                 PetAppearance = PetAppearance.WhaleMaid,
-                PetUsageDisplayMode = PetUsageDisplayMode.Used,
+                PetUsageDisplayMode = PetUsageDisplayMode.Remaining,
                 PetScalePercent = 100,
                 PetAlwaysOnTop = false
             };

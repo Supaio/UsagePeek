@@ -226,11 +226,11 @@ internal static class DpiLayoutQa
             AssertEqual(true, shortRange.Selected && !tokens.Selected, "selecting 5h switches the main timeline");
             AssertEqual(true, chart.AccessibleDescription.Contains("近 5 小时"), "short chart uses its own time axis");
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.End) });
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("63%"), "the last real sample wins over a future sample");
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("37%"), "the last real sample wins over a future sample");
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("55%"), "arrow keys inspect historical quota values");
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("45%"), "arrow keys inspect historical quota values");
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Left) });
-            AssertEqual("已用 63%", chart.AccessibilityObject.Value, "the five-hour view excludes timestamps outside its range");
+            AssertEqual("剩余 37%", chart.AccessibilityObject.Value, "the five-hour view excludes timestamps outside its range");
             hover.Invoke(chart, new object[] { new MouseEventArgs(MouseButtons.None, 0, chart.Width / 2, 145, 0) });
             AssertEqual("此处暂无采样", chart.AccessibilityObject.Value, "crosshair over an unobserved interval reports missing data");
 
@@ -238,7 +238,7 @@ internal static class DpiLayoutQa
             AssertEqual(true, longRange.Selected && chart.AccessibleDescription.Contains("近 7 天"),
                 "the weekly view uses its own time axis");
             key.Invoke(chart, new object[] { new KeyEventArgs(Keys.Right) });
-            AssertEqual(true, chart.AccessibilityObject.Value.Contains("19%"), "the weekly view includes older samples");
+            AssertEqual(true, chart.AccessibilityObject.Value.Contains("81%"), "the weekly view includes older samples");
 
             shortRange.PerformClick();
             form.ShowSnapshot(new UsageSnapshot
@@ -249,7 +249,7 @@ internal static class DpiLayoutQa
             }, null);
             AssertEqual(true, longRange.Selected && chart.Period == UsageChartPeriod.WeeklyQuota,
                 "Pro switches an active five-hour chart to weekly");
-            AssertEqual("已用 50%", chart.AccessibilityObject.Value, "the chart headline uses the current snapshot when available");
+            AssertEqual("剩余 50%", chart.AccessibilityObject.Value, "the chart headline uses the current snapshot when available");
         }
     }
 
@@ -473,6 +473,27 @@ internal static class DpiLayoutQa
                 "Gemini group card binds both 5h and weekly remaining percentages");
             AssertEqual(true, agGroups[1].AccessibleDescription.Contains("—") && agGroups[1].AccessibleDescription.Contains("已到点 · 待同步"),
                 "Claude/GPT group card shows em-dash for missing values and waits for next sync when countdown hits zero");
+            StatusBannerControl agBanner = AllControls(panel).OfType<StatusBannerControl>().First();
+            AssertEqual(true, agBanner.Visible && agBanner.AccessibleName.Contains("待同步"),
+                "Antigravity trend page shows the bottom status banner reflecting quota status");
+            GlyphButtonControl agStatusBtn = FindControl<GlyphButtonControl>(panel, "系统状态 ↗");
+            GlyphButtonControl agUsageBtn = FindControl<GlyphButtonControl>(panel, "官方用量 ↗");
+            GlyphButtonControl agModelBtn = FindControl<GlyphButtonControl>(panel, "模型占比");
+            RoundedButton agRefreshBtn = AllControls(panel).OfType<RoundedButton>().First(b => b.Text == "↻  刷新" || b.Text == "同步中…");
+            AssertEqual(true, agStatusBtn.Visible && agUsageBtn.Visible && agModelBtn.Visible && agRefreshBtn.Visible &&
+                agStatusBtn.Right < agUsageBtn.Left && agUsageBtn.Right < agModelBtn.Left && agModelBtn.Right < agRefreshBtn.Left,
+                "Antigravity footer places status, official usage, model breakdown on the left and refresh on the right");
+            AssertEqual("https://statusgator.com/services/google-antigravity", AdditionalUsagePanel.AntigravityStatusUrl,
+                "Antigravity status button targets StatusGator Antigravity page");
+            AssertEqual("https://one.google.com/ai/activity", AdditionalUsagePanel.AntigravityOfficialUsageUrl,
+                "Antigravity official usage button targets Google One AI credit activity page");
+            AssertEqual(true, panel.GetFooterToolTipForTesting(agStatusBtn).Contains("第三方故障监测"),
+                "Antigravity status tooltip notes third-party outage monitoring");
+            AssertEqual(true, panel.GetFooterToolTipForTesting(agUsageBtn).Contains("5 小时和 7 天订阅额度可在 Antigravity 桌面版的『设置 → 模型』查看"),
+                "Antigravity official usage tooltip explains where to check 5h and 7d quotas in Desktop");
+            string expectedAgFetched = DisplayFormatting.FormatFetched(previewNow.AddSeconds(1));
+            AssertEqual(true, AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text == expectedAgFetched),
+                "Antigravity footer timestamp uses FormatFetched without date or source suffix");
             GlyphButtonControl agLedgerTab = FindControl<GlyphButtonControl>(form, "累计与估值");
             GlyphButtonControl agTrendTab = FindControl<GlyphButtonControl>(form, "用量走势");
             agLedgerTab.PerformClick();
@@ -500,6 +521,8 @@ internal static class DpiLayoutQa
                 "Claude Code replaces Antigravity with first-class trend and ledger tabs");
             AssertEqual(true, AllControls(panel).OfType<RoundedButton>().Any(b => b.Text == "复制连接设置" && b.Visible),
                 "Claude Code retains its copy-setup button");
+            AssertEqual(false, agStatusBtn.Visible || agUsageBtn.Visible,
+                "Claude Code hides Antigravity status and official usage footer buttons");
             ustc.PerformClick();
             AssertEqual(true, ustc.Selected && FindControl<Label>(panel, "待接入").Visible &&
                 !AllControls(panel).OfType<RoundedButton>().Any(b => b.Text == "复制连接设置" && b.Visible),
@@ -507,6 +530,24 @@ internal static class DpiLayoutQa
             codex.PerformClick();
             AssertEqual(true, codex.Selected && codexCard.Visible && !panel.Visible,
                 "selecting Codex restores the usage details in the same window");
+            DateTime codexFetchedAt = DateTime.UtcNow.AddSeconds(-9);
+            form.ShowSnapshot(new UsageSnapshot
+            {
+                PlanType = "Plus",
+                FetchedAtUtc = codexFetchedAt,
+                Primary = new UsageWindowSnapshot { Key = "primary", Label = "5 小时窗口", UsedPercent = 20, WindowDurationMinutes = 300, ResetsAtUtc = DateTime.UtcNow.AddHours(3) }
+            }, null);
+            string expectedCodexFetched = DisplayFormatting.FormatFetched(codexFetchedAt);
+            AssertEqual(true, AllControls(form).OfType<Label>().Any(l => l.Visible && l.Text == expectedCodexFetched),
+                "Codex footer timestamp uses FormatFetched without middle dot or source suffix");
+            form.ShowSnapshot(new UsageSnapshot
+            {
+                PlanType = "Plus",
+                FetchedAtUtc = default(DateTime),
+                Primary = new UsageWindowSnapshot { Key = "primary", Label = "5 小时窗口", UsedPercent = 20, WindowDurationMinutes = 300 }
+            }, null);
+            AssertEqual(true, AllControls(form).OfType<Label>().Any(l => l.Visible && l.Text.Contains("等待连接")),
+                "Codex shows connection hint when FetchedAtUtc is missing");
 
             // Stress rapid source switches and hide/reopen cycles during live async refresh without CTS disposal crash.
             for (int cycle = 0; cycle < 4; cycle++)
@@ -649,7 +690,7 @@ internal static class DpiLayoutQa
             form.SetClaudeCodePreviewForTesting(fullQuota, fullTotals, fullHistory, nowUtc, accountExtras);
 
             List<UsageCardControl> ccCards = AllControls(panel).OfType<UsageCardControl>().ToList();
-            StatusBannerControl ccBanner = AllControls(panel).OfType<StatusBannerControl>().First();
+            StatusBannerControl ccBanner = AllControls(panel).OfType<StatusBannerControl>().Last();
             UsageActivityControl ccChart = AllControls(panel).OfType<UsageActivityControl>().Last();
             UsageDetailsControl ccDetails = AllControls(panel).OfType<UsageDetailsControl>().Last();
             GlyphButtonControl modelBtn = AllControls(panel).OfType<GlyphButtonControl>().First(b => b.Text == "模型占比");
@@ -658,18 +699,21 @@ internal static class DpiLayoutQa
             AssertEqual(2, ccCards.Count, "Claude Code renders 5h and 7d UsageCardControl cards");
             AssertEqual(true, ccCards[0].Visible && ccCards[1].Visible && ccCards[0].Right < ccCards[1].Left,
                 "Claude Code 5h and 7d quota cards sit side by side");
-            AssertEqual(true, ccCards[0].AccessibleName.Contains("38%") && ccCards[1].AccessibleName.Contains("59%"),
-                "Claude Code 5h and 7d cards map Primary and Secondary from GetClaudeCodeQuota");
+            AssertEqual(true, ccCards[0].AccessibleName.Contains("剩余 62%") && ccCards[1].AccessibleName.Contains("剩余 41%"),
+                "Claude Code 5h and 7d cards display remaining percentages from GetClaudeCodeQuota");
             AssertEqual(true, planBadge.Visible && planBadge.Text == "Max",
                 "Claude Code displays the plan pill when PlanType is present");
-            AssertEqual(true, ccBanner.AccessibleName.Contains("网关支出上限") && ccBanner.AccessibleName.Contains("$18.50 / $50.00 (37%)"),
-                "Claude Code displays ClaudeSpendLimit separately as gateway spend limit");
+            AssertEqual(true, ccBanner.AccessibleName.Contains("网关支出上限") && ccBanner.AccessibleName.Contains("剩余 $31.50 / $50.00 (63%)"),
+                "Claude Code displays ClaudeSpendLimit separately as remaining gateway spend limit");
             AssertEqual(true, modelBtn.Visible && modelBtn.Enabled && copyBtn.Visible && copyBtn.Enabled,
                 "Claude Code keeps model breakdown and copy-setup buttons accessible");
+            string expectedCcFetched = DisplayFormatting.FormatFetched(fullQuota.ObservedAtUtc);
+            AssertEqual(true, AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text == expectedCcFetched),
+                "Claude Code footer timestamp uses FormatFetched without date or source suffix");
 
             // Currency switch USD -> CNY updates both spend limit banner and ledger valuation
             form.SetCurrencyState(new CurrencyDisplayState { ShowCny = true, UsdToCnyRate = 7.00m, RateDateUtc = nowUtc.Date });
-            AssertEqual(true, ccBanner.AccessibleName.Contains("≈¥129.50 / ≈¥350.00"),
+            AssertEqual(true, ccBanner.AccessibleName.Contains("剩余 ≈¥220.50 / ≈¥350.00"),
                 "Claude Code gateway spend limit respects CNY currency conversion");
             ledgerTab.PerformClick();
             string fullDetailsCny = ccDetails.DescribeClaudeCodeDetailsForTesting();
@@ -745,7 +789,7 @@ internal static class DpiLayoutQa
             };
             form.SetClaudeCodePreviewForTesting(fiveHourOnly, fullTotals);
             AssertEqual(true, ccCards[0].Visible && ccCards[1].Visible &&
-                ccCards[0].AccessibleName.Contains("28%") && ccCards[1].AccessibleName.Contains("暂无额度数据") &&
+                ccCards[0].AccessibleName.Contains("剩余 72%") && ccCards[1].AccessibleName.Contains("暂无额度数据") &&
                 ccBanner.AccessibleName.Contains("7 天窗口暂无数据"),
                 "Claude Code handles missing 7d window independently while keeping 5h active");
 
@@ -764,7 +808,7 @@ internal static class DpiLayoutQa
             };
             form.SetClaudeCodePreviewForTesting(weeklyOnly, fullTotals);
             AssertEqual(true, ccCards[0].AccessibleName.Contains("暂无额度数据") &&
-                ccCards[1].AccessibleName.Contains("44%") &&
+                ccCards[1].AccessibleName.Contains("剩余 56%") &&
                 ccBanner.AccessibleName.Contains("5 小时窗口暂无数据"),
                 "Claude Code handles missing 5h window independently while keeping 7d active");
 
@@ -823,6 +867,51 @@ internal static class DpiLayoutQa
             form.SetClaudeCodePreviewForTesting(expiredQuota, fullTotals);
             AssertEqual(true, ccBanner.AccessibleName.Contains("待同步"),
                 "Claude Code status banner shows 待同步 when quota window countdown has expired");
+
+            // Exact decimal RemainingPercentExact: <1% vs 0% vs fractional ring precision
+            SourceQuotaSnapshot fractionalQuota = new SourceQuotaSnapshot
+            {
+                ObservedAtUtc = nowUtc,
+                Windows = new List<SourceQuotaWindow>
+                {
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                        RemainingPercent = 0.3m,
+                        ResetsAtUtc = nowUtc.AddMinutes(30)
+                    },
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName,
+                        RemainingPercent = 0m,
+                        ResetsAtUtc = nowUtc.AddDays(2)
+                    }
+                }
+            };
+            form.SetClaudeCodePreviewForTesting(fractionalQuota, fullTotals);
+            AssertEqual(true, ccCards[0].AccessibleName.Contains("剩余 <1%") &&
+                Math.Abs(ccCards[0].DisplayedRingPercentForTesting - 0.3f) < 0.001f,
+                "Claude Code card displays <1% and fractional ring sweep for remaining between 0 and 1");
+            AssertEqual(true, ccCards[1].AccessibleName.Contains("剩余 0%") &&
+                ccCards[1].DisplayedRingPercentForTesting == 0f,
+                "Claude Code card displays 0% with zero ring sweep when remaining is exactly 0");
+            SourceQuotaSnapshot decimalQuota = new SourceQuotaSnapshot
+            {
+                ObservedAtUtc = nowUtc,
+                Windows = new List<SourceQuotaWindow>
+                {
+                    new SourceQuotaWindow
+                    {
+                        Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                        RemainingPercent = 28.5m,
+                        ResetsAtUtc = nowUtc.AddHours(1)
+                    }
+                }
+            };
+            form.SetClaudeCodePreviewForTesting(decimalQuota, fullTotals);
+            AssertEqual(true, ccCards[0].AccessibleName.Contains("剩余 29%") &&
+                Math.Abs(ccCards[0].DisplayedRingPercentForTesting - 28.5f) < 0.001f,
+                "Claude Code card drives ring sweep from exact decimal RemainingPercentExact");
 
             // --- Scenario 4: Partial models without price & no optional account data ---
             AdditionalUsageTotals partialTotals = new AdditionalUsageTotals();
@@ -893,8 +982,9 @@ internal static class DpiLayoutQa
                 ccCards[1].AccessibleName.Contains("暂无额度数据") &&
                 !planBadge.Visible &&
                 ccBanner.AccessibleName.Contains("等待 CLI 状态栏同步") &&
+                AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text.Contains("等待 Claude Code 状态栏同步") && !l.Text.Contains("·")) &&
                 !modelBtn.Enabled && copyBtn.Visible && copyBtn.Enabled,
-                "Claude Code empty state shows clean placeholders, disables model breakdown, and keeps copy-setup accessible");
+                "Claude Code empty state shows clean placeholders, sync hint without dot, disables model breakdown, and keeps copy-setup accessible");
             ledgerTab.PerformClick();
             string emptyDesc = ccDetails.DescribeClaudeCodeDetailsForTesting();
             AssertEqual(true, emptyDesc.Contains("暂无数据|API 等价估值") && emptyDesc.Contains("unpriced:none") &&
@@ -1108,14 +1198,14 @@ internal static class DpiLayoutQa
                 weeklyChart.AccessibleDescription, "7d chart covers exactly seven days");
             string sessionHover = HoverQuotaChart(form, sessionChart, latestSample, latestSample, TimeSpan.FromHours(5));
             AssertEqual(true, sessionHover != null && sessionHover.Contains("采样 " + latestSample.ToLocalTime().ToString("MM/dd HH:mm")) &&
-                sessionHover.Contains("已用 3%") && sessionHover.Contains("剩余 97%") &&
-                sessionHover.Contains("较上次 -78 个百分点"), "5h hover describes the actual sample and its change");
+                sessionHover.Contains("剩余 97%") && sessionHover.Contains("已用 3%") &&
+                sessionHover.Contains("较上次 +78 个百分点"), "5h hover describes the actual sample and its remaining change");
             AssertEqual(null, HoverQuotaChart(form, sessionChart, latestSample.AddHours(-2), latestSample, TimeSpan.FromHours(5)),
                 "hovering the middle of a gap leaves it blank");
             string weeklyHover = HoverQuotaChart(form, weeklyChart, latestSample, latestSample, TimeSpan.FromDays(7));
-            AssertEqual(true, weeklyHover != null && weeklyHover.Contains("已用 35%") &&
-                weeklyHover.Contains("剩余 65%") && weeklyHover.Contains("较上次 +1 个百分点"),
-                "weekly hover reads the weekly sample and percentage-point delta");
+            AssertEqual(true, weeklyHover != null && weeklyHover.Contains("剩余 65%") &&
+                weeklyHover.Contains("已用 35%") && weeklyHover.Contains("较上次 -1 个百分点"),
+                "weekly hover reads the weekly sample and remaining percentage-point delta");
             typeof(Control).GetMethod("OnMouseLeave", BindingFlags.Instance | BindingFlags.NonPublic)
                 .Invoke(weeklyChart, new object[] { EventArgs.Empty });
             AssertEqual(null, ReadHistoryField<string>(form, "quotaHoverText"), "leaving the chart clears its tooltip");
@@ -1159,7 +1249,7 @@ internal static class DpiLayoutQa
             });
             AssertEqual(true, FindControl<Label>(form, "官方账号概览").Visible,
                 "combined history shows the account summary");
-            AssertEqual(true, FindControl<Label>(form, "7d · 已用趋势").Visible,
+            AssertEqual(true, FindControl<Label>(form, "7d · 剩余趋势").Visible,
                 "combined history retains the local quota chart on the same page");
             AssertEqual(true, FindControl<GlyphButtonControl>(FindControl<SurfacePanel>(form), "官方按功能 ↗").Visible,
                 "the Token chart links directly to the official by-feature dashboard");
@@ -1673,6 +1763,27 @@ internal static class DpiLayoutQa
             for (int f = 0; f < 180 && midMoving; f++) midMoving = dockChrome.StepExternal(1f / 60f);
             AssertEqual(false, midMoving, "dock segment pill settles cleanly");
             AssertEqual(83f, dockChrome.CurrentThumb(2, 30).X, "dock segment pill lands on exact target X");
+        }
+
+        using (UsageActivityControl live = new UsageActivityControl())
+        {
+            live.SetPeriod(UsageChartPeriod.LiveTps);
+            DateTime t0 = new DateTime(2026, 12, 2, 6, 0, 0, DateTimeKind.Utc);
+            live.AddLiveTps(t0, 12);
+            DateTime prev = live.LiveDisplayUtcForTesting;
+            bool monotonic = true;
+            for (int f = 0; f < 60; f++)
+            {
+                live.AdvanceLiveClock(1f / 120f);
+                DateTime cur = live.LiveDisplayUtcForTesting;
+                if (cur < prev) monotonic = false;
+                prev = cur;
+            }
+            AssertEqual(true, monotonic && prev > t0,
+                "live TPS virtual clock glides monotonically forward across high-refresh frames");
+            double advanced = (prev - t0).TotalSeconds;
+            AssertEqual(true, advanced > 0.35 && advanced < 0.65,
+                "live TPS virtual clock smoothly tracks wall-clock progression");
         }
 
         using (MainForm form = new MainForm())

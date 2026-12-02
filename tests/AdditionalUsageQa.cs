@@ -172,11 +172,15 @@ internal static class AdditionalUsageQa
     {
         DateTime now = LocalNoonUtc(Day);
         SourceQuotaSnapshot claude = SourceQuotaStatusLine.ParseClaudeCodeStatusLine(
-            "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":71.5,\"resets_at\":1900000000}," +
+            "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":99.7,\"resets_at\":1900000000}," +
             "\"seven_day\":{\"used_percentage\":0},\"spend_limit\":{\"used_percentage\":40}}}", now);
-        Check(claude.Windows.Count == 2 && claude.Windows[0].RemainingPercent == 28.5m &&
+        Check(claude.Windows.Count == 2 && claude.Windows[0].RemainingPercent == 0.3m &&
             claude.Windows[0].ResetsAtUtc == AdditionalUsageReader.FromUnixSeconds(1900000000) &&
             claude.Windows[1].RemainingPercent == 100, "Claude quota: convert used to remaining and preserve zero and reset timestamp");
+        UsageSnapshot quota = claude.GetClaudeCodeQuota();
+        Check(quota.Primary.RemainingPercentExact == 0.3m && quota.Primary.RemainingPercent == 1 &&
+            quota.Primary.UsedPercent == 99 && quota.Secondary.RemainingPercentExact == 100m,
+            "Claude quota: preserve exact remaining percentages alongside compatible integers");
         var spendOnly = SourceQuotaStatusLine.ParseClaudeCodeStatusLine(
             "{\"rate_limits\":{\"spend_limit\":{\"used_percentage\":0,\"used_usd\":0,\"limit_usd\":100}}}", now);
         Check(claude.ClaudeSpendLimit.UsedPercent == 40 && spendOnly.ClaudeSpendLimit.UsedUsd == 0 &&
@@ -361,7 +365,10 @@ internal static class AdditionalUsageQa
         };
         QuotaHistory gemini = new QuotaHistory(Path.Combine(directory, "gemini"));
         QuotaHistory claudeGpt = new QuotaHistory(Path.Combine(directory, "claude-gpt"));
-        gemini.Record(snapshot.GetAntigravityGroup(AntigravityQuotaGroup.Gemini));
+        UsageSnapshot geminiQuota = snapshot.GetAntigravityGroup(AntigravityQuotaGroup.Gemini);
+        Check(geminiQuota.Primary.RemainingPercentExact == 0.3m,
+            "Antigravity: a quota group keeps the exact remaining percentage below one percent");
+        gemini.Record(geminiQuota);
         claudeGpt.Record(snapshot.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt));
         QuotaHistorySample shortSample = gemini.Read(now, now.AddSeconds(1))[0];
         QuotaHistorySample weeklySample = claudeGpt.Read(now, now.AddSeconds(1))[0];

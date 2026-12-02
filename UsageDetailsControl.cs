@@ -497,26 +497,28 @@ namespace UsagePeek
             string amountPart = string.Empty;
             if (spend.UsedUsd.HasValue && spend.LimitUsd.HasValue)
             {
-                amountPart = DisplayFormatting.FormatCreditMoney(spend.UsedUsd.Value, currency) + " / " +
+                decimal remainingUsd = Math.Max(0m, spend.LimitUsd.Value - spend.UsedUsd.Value);
+                amountPart = "剩余 " + DisplayFormatting.FormatCreditMoney(remainingUsd, currency) + " / " +
                     DisplayFormatting.FormatCreditMoney(spend.LimitUsd.Value, currency);
-            }
-            else if (spend.UsedUsd.HasValue)
-            {
-                amountPart = "已用 " + DisplayFormatting.FormatCreditMoney(spend.UsedUsd.Value, currency);
             }
             else if (spend.LimitUsd.HasValue)
             {
                 amountPart = "上限 " + DisplayFormatting.FormatCreditMoney(spend.LimitUsd.Value, currency);
             }
+            else if (spend.UsedUsd.HasValue)
+            {
+                amountPart = "已用 " + DisplayFormatting.FormatCreditMoney(spend.UsedUsd.Value, currency);
+            }
 
-            decimal? pct = ResolveSpendPercent(spend);
-            string pctPart = pct.HasValue
-                ? Math.Round(pct.Value, 0, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture) + "%"
+            decimal? usedPct = ResolveSpendPercent(spend);
+            decimal? remainingPct = usedPct.HasValue ? (decimal?)Math.Max(0m, Math.Min(100m, 100m - usedPct.Value)) : null;
+            string pctPart = remainingPct.HasValue
+                ? Math.Round(remainingPct.Value, 0, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture) + "%"
                 : string.Empty;
 
             string result = amountPart;
             if (!string.IsNullOrEmpty(pctPart))
-                result = string.IsNullOrEmpty(result) ? "已用 " + pctPart : result + " (" + pctPart + ")";
+                result = string.IsNullOrEmpty(result) ? "剩余 " + pctPart : result + " (" + pctPart + ")";
 
             if (spend.ResetsAtUtc.HasValue)
             {

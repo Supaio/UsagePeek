@@ -243,6 +243,12 @@ internal static class SettingsDiagnosticsQa
 
     private static void VerifySettingsSelection()
     {
+        using (SettingsForm defaults = new SettingsForm(null, CreateDiagnostics))
+        {
+            Check(defaults.Selection.PetUsageDisplayMode == PetUsageDisplayMode.Remaining,
+                "settings defaults to remaining percentages");
+        }
+
         SettingsSelection initial = new SettingsSelection
         {
             DisplayMode = UsageDisplayMode.Classic,
@@ -390,7 +396,7 @@ internal static class SettingsDiagnosticsQa
             preference.SetDisplayMode(UsageDisplayMode.Classic);
             preference.SetPetAppearance(PetAppearance.PhoebeChibi);
             preference.SetPetUsageDisplayMode(
-                PetUsageDisplayMode.Remaining);
+                PetUsageDisplayMode.Used);
             preference.SetPetScalePercent(137);
             preference.SetPetAlwaysOnTop(true);
             preference.SetThemeMode(UsageThemeMode.Dark);
@@ -401,10 +407,10 @@ internal static class SettingsDiagnosticsQa
             Check(restored.GetDisplayMode() == UsageDisplayMode.Classic &&
                 restored.GetPetAppearance() == PetAppearance.PhoebeChibi &&
                 restored.GetPetUsageDisplayMode() ==
-                    PetUsageDisplayMode.Remaining &&
+                    PetUsageDisplayMode.Used &&
                 restored.GetPetScalePercent() == 137 &&
                 restored.GetPetAlwaysOnTop() && restored.GetThemeMode() == UsageThemeMode.Dark,
-                "central settings round-trip through the existing format");
+                "central settings preserve an explicit used display mode across restart");
             Check(!settings.TrySave(null),
                 "null settings cannot be reported as saved");
         }

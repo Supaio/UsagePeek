@@ -32,7 +32,7 @@ Codex 通过本机只读接口和会话元数据获取用量，Claude Code 和 A
 可从 [GitHub Releases](https://github.com/Supaio/UsagePeek/releases) 或
 [GitLab Releases](https://gitlab.com/Supaio/usagepeek/-/releases) 下载同版本单文件版，
 也可以[直接下载最新版 UsagePeek.exe](https://gitlab.com/Supaio/usagepeek/-/releases/permalink/latest/downloads/UsagePeek.exe)。
-也可直接下载 [3.2.0 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v3.2.0/dist/UsagePeek.exe)。
+也可直接下载 [3.2.1 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v3.2.1/dist/UsagePeek.exe)。
 无需安装 UsagePeek；放在个人目录后直接运行。同步 Codex 或 Antigravity 时，请打开并登录对应的 Windows 桌面版。
 Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈希，诊断技术详情可查看完整值。
 
@@ -57,8 +57,8 @@ Antigravity 从正在运行的 Windows 桌面版读取会员等级、AI Credits�
 
 Codex 使用 Windows 桌面版自带的本地后端读取账户额度。
 
-桌宠胶囊每 3 秒依次显示 Codex 倒计时、AGY · Gemini 倒计时、AGY · CG（Claude／GPT）倒计时和总 TPS。
-总 TPS 按同一个 5 秒窗口汇总两端的输出；Antigravity 的输出按已写入本机记录的 Token 估算。
+桌宠胶囊每 3 秒依次显示 Codex、AGY · Gemini 和 AGY · CG（Claude／GPT）的额度倒计时。
+Codex 有任务或 Antigravity 近 5 秒出现本机输出时，轮换中加入 TPS，汇总正在运行的来源。
 
 Claude Code 页面支持 5 小时和 7 天额度、额度历史、本机用量账本、API 等价估值、模型占比和会话排行。
 本机账本按回复去重，并将子智能体用量归到所属会话。
@@ -139,8 +139,8 @@ UsagePeek 从状态栏保存额度、同步时间和可用的网关支出上限�
   点击额度圆环可立即刷新同步，正在同步时圈内显示持续旋转的双箭头；
   同步结束后恢复额度数字，连续点击会等待当前请求完成。
   从圆环拖动仍可移动桌宠，点击角色或日期可打开用量详情。
-  Codex 运行时，气泡左侧每 3 秒轮换显示额度恢复时间和 TPS。TPS 根据本机日志的输出 Token 记录估算，
-  首次采样前显示「采样中」，有同会话的近期数据时显示「上一轮参考」。任务完成或取消后恢复额度时间。
+  Codex 有任务或 Antigravity 有近期输出时，气泡加入 TPS，按近 5 秒的本机输出 Token 估算。
+  两端空闲时，气泡轮换显示各来源的额度恢复时间。
   运行时检测到 7d 数值变化，会按“旧值 → 方向箭头 → 新值”滚动切换，
   数值下降为绿色向下箭头，上升为红色向上箭头；箭头完整停留约 1.2 秒后
   切换到新数值，5h 外圈平滑变化。
@@ -273,7 +273,7 @@ cd usagepeek
 
 ```json
 {
-  "version": "3.2.0",
+  "version": "3.2.1",
   "url": "https://example.com/releases/UsagePeek.exe",
   "sha256": "64 位十六进制 SHA-256",
   "notes": "更新说明"

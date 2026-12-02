@@ -278,8 +278,8 @@ namespace UsagePeek
 
             tpsRange = CreateRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Codex 实时输出速度（近 5 秒输出均速）", UsageChartPeriod.LiveTps);
             tokenRange = CreateRangeTab("Token", "近 7 天每日 Token", UsageChartPeriod.Tokens);
-            sessionRange = CreateRangeTab("5h", "近 5 小时已用额度", UsageChartPeriod.SessionQuota);
-            weeklyRange = CreateRangeTab("7d", "近 7 天已用额度", UsageChartPeriod.WeeklyQuota);
+            sessionRange = CreateRangeTab("5h", "近 5 小时剩余额度", UsageChartPeriod.SessionQuota);
+            weeklyRange = CreateRangeTab("7d", "近 7 天剩余额度", UsageChartPeriod.WeeklyQuota);
             liveStyleTabs[0] = CreateLiveStyleTab("K 线", "每秒一根 K 线，展示近 5 秒输出均速的开/高/低/收", LiveChartStyle.Candlesticks);
             liveStyleTabs[1] = CreateLiveStyleTab("柱形", "每秒一根柱形，展示近 5 秒输出均速", LiveChartStyle.Bars);
             liveStyleTabs[2] = CreateLiveStyleTab("折线", "每秒一个采样点，展示近 5 秒输出均速", LiveChartStyle.Line);
@@ -398,13 +398,19 @@ namespace UsagePeek
             };
 
             countdownTimer = new Timer();
-            countdownTimer.Interval = 30000;
+            countdownTimer.Interval = 1000;
             countdownTimer.Tick += delegate
             {
                 if (!Visible || currentSource != UsageSource.Codex) return;
-                primaryCard.Invalidate();
-                secondaryCard.Invalidate();
-                detailsPanel.Invalidate();
+                if (!ledgerSelected)
+                {
+                    primaryCard.Invalidate();
+                    secondaryCard.Invalidate();
+                }
+                else
+                {
+                    detailsPanel.Invalidate();
+                }
             };
             countdownTimer.Start();
 
@@ -493,7 +499,7 @@ namespace UsagePeek
                 Text = text,
                 BackColor = Color.Transparent,
                 ForeColor = UiColors.Text,
-                Font = new Font(family, size, bold ? FontStyle.Bold : FontStyle.Regular),
+                Font = UiFonts.Create(family, size, bold ? FontStyle.Bold : FontStyle.Regular),
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true,
                 UseMnemonic = false
@@ -593,8 +599,8 @@ namespace UsagePeek
             if (chartTitleLabel != null)
             {
                 chartTitleLabel.Text = period == UsageChartPeriod.Tokens ? "近 7 天 Token"
-                    : period == UsageChartPeriod.SessionQuota ? "5 小时额度 · 已用"
-                    : period == UsageChartPeriod.WeeklyQuota ? "7 天额度 · 已用"
+                    : period == UsageChartPeriod.SessionQuota ? "5 小时额度 · 剩余"
+                    : period == UsageChartPeriod.WeeklyQuota ? "7 天额度 · 剩余"
                     : "实时输出速度 · TPS";
             }
             UpdateLiveStyleVisibility();
@@ -1257,18 +1263,20 @@ namespace UsagePeek
             }
             SetRepairVisibility(NeedsRepair(refreshError));
             statusBanner.SetSnapshot(snapshot, stale);
+            bool hasFetched = snapshot.FetchedAtUtc != default(DateTime);
             if (stale)
             {
                 statusLabel.ForeColor = UiColors.Warning;
                 statusLabel.Text = string.IsNullOrWhiteSpace(refreshError)
-                    ? "缓存 · " + DisplayFormatting.FormatFetched(snapshot.FetchedAtUtc)
+                    ? (hasFetched ? DisplayFormatting.FormatFetched(snapshot.FetchedAtUtc) : "等待连接到 Codex 桌面版")
                     : "刷新失败 · " + Shorten(refreshError, 46);
             }
             else
             {
                 statusLabel.ForeColor = UiColors.Muted;
-                statusLabel.Text = DisplayFormatting.FormatFetched(snapshot.FetchedAtUtc) +
-                    "  ·  Codex 本地只读";
+                statusLabel.Text = hasFetched
+                    ? DisplayFormatting.FormatFetched(snapshot.FetchedAtUtc)
+                    : "等待连接到 Codex 桌面版";
             }
         }
 

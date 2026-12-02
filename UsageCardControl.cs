@@ -34,11 +34,33 @@ namespace UsagePeek
             SetWindow(null);
         }
 
+        internal static decimal ResolveRemainingExact(UsageWindowSnapshot value)
+        {
+            if (value == null) return 0m;
+            decimal raw = value.RemainingPercentExact ?? value.RemainingPercent;
+            return Math.Max(0m, Math.Min(100m, raw));
+        }
+
+        internal static string FormatRemainingPercent(UsageWindowSnapshot value)
+        {
+            if (value == null) return "—";
+            decimal exact = ResolveRemainingExact(value);
+            if (exact == 0m) return "0%";
+            if (exact > 0m && exact < 1m) return "<1%";
+            return Math.Round(exact, 0, MidpointRounding.AwayFromZero)
+                .ToString("0", System.Globalization.CultureInfo.InvariantCulture) + "%";
+        }
+
+        internal float DisplayedRingPercentForTesting
+        {
+            get { return window == null ? 0f : (float)ResolveRemainingExact(window); }
+        }
+
         public void SetWindow(UsageWindowSnapshot value)
         {
             window = value;
             UpdateAccessibility();
-            float target = value == null ? 0f : Math.Max(0, Math.Min(100, value.UsedPercent));
+            float target = value == null ? 0f : (float)ResolveRemainingExact(value);
             if (UiMotion.ShouldAnimate(this) && value != null)
             {
                 if (!hasDisplayedInitial)
@@ -62,7 +84,7 @@ namespace UsagePeek
 
         public void ReplayEntrance(int delayMs)
         {
-            float target = window == null ? 0f : Math.Max(0, Math.Min(100, window.UsedPercent));
+            float target = window == null ? 0f : (float)ResolveRemainingExact(window);
             if (!UiMotion.ShouldAnimate(this) || window == null)
             {
                 ringPercent.Snap(target);
@@ -118,7 +140,7 @@ namespace UsagePeek
             {
                 UiMotionHub.Unregister(this);
                 staggerDelayMs = 0;
-                ringPercent.Snap(window == null ? 0f : Math.Max(0, Math.Min(100, window.UsedPercent)));
+                ringPercent.Snap(window == null ? 0f : (float)ResolveRemainingExact(window));
                 hoverBlend.Snap(0f);
                 hovered = false;
             }
@@ -158,6 +180,17 @@ namespace UsagePeek
             get { return window == null || string.IsNullOrWhiteSpace(window.Label) ? windowTitle : window.Label; }
         }
 
+        private string DisplayWindowLabel
+        {
+            get
+            {
+                string raw = WindowLabel;
+                if (raw.EndsWith("窗口", StringComparison.Ordinal) && raw.Length > 2)
+                    return raw.Substring(0, raw.Length - 2) + "剩余";
+                return raw;
+            }
+        }
+
         private bool IsExpiredReset(DateTime nowUtc)
         {
             return ShowPendingSyncOnExpiry && window != null &&
@@ -167,8 +200,31 @@ namespace UsagePeek
         internal string FormatResetText(DateTime nowUtc)
         {
             if (window == null) return "暂无额度数据";
-            if (IsExpiredReset(nowUtc)) return "已到点 · 待同步";
-            return DisplayFormatting.FormatResetCompact(window.ResetsAtUtc);
+            if (!window.ResetsAtUtc.HasValue) return "重置时间未知";
+            TimeSpan remaining = window.ResetsAtUtc.Value - nowUtc;
+            if (remaining <= TimeSpan.Zero)
+                return ShowPendingSyncOnExpiry ? "已到点 · 待同步" : "等待额度重置";
+            int totalDays = (int)remaining.TotalDays;
+            if (totalDays > 0)
+            {
+                return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "{0}天 {1:D2}:{2:D2}:{3:D2} 后重置", totalDays, remaining.Hours, remaining.Minutes, remaining.Seconds);
+            }
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "{0:D2}:{1:D2}:{2:D2} 后重置", remaining.Hours, remaining.Minutes, remaining.Seconds);
+        }
+
+        private static string FormatPaceSummary(UsageWindowSnapshot value)
+        {
+            if (value == null) return string.Empty;
+            decimal remaining = ResolveRemainingExact(value);
+            if (remaining <= 0m || value.UsedPercent >= 100) return "额度已耗尽";
+            if (value.UsedPercent <= 0 && remaining >= 100m) return "尚未产生用量";
+            UsageProjectionSnapshot projection = DisplayFormatting.ProjectUsage(value, DateTime.UtcNow);
+            if (!projection.CanProject) return "正在积累节奏";
+            if (projection.PredictedRunoutUtc.HasValue)
+                return DisplayFormatting.FormatRunout(value);
+            return DisplayFormatting.FormatPace(value);
         }
 
         public void RefreshCountdown()
@@ -186,8 +242,9 @@ namespace UsagePeek
                 return;
             }
             string resetText = FormatResetText(DateTime.UtcNow);
-            AccessibleName = WindowLabel + "，已用 " + window.UsedPercent + "%";
-            AccessibleDescription = "已用 " + window.UsedPercent + "%，" + resetText;
+            string percentText = FormatRemainingPercent(window);
+            AccessibleName = WindowLabel + "，剩余 " + percentText;
+            AccessibleDescription = "剩余 " + percentText + "，" + resetText;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -208,12 +265,11 @@ namespace UsagePeek
 
             bool animate = UiMotion.ShouldAnimate(this);
             float cardHighlight = animate ? hoverBlend.Value : (hovered ? 1f : 0f);
+            decimal exactRemaining = ResolveRemainingExact(window);
             float displayedPercent = window == null ? 0f
                 : animate ? Math.Max(0f, Math.Min(100f, ringPercent.Value))
-                : Math.Max(0, Math.Min(100, window.UsedPercent));
-            int displayedRounded = window == null ? 0
-                : animate ? Math.Max(0, Math.Min(100, (int)Math.Round(displayedPercent)))
-                : window.UsedPercent;
+                : (float)exactRemaining;
+            bool animatingRing = animate && (!ringPercent.IsSettled || staggerDelayMs > 0);
 
             UiDrawing.DrawAppleCard(graphics, new Rectangle(0, 0, width - 1, height - 2), 15, cardHighlight);
 
@@ -226,14 +282,14 @@ namespace UsagePeek
             ResolveGradient(window, out startColor, out endColor);
 
             bool wide = width >= 300;
-            int ringSize = wide ? 84 : 64;
-            int ringX = wide ? 20 : 9;
+            int ringSize = wide ? 86 : 62;
+            int ringX = wide ? 20 : 7;
             int ringY = (height - 2 - ringSize) / 2;
-            DrawRingArc(graphics, new RectangleF(ringX, ringY, ringSize, ringSize), startColor, endColor, projection, displayedPercent);
+            DrawRingArc(graphics, new RectangleF(ringX, ringY, ringSize, ringSize), startColor, endColor, projection, exactRemaining, displayedPercent);
             graphics.Restore(state);
 
-            DrawRingLabels(graphics, new Rectangle(ringX, ringY, ringSize, ringSize), displayedRounded);
-            DrawTelemetry(graphics, ringX + ringSize + (wide ? 20 : 8), width - 5, height - 2, wide);
+            DrawRingLabels(graphics, new Rectangle(ringX, ringY, ringSize, ringSize), animatingRing ? (float?)displayedPercent : null);
+            DrawTelemetry(graphics, ringX + ringSize + (wide ? 20 : 7), width - 4, height - 2, wide);
         }
 
         private static void ResolveGradient(UsageWindowSnapshot value, out Color start, out Color end)
@@ -243,13 +299,14 @@ namespace UsagePeek
                 start = end = UiColors.Muted;
                 return;
             }
-            if (value.UsedPercent >= 90)
+            decimal remaining = ResolveRemainingExact(value);
+            if (remaining <= 10m)
             {
                 start = UiColors.Warning;
                 end = UiColors.Danger;
                 return;
             }
-            if (value.UsedPercent >= 75)
+            if (remaining <= 25m)
             {
                 start = UiColors.Warning;
                 end = Color.FromArgb(245, 118, 28);
@@ -271,16 +328,17 @@ namespace UsagePeek
             Color startColor,
             Color endColor,
             UsageProjectionSnapshot projection,
+            decimal actualRemaining,
             float displayedPercent)
         {
-            const float stroke = 7.4f;
+            float stroke = bounds.Width >= 76f ? 6.8f : 6.2f;
             RectangleF arcBounds = RectangleF.Inflate(bounds, -stroke / 2f - 1f, -stroke / 2f - 1f);
             using (Pen track = new Pen(UiColors.Track, stroke))
                 graphics.DrawEllipse(track, arcBounds);
 
-            if (window != null && displayedPercent > 0.25f)
+            if (window != null && actualRemaining > 0m && displayedPercent > 0f)
             {
-                float sweep = Math.Max(4f, 360f * Math.Min(100f, displayedPercent) / 100f);
+                float sweep = Math.Max(0.5f, 360f * Math.Min(100f, displayedPercent) / 100f);
                 using (LinearGradientBrush gradient = new LinearGradientBrush(bounds, startColor, endColor, 45f))
                 using (Pen arcPen = new Pen(gradient, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                     graphics.DrawArc(arcPen, arcBounds, -90f, sweep);
@@ -288,7 +346,8 @@ namespace UsagePeek
 
             if (projection != null && projection.ExpectedUsedPercent > 0 && projection.ExpectedUsedPercent < 100)
             {
-                double radians = (-90d + projection.ExpectedUsedPercent * 3.6d) * Math.PI / 180d;
+                int expectedRemaining = 100 - projection.ExpectedUsedPercent;
+                double radians = (-90d + expectedRemaining * 3.6d) * Math.PI / 180d;
                 float cx = arcBounds.Left + arcBounds.Width / 2f;
                 float cy = arcBounds.Top + arcBounds.Height / 2f;
                 float rx = arcBounds.Width / 2f;
@@ -304,27 +363,34 @@ namespace UsagePeek
             }
         }
 
-        private void DrawRingLabels(Graphics graphics, Rectangle bounds, int displayedPercent)
+        private void DrawRingLabels(Graphics graphics, Rectangle bounds, float? animatedPercent)
         {
-            string valueText = window == null ? "—" : displayedPercent + "%";
-            Color numberColor = window != null && window.UsedPercent >= 90 ? UiColors.Danger : UiColors.Text;
-            float numberSize = window != null && displayedPercent >= 100 ? 13.5f : 15.5f;
-            TextFormatFlags center = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+            string valueText;
             if (window == null)
             {
-                UiDrawing.DrawCrispText(this, graphics, valueText, "Segoe UI", numberSize, FontStyle.Bold,
-                    UiColors.Muted, bounds, center);
+                valueText = "—";
+            }
+            else if (animatedPercent.HasValue)
+            {
+                float clamped = Math.Max(0f, Math.Min(100f, animatedPercent.Value));
+                valueText = clamped > 0f && clamped < 1f
+                    ? "<1%"
+                    : ((int)Math.Round(clamped)).ToString("0", System.Globalization.CultureInfo.InvariantCulture) + "%";
             }
             else
             {
-                UiDrawing.DrawCrispText(this, graphics, valueText, "Segoe UI", numberSize, FontStyle.Bold,
-                    numberColor, new Rectangle(bounds.X, bounds.Y + (int)Math.Round(bounds.Height * 0.21),
-                        bounds.Width, (int)Math.Round(bounds.Height * 0.36)), center);
-                UiDrawing.DrawCrispText(this, graphics, "已用", "Microsoft YaHei UI", 8.5f, FontStyle.Regular,
-                    UiColors.Muted, new Rectangle(bounds.X, bounds.Y + (int)Math.Round(bounds.Height * 0.56),
-                        bounds.Width, (int)Math.Round(bounds.Height * 0.26)), center);
+                valueText = FormatRemainingPercent(window);
             }
+            Color numberColor = window != null && ResolveRemainingExact(window) <= 10m ? UiColors.Danger : UiColors.Text;
+            bool wide = bounds.Width >= 76;
+            bool compactText = valueText.Length >= 4 || valueText == "<1%";
+            float numberSize = wide
+                ? (compactText ? 15.2f : 18.2f)
+                : (compactText ? 11.8f : 14.5f);
+            TextFormatFlags center = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+            UiDrawing.DrawCrispText(this, graphics, valueText, "Segoe UI", numberSize, FontStyle.Bold,
+                window == null ? UiColors.Muted : numberColor, bounds, center);
         }
 
         private void DrawTelemetry(Graphics graphics, int left, int right, int height, bool wide)
@@ -332,55 +398,52 @@ namespace UsagePeek
             int width = Math.Max(1, right - left);
             TextFormatFlags leftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
-            float titleSize = wide ? 11.2f : 9.4f;
-            float paceSize = wide ? 9.4f : 8.5f;
-            float detailSize = wide ? 9.2f : 8.1f;
+            float titleSize = wide ? 11.2f : 10.2f;
+            float detailSize = wide ? 9.4f : 8.6f;
+            float paceSize = wide ? 9.4f : 8.4f;
 
             if (window == null)
             {
-                UiDrawing.DrawCrispText(this, graphics, WindowLabel, "Microsoft YaHei UI", titleSize, FontStyle.Bold,
-                    UiColors.Text, new Rectangle(left, 30, width, 22), leftFlags);
+                UiDrawing.DrawCrispText(this, graphics, DisplayWindowLabel, "Microsoft YaHei UI", titleSize, FontStyle.Bold,
+                    UiColors.Text, new Rectangle(left, 34, width, 22), leftFlags);
                 UiDrawing.DrawCrispText(this, graphics, "暂无额度数据", "Microsoft YaHei UI", detailSize, FontStyle.Regular,
-                    UiColors.Muted, new Rectangle(left, 56, width, 20), leftFlags);
+                    UiColors.Muted, new Rectangle(left, 60, width, 20), leftFlags);
                 return;
             }
 
             DateTime nowUtc = DateTime.UtcNow;
             bool expiredSync = IsExpiredReset(nowUtc);
-            string pace = expiredSync ? "已到点 · 待同步" : DisplayFormatting.FormatPace(window);
-            string reset = expiredSync ? "等待状态栏下次同步" : DisplayFormatting.FormatResetCompact(window.ResetsAtUtc);
-            string runout = expiredSync
-                ? string.Format(System.Globalization.CultureInfo.CurrentCulture,
-                    "原重置 {0:MM/dd HH:mm}", window.ResetsAtUtc.Value.ToLocalTime())
-                : DisplayFormatting.FormatRunout(window);
-            bool faster = !expiredSync && pace.IndexOf("快", StringComparison.Ordinal) >= 0;
-            bool slower = !expiredSync && pace.IndexOf("慢", StringComparison.Ordinal) >= 0;
-            bool exhausting = !expiredSync && runout.IndexOf("耗尽", StringComparison.Ordinal) >= 0;
-            Color paceColor = expiredSync ? UiColors.Warning
-                : window.UsedPercent >= 90 ? UiColors.Danger
-                : faster ? UiColors.Warning
-                : slower ? UiColors.Success : UiColors.Secondary;
+            decimal remainingExact = ResolveRemainingExact(window);
+            string resetText = FormatResetText(nowUtc);
+            string paceText = expiredSync ? "等待状态栏下次同步" : FormatPaceSummary(window);
 
-            if (wide)
-            {
-                UiDrawing.DrawCrispText(this, graphics, WindowLabel, "Microsoft YaHei UI", titleSize, FontStyle.Bold,
-                    UiColors.Text, new Rectangle(left, 18, width, 24), leftFlags);
-                UiDrawing.DrawCrispText(this, graphics, pace, "Microsoft YaHei UI", paceSize, FontStyle.Bold,
-                    paceColor, new Rectangle(left, 46, width, 22), leftFlags);
-                UiDrawing.DrawCrispText(this, graphics, reset + "   ·   " + runout, "Microsoft YaHei UI", detailSize, FontStyle.Regular,
-                    exhausting ? UiColors.Warning : UiColors.Muted, new Rectangle(left, 72, width, 22), leftFlags);
-            }
-            else
-            {
-                UiDrawing.DrawCrispText(this, graphics, WindowLabel, "Microsoft YaHei UI", titleSize, FontStyle.Bold,
-                    UiColors.Text, new Rectangle(left, 14, width, 22), leftFlags);
-                UiDrawing.DrawCrispText(this, graphics, pace, "Microsoft YaHei UI", paceSize, FontStyle.Bold,
-                    paceColor, new Rectangle(left, 40, width, 20), leftFlags);
-                UiDrawing.DrawCrispText(this, graphics, reset, "Microsoft YaHei UI", detailSize, FontStyle.Regular,
-                    UiColors.Secondary, new Rectangle(left, 64, width, 19), leftFlags);
-                UiDrawing.DrawCrispText(this, graphics, runout, "Microsoft YaHei UI", detailSize, FontStyle.Regular,
-                    exhausting ? UiColors.Warning : UiColors.Muted, new Rectangle(left, 86, width, 19), leftFlags);
-            }
+            bool exhausting = !expiredSync && (remainingExact <= 0m || paceText.IndexOf("耗尽", StringComparison.Ordinal) >= 0);
+            bool faster = !expiredSync && paceText.IndexOf("快", StringComparison.Ordinal) >= 0;
+            bool slower = !expiredSync && paceText.IndexOf("慢", StringComparison.Ordinal) >= 0;
+
+            Color countdownColor = expiredSync ? UiColors.Warning
+                : remainingExact <= 25m && window.ResetsAtUtc.HasValue ? UiColors.Warning
+                : UiColors.Secondary;
+            Color paceColor = expiredSync ? UiColors.Muted
+                : remainingExact <= 10m ? UiColors.Danger
+                : exhausting || faster ? UiColors.Warning
+                : slower ? UiColors.Success : UiColors.Muted;
+            FontStyle paceStyle = !expiredSync && (exhausting || faster || slower || remainingExact <= 10m)
+                ? FontStyle.Bold : FontStyle.Regular;
+
+            int titleY = wide ? 20 : 20;
+            int resetY = wide ? 50 : 49;
+            int paceY = wide ? 77 : 75;
+            int titleH = wide ? 26 : 24;
+            int lineH = wide ? 24 : 22;
+
+            UiDrawing.DrawCrispText(this, graphics, DisplayWindowLabel, "Microsoft YaHei UI", titleSize, FontStyle.Bold,
+                UiColors.Text, new Rectangle(left, titleY, width, titleH), leftFlags);
+            UiDrawing.DrawCrispText(this, graphics, resetText, "Microsoft YaHei UI", detailSize,
+                expiredSync ? FontStyle.Bold : FontStyle.Regular,
+                countdownColor, new Rectangle(left, resetY, width, lineH), leftFlags);
+            UiDrawing.DrawCrispText(this, graphics, paceText, "Microsoft YaHei UI", paceSize, paceStyle,
+                paceColor, new Rectangle(left, paceY, width, lineH), leftFlags);
         }
     }
 }

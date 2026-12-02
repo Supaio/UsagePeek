@@ -271,15 +271,15 @@ namespace UsagePeek
                 modelAmounts[index].TextAlign = ContentAlignment.MiddleRight;
             }
 
-            sessionCard = AddQuotaCard(QuotaTop, "5h · 已用趋势", UiColors.Accent,
+            sessionCard = AddQuotaCard(QuotaTop, "5h · 剩余趋势", UiColors.Accent,
                 out sessionTitleLabel, out sessionChart, out sessionNote);
             sessionChart.Name = "SessionQuotaHistoryChart";
-            sessionChart.AccessibleName = "5h 已用额度，横轴 5 小时";
+            sessionChart.AccessibleName = "5h 剩余额度，横轴 5 小时";
             WireQuotaChart(sessionChart, false);
-            weeklyCard = AddQuotaCard(QuotaTop + QuotaRowHeight, "7d · 已用趋势", UiColors.WeeklyQuota,
+            weeklyCard = AddQuotaCard(QuotaTop + QuotaRowHeight, "7d · 剩余趋势", UiColors.WeeklyQuota,
                 out weeklyTitleLabel, out weeklyChart, out weeklyNote);
             weeklyChart.Name = "WeeklyQuotaHistoryChart";
-            weeklyChart.AccessibleName = "7d 已用额度，横轴 7 天";
+            weeklyChart.AccessibleName = "7d 剩余额度，横轴 7 天";
             WireQuotaChart(weeklyChart, true);
 
             rankingCard = new SurfacePanel
@@ -423,8 +423,8 @@ namespace UsagePeek
             string prefix = isAntigravity
                 ? (antigravityGroup == AntigravityQuotaGroup.Gemini ? "Gemini · " : "Claude / GPT · ")
                 : string.Empty;
-            sessionTitleLabel.Text = prefix + "5h · 已用趋势";
-            weeklyTitleLabel.Text = prefix + "7d · 已用趋势";
+            sessionTitleLabel.Text = prefix + "5h · 剩余趋势";
+            weeklyTitleLabel.Text = prefix + "7d · 剩余趋势";
             accountTitleLabel.Text = isAntigravity ? "本机汇总与数据范围"
                 : isClaudeCode ? "Claude Code 本机汇总"
                 : "官方账号概览";
@@ -461,8 +461,8 @@ namespace UsagePeek
             agGeminiHistoryTab.Selected = group == AntigravityQuotaGroup.Gemini;
             agClaudeHistoryTab.Selected = group == AntigravityQuotaGroup.ClaudeGpt;
             string prefix = group == AntigravityQuotaGroup.Gemini ? "Gemini · " : "Claude / GPT · ";
-            sessionTitleLabel.Text = prefix + "5h · 已用趋势";
-            weeklyTitleLabel.Text = prefix + "7d · 已用趋势";
+            sessionTitleLabel.Text = prefix + "5h · 剩余趋势";
+            weeklyTitleLabel.Text = prefix + "7d · 剩余趋势";
             loadingQuota = true;
             historyReady = false;
             historyReadRequest++;
@@ -915,13 +915,15 @@ namespace UsagePeek
             hoveredQuotaSample = current;
             quotaHoverTime = at;
             int used = current.UsedPercent(weekly).Value;
+            int remaining = Math.Max(0, 100 - Math.Min(100, used));
             quotaHoverText = "采样 " + FormatQuotaTime(current.AtUtc) +
-                "\n已用 " + used + "%   ·   剩余 " + (100 - used) + "%";
+                "\n剩余 " + remaining + "%   ·   已用 " + used + "%";
             QuotaHistorySample before = selected > 0 ? samples[selected - 1] : null;
             int? previousUsed = before == null ? null : before.UsedPercent(weekly);
             if (previousUsed.HasValue)
             {
-                int change = used - previousUsed.Value;
+                int previousRemaining = Math.Max(0, 100 - Math.Min(100, previousUsed.Value));
+                int change = remaining - previousRemaining;
                 quotaHoverText += "\n较上次 " + change.ToString("+0;-0;0", CultureInfo.InvariantCulture) + " 个百分点";
             }
             DateTime? recordedReset = QuotaHistorySample.ResetBetween(before, current, weekly);
@@ -1225,7 +1227,8 @@ namespace UsagePeek
                 graphics.DrawLine(guide, x, plot.Top, x, plot.Bottom);
             if (quotaHoverTime == hoveredQuotaSample.AtUtc)
             {
-                float y = plot.Bottom - plot.Height * hoveredQuotaSample.UsedPercent(weekly).Value / 100f;
+                int remaining = Math.Max(0, 100 - Math.Min(100, hoveredQuotaSample.UsedPercent(weekly).Value));
+                float y = plot.Bottom - plot.Height * remaining / 100f;
                 using (SolidBrush marker = new SolidBrush(color))
                 using (Pen outline = new Pen(UiColors.Background, 1.5f))
                 {
@@ -1280,8 +1283,9 @@ namespace UsagePeek
                     DateTime? reset = QuotaHistorySample.ResetBetween(previous, sample, weekly);
                     if (sample.AtUtc >= fromUtc)
                     {
+                        int remaining = Math.Max(0, 100 - Math.Min(100, used.Value));
                         PointF point = new PointF(TimeX(plot, sample.AtUtc, fromUtc, untilUtc),
-                            plot.Bottom - plot.Height * used.Value / 100f);
+                            plot.Bottom - plot.Height * remaining / 100f);
                         if (reset >= fromUtc)
                         {
                             float x = TimeX(plot, reset.Value, fromUtc, untilUtc);
@@ -1357,7 +1361,7 @@ namespace UsagePeek
             {
                 Text = text,
                 Bounds = new Rectangle(x, y, width, 29),
-                Font = new Font("Microsoft YaHei UI", 8.5f)
+                Font = UiFonts.Create("Microsoft YaHei UI", 8.5f)
             };
             UiDrawing.StyleButton(button, false);
             button.Click += delegate { action(); };
@@ -1372,7 +1376,7 @@ namespace UsagePeek
             {
                 Text = text,
                 Bounds = new Rectangle(x, y, width, height),
-                Font = new Font("Microsoft YaHei UI", fontSize, bold ? FontStyle.Bold : FontStyle.Regular),
+                Font = UiFonts.Create("Microsoft YaHei UI", fontSize, bold ? FontStyle.Bold : FontStyle.Regular),
                 ForeColor = color,
                 BackColor = Color.Transparent,
                 TextAlign = ContentAlignment.MiddleLeft,

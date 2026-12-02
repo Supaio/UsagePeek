@@ -14,9 +14,17 @@ namespace UsagePeek
 {
     internal sealed class AdditionalUsagePanel : Panel
     {
+        internal const string AntigravityStatusUrl = "https://statusgator.com/services/google-antigravity";
+        internal const string AntigravityOfficialUsageUrl = "https://one.google.com/ai/activity";
+        internal const string AntigravityStatusTooltip = "第三方故障监测（StatusGator）";
+        internal const string AntigravityOfficialUsageTooltip = "查看 Google One AI 积分明细；5 小时和 7 天订阅额度可在 Antigravity 桌面版的『设置 → 模型』查看";
+
         private readonly RoundedButton refresh;
+        private readonly GlyphButtonControl antigravityStatusButton;
+        private readonly GlyphButtonControl antigravityUsageButton;
         private readonly GlyphButtonControl antigravityModelButton;
         private readonly Label antigravitySyncLabel;
+        private readonly ToolTip footerToolTip = new ToolTip();
 
         // Antigravity two-tab Bento pages (matching Codex UX)
         private readonly Panel agTrendPage;
@@ -35,6 +43,7 @@ namespace UsagePeek
         private readonly AnimatedSegmentChrome agRangeChrome;
         private readonly AnimatedSegmentChrome agLiveStyleChrome;
         private readonly AnimatedSegmentChrome agGroupChrome;
+        private readonly StatusBannerControl agStatusBanner;
         private readonly UsageDetailsControl agTotalsPanel;
         private readonly UsageDetailsControl agDetailsPanel;
         private readonly GlyphButtonControl agCurrencyButton;
@@ -185,8 +194,8 @@ namespace UsagePeek
             agChartTitleLabel = AddLabel(agChartCard, "实时输出速度 · TPS", Rectangle.Empty, 9.5f, UiColors.Secondary, true);
             agTpsRange = CreateAgRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Antigravity 实时输出速度（近 5 秒输出均速）", UsageChartPeriod.LiveTps);
             agTokenRange = CreateAgRangeTab("Token", "近 7 天本机每日 Token", UsageChartPeriod.Tokens);
-            agSessionRange = CreateAgRangeTab("5h", "近 5 小时分组已用额度", UsageChartPeriod.SessionQuota);
-            agWeeklyRange = CreateAgRangeTab("7d", "近 7 天分组已用额度", UsageChartPeriod.WeeklyQuota);
+            agSessionRange = CreateAgRangeTab("5h", "近 5 小时分组剩余额度", UsageChartPeriod.SessionQuota);
+            agWeeklyRange = CreateAgRangeTab("7d", "近 7 天分组剩余额度", UsageChartPeriod.WeeklyQuota);
 
             agLiveStyleTabs[0] = CreateAgLiveStyleTab("K 线", "每秒一根 K 线，展示近 5 秒输出均速", LiveChartStyle.Candlesticks);
             agLiveStyleTabs[1] = CreateAgLiveStyleTab("柱形", "每秒一根柱形，展示近 5 秒输出均速", LiveChartStyle.Bars);
@@ -204,6 +213,9 @@ namespace UsagePeek
             agChartCard.Controls.Add(agActivity);
             SelectAgLiveStyle(LiveChartStyle.Candlesticks);
             SelectAgChartPeriod(UsageChartPeriod.LiveTps);
+
+            agStatusBanner = new StatusBannerControl();
+            agTrendPage.Controls.Add(agStatusBanner);
 
             agTotalsPanel = new UsageDetailsControl(true) { AntigravityMode = true };
             agTotalsPanel.EstimateAuditRequested += delegate
@@ -227,6 +239,31 @@ namespace UsagePeek
             agLedgerPage.Controls.Add(agDetailsPanel);
 
             antigravitySyncLabel = AddLabel(this, "正在读取 Antigravity 订阅额度…", Rectangle.Empty, 8.8f, UiColors.Muted);
+            footerToolTip.AutoPopDelay = 12000;
+            footerToolTip.InitialDelay = 250;
+            footerToolTip.ReshowDelay = 100;
+            footerToolTip.ShowAlways = true;
+
+            antigravityStatusButton = new GlyphButtonControl("系统状态 ↗", false)
+            {
+                VisualStyle = GlyphButtonStyle.Subtle,
+                Visible = false,
+                AccessibleDescription = AntigravityStatusTooltip
+            };
+            antigravityStatusButton.Click += delegate { OpenExternalUrl(AntigravityStatusUrl); };
+            footerToolTip.SetToolTip(antigravityStatusButton, AntigravityStatusTooltip);
+            Controls.Add(antigravityStatusButton);
+
+            antigravityUsageButton = new GlyphButtonControl("官方用量 ↗", false)
+            {
+                VisualStyle = GlyphButtonStyle.Subtle,
+                Visible = false,
+                AccessibleDescription = AntigravityOfficialUsageTooltip
+            };
+            antigravityUsageButton.Click += delegate { OpenExternalUrl(AntigravityOfficialUsageUrl); };
+            footerToolTip.SetToolTip(antigravityUsageButton, AntigravityOfficialUsageTooltip);
+            Controls.Add(antigravityUsageButton);
+
             antigravityModelButton = new GlyphButtonControl("模型占比", false)
             {
                 VisualStyle = GlyphButtonStyle.Subtle,
@@ -275,8 +312,8 @@ namespace UsagePeek
             ccChartTitleLabel = AddLabel(ccChartCard, "实时输出速度 · TPS", Rectangle.Empty, 9.5f, UiColors.Secondary, true);
             ccTpsRange = CreateCcRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Claude Code 实时输出速度（近 5 秒输出均速）", UsageChartPeriod.LiveTps);
             ccTokenRange = CreateCcRangeTab("Token", "近 7 天 Claude Code 本机每日 Token", UsageChartPeriod.Tokens);
-            ccSessionRange = CreateCcRangeTab("5h", "近 5 小时 Claude Code 已用额度", UsageChartPeriod.SessionQuota);
-            ccWeeklyRange = CreateCcRangeTab("7d", "近 7 天 Claude Code 已用额度", UsageChartPeriod.WeeklyQuota);
+            ccSessionRange = CreateCcRangeTab("5h", "近 5 小时 Claude Code 剩余额度", UsageChartPeriod.SessionQuota);
+            ccWeeklyRange = CreateCcRangeTab("7d", "近 7 天 Claude Code 剩余额度", UsageChartPeriod.WeeklyQuota);
 
             ccLiveStyleTabs[0] = CreateCcLiveStyleTab("K 线", "每秒一根 K 线，展示近 5 秒输出均速", LiveChartStyle.Candlesticks);
             ccLiveStyleTabs[1] = CreateCcLiveStyleTab("柱形", "每秒一根柱形，展示近 5 秒输出均速", LiveChartStyle.Bars);
@@ -339,6 +376,7 @@ namespace UsagePeek
                 {
                     geminiGroupCard.Invalidate();
                     claudeGptGroupCard.Invalidate();
+                    UpdateAntigravityStatusBanner();
                 }
                 else if (selectedSource == UsageSource.ClaudeCode && !ccLedgerSelected)
                 {
@@ -576,8 +614,8 @@ namespace UsagePeek
         {
             bool isLive = ccActivity.Period == UsageChartPeriod.LiveTps;
             ccChartTitleLabel.Text = ccActivity.Period == UsageChartPeriod.Tokens ? "近 7 天本机 Token"
-                : ccActivity.Period == UsageChartPeriod.SessionQuota ? "5 小时额度 · 已用"
-                : ccActivity.Period == UsageChartPeriod.WeeklyQuota ? "7 天额度 · 已用"
+                : ccActivity.Period == UsageChartPeriod.SessionQuota ? "5 小时额度 · 剩余"
+                : ccActivity.Period == UsageChartPeriod.WeeklyQuota ? "7 天额度 · 剩余"
                 : "实时输出速度 · TPS";
             foreach (GlyphButtonControl tab in ccLiveStyleTabs) tab.Visible = isLive;
             ccChartCard.Invalidate();
@@ -643,8 +681,8 @@ namespace UsagePeek
                 agActivity.Period == UsageChartPeriod.WeeklyQuota;
             string groupLabel = selectedQuotaGroup == AntigravityQuotaGroup.Gemini ? "Gemini" : "Claude / GPT";
             agChartTitleLabel.Text = agActivity.Period == UsageChartPeriod.Tokens ? "近 7 天本机 Token"
-                : agActivity.Period == UsageChartPeriod.SessionQuota ? groupLabel + " · 5 小时已用"
-                : agActivity.Period == UsageChartPeriod.WeeklyQuota ? groupLabel + " · 7 天已用"
+                : agActivity.Period == UsageChartPeriod.SessionQuota ? groupLabel + " · 5 小时剩余"
+                : agActivity.Period == UsageChartPeriod.WeeklyQuota ? groupLabel + " · 7 天剩余"
                 : "实时输出速度 · TPS";
             foreach (GlyphButtonControl tab in agLiveStyleTabs) tab.Visible = isLive;
             foreach (GlyphButtonControl tab in agGroupTabs) tab.Visible = isQuota;
@@ -836,15 +874,15 @@ namespace UsagePeek
                 SetBounds(agTrendPage, scale, new Rectangle(0, 0, width, 448));
                 SetBounds(agLedgerPage, scale, new Rectangle(0, 0, width, 448));
 
-                const int groupHeight = 170;
+                const int groupHeight = 162;
                 SetBounds(geminiGroupCard, scale, new Rectangle(0, 0, half, groupHeight));
                 SetBounds(claudeGptGroupCard, scale, new Rectangle(half + bentoGap, 0, width - half - bentoGap, groupHeight));
 
                 const int chartTop = groupHeight + 8;
-                const int chartHeight = 266;
+                const int chartHeight = 238;
                 SetBounds(agChartCard, scale, new Rectangle(0, chartTop, width, chartHeight));
-                SetBounds(agChartTitleLabel, scale, new Rectangle(14, 11, 218, 24));
-                SetBounds(agActivity, scale, new Rectangle(14, 38, Math.Max(1, width - 28), 186));
+                SetBounds(agChartTitleLabel, scale, new Rectangle(14, 10, 218, 24));
+                SetBounds(agActivity, scale, new Rectangle(14, 36, Math.Max(1, width - 28), 160));
 
                 int segY = chartHeight - 39;
                 int segInnerWidth = Math.Max(4, width - 28);
@@ -859,12 +897,16 @@ namespace UsagePeek
                 SetBounds(agGroupTabs[0], scale, new Rectangle(width - 14 - 102, 11, 58, 24));
                 SetBounds(agGroupTabs[1], scale, new Rectangle(width - 14 - 44, 11, 44, 24));
 
+                SetBounds(agStatusBanner, scale, new Rectangle(0, 415, width, 32));
+
                 SetBounds(agTotalsPanel, scale, new Rectangle(0, 0, width, 98));
                 SetBounds(agDetailsPanel, scale, new Rectangle(0, 108, width, 336));
                 SetBounds(agCurrencyButton, scale, new Rectangle(width - 142, 12, 126, 30));
 
                 SetBounds(antigravitySyncLabel, scale, new Rectangle(2, 457, width - 4, 21));
-                SetBounds(antigravityModelButton, scale, new Rectangle(0, 483, 84, 34));
+                SetBounds(antigravityStatusButton, scale, new Rectangle(0, 483, 86, 34));
+                SetBounds(antigravityUsageButton, scale, new Rectangle(92, 483, 86, 34));
+                SetBounds(antigravityModelButton, scale, new Rectangle(184, 483, 82, 34));
                 SetBounds(refresh, scale, new Rectangle(width - 88, 483, 88, 34));
                 SyncAgRangeThumb(false);
                 SyncAgLiveStyleThumb(false);
@@ -945,6 +987,8 @@ namespace UsagePeek
             ccTrendPage.Visible = isClaudeCode && !ccLedgerSelected;
             ccLedgerPage.Visible = isClaudeCode && ccLedgerSelected;
             antigravitySyncLabel.Visible = isAntigravity || isClaudeCode;
+            antigravityStatusButton.Visible = isAntigravity;
+            antigravityUsageButton.Visible = isAntigravity;
             antigravityModelButton.Visible = isAntigravity || isClaudeCode;
             copySetupButton.Visible = isClaudeCode;
             refresh.Visible = connectedSource;
@@ -1479,6 +1523,7 @@ namespace UsagePeek
             geminiGroupCard.SetWindows(gemini5h, gemini7d, geminiGroup);
             claudeGptGroupCard.SetWindows(claudeGpt5h, claudeGpt7d, claudeGroup);
             SyncAntigravityActivitySnapshot();
+            UpdateAntigravityStatusBanner();
             if (selectedSource == UsageSource.Antigravity) UpdateAntigravitySyncStatus();
 
             string planType = snapshot == null ? null : snapshot.PlanType;
@@ -1526,6 +1571,74 @@ namespace UsagePeek
             }
         }
 
+        private void UpdateAntigravityStatusBanner()
+        {
+            if (agStatusBanner == null) return;
+            if (lastAntigravityQuota == null || lastAntigravityQuota.Windows == null || lastAntigravityQuota.Windows.Count == 0)
+            {
+                agStatusBanner.SetCustom("等待桌面版同步", "请打开并登录 Antigravity 桌面版后刷新", UiColors.Muted);
+                return;
+            }
+            DateTime nowUtc = DateTime.UtcNow;
+            SourceQuotaWindow[] all =
+            {
+                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours),
+                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.GeminiWeekly),
+                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.ClaudeGptFiveHours),
+                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.ClaudeGptWeekly)
+            };
+            string[] names = { "Gemini 5h", "Gemini 7d", "Claude / GPT 5h", "Claude / GPT 7d" };
+            decimal? lowest = null;
+            string lowestName = null;
+            bool anyExpired = false;
+            int validCount = 0;
+            for (int index = 0; index < all.Length; index++)
+            {
+                SourceQuotaWindow w = all[index];
+                if (w == null) continue;
+                TimeSpan? countdown = w.GetResetCountdown(nowUtc);
+                bool expired = countdown.HasValue && countdown.Value <= TimeSpan.Zero;
+                if (expired) anyExpired = true;
+                if (w.RemainingPercent.HasValue)
+                {
+                    validCount++;
+                    if (!expired && (!lowest.HasValue || w.RemainingPercent.Value < lowest.Value))
+                    {
+                        lowest = w.RemainingPercent.Value;
+                        lowestName = names[index];
+                    }
+                }
+            }
+            if (validCount == 0 && !anyExpired)
+            {
+                agStatusBanner.SetCustom("暂无额度数据", "请打开并登录 Antigravity 桌面版后刷新", UiColors.Muted);
+                return;
+            }
+            if (lowest.HasValue && lowest.Value <= 0m)
+            {
+                agStatusBanner.SetCustom("额度已耗尽", lowestName + " 窗口已耗尽，请查看重置时间", UiColors.Danger);
+                return;
+            }
+            if (lowest.HasValue && lowest.Value <= 10m)
+            {
+                agStatusBanner.SetCustom("剩余额度较低", lowestName + " 余量较低，建议留意重置时间", UiColors.Danger);
+                return;
+            }
+            if (lowest.HasValue && lowest.Value <= 25m)
+            {
+                agStatusBanner.SetCustom("剩余额度偏紧", "仍可继续使用，注意 " + lowestName + " 余量", UiColors.Warning);
+                return;
+            }
+            if (anyExpired)
+            {
+                agStatusBanner.SetCustom("待同步", "部分窗口已到点，等待桌面版同步", UiColors.Warning);
+                return;
+            }
+            agStatusBanner.SetCustom("剩余额度充足",
+                validCount < 4 ? "已同步分组均可正常使用" : "Gemini 与 Claude / GPT 分组均可正常使用",
+                UiColors.Success);
+        }
+
         private void UpdateClaudeCodeStatusBanner()
         {
             DateTime nowUtc = DateTime.UtcNow;
@@ -1563,46 +1676,42 @@ namespace UsagePeek
             if (quota.Primary != null) highest = Math.Max(highest, quota.Primary.UsedPercent);
             if (quota.Secondary != null) highest = Math.Max(highest, quota.Secondary.UsedPercent);
             if (highest >= 100)
-                ccStatusBanner.SetCustom("额度已到上限", "请查看对应窗口的重置时间", UiColors.Danger);
+                ccStatusBanner.SetCustom("额度已耗尽", "请查看对应窗口的重置时间", UiColors.Danger);
             else if (highest >= 90)
-                ccStatusBanner.SetCustom("额度接近上限", "建议留意最近的额度重置时间", UiColors.Danger);
+                ccStatusBanner.SetCustom("剩余额度较低", "建议留意最近的额度重置时间", UiColors.Danger);
             else if (highest >= 75)
-                ccStatusBanner.SetCustom("额度使用较高", "仍可继续使用，注意窗口余量", UiColors.Warning);
+                ccStatusBanner.SetCustom("剩余额度偏紧", "仍可继续使用，注意窗口余量", UiColors.Warning);
             else if (quota.Primary == null)
-                ccStatusBanner.SetCustom("额度状态良好", "7 天窗口可用 · 5 小时窗口暂无数据", UiColors.Success);
+                ccStatusBanner.SetCustom("剩余额度充足", "7 天窗口可用 · 5 小时窗口暂无数据", UiColors.Success);
             else if (quota.Secondary == null)
-                ccStatusBanner.SetCustom("额度状态良好", "5 小时窗口可用 · 7 天窗口暂无数据", UiColors.Success);
+                ccStatusBanner.SetCustom("剩余额度充足", "5 小时窗口可用 · 7 天窗口暂无数据", UiColors.Success);
             else
-                ccStatusBanner.SetCustom("额度状态良好", "5 小时与 7 天窗口均可正常使用", UiColors.Success);
+                ccStatusBanner.SetCustom("剩余额度充足", "5 小时与 7 天窗口均可正常使用", UiColors.Success);
         }
 
         private void UpdateAntigravitySyncStatus()
         {
             bool hasObserved = lastAntigravityQuota != null && lastAntigravityQuota.ObservedAtUtc != default(DateTime);
-            if (antigravityQuotaLoading)
-            {
-                antigravitySyncLabel.ForeColor = UiColors.Muted;
-                antigravitySyncLabel.Text = hasObserved
-                    ? "正在同步 Antigravity 额度…  ·  上次 " +
-                        lastAntigravityQuota.ObservedAtUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture)
-                    : "正在读取 Antigravity 订阅额度…";
-                return;
-            }
+            antigravitySyncLabel.ForeColor = UiColors.Muted;
             if (hasObserved)
             {
-                antigravitySyncLabel.ForeColor = UiColors.Muted;
-                antigravitySyncLabel.Text = "最近同步 " +
-                    lastAntigravityQuota.ObservedAtUtc.ToLocalTime().ToString("MM/dd HH:mm:ss", CultureInfo.InvariantCulture) +
-                    "  ·  Antigravity 本机统计与订阅额度";
+                antigravitySyncLabel.Text = DisplayFormatting.FormatFetched(lastAntigravityQuota.ObservedAtUtc);
                 return;
             }
-            antigravitySyncLabel.ForeColor = UiColors.Muted;
-            antigravitySyncLabel.Text = "暂未连接到桌面版  ·  请打开并登录 Antigravity 桌面版后刷新";
+            antigravitySyncLabel.Text = antigravityQuotaLoading
+                ? "正在读取 Antigravity 订阅额度…"
+                : "暂未连接到 Antigravity 桌面版，请打开并登录后刷新";
         }
 
         private void UpdateClaudeCodeSyncStatus()
         {
             antigravitySyncLabel.ForeColor = UiColors.Muted;
+            bool hasObserved = lastClaudeCodeQuota != null && lastClaudeCodeQuota.ObservedAtUtc != default(DateTime);
+            if (hasObserved)
+            {
+                antigravitySyncLabel.Text = DisplayFormatting.FormatFetched(lastClaudeCodeQuota.ObservedAtUtc);
+                return;
+            }
             if (claudeCodeTotalsLoading)
             {
                 antigravitySyncLabel.Text = "正在读取 Claude Code 本机记录…";
@@ -1610,19 +1719,21 @@ namespace UsagePeek
             }
             AdditionalUsageTotals totals = CurrentClaudeCodeTotals;
             bool hasLocal = totals != null && totals.LocalTotal > 0;
-            bool hasObserved = lastClaudeCodeQuota != null && lastClaudeCodeQuota.ObservedAtUtc != default(DateTime);
-            if (hasObserved)
-            {
-                string syncedAt = lastClaudeCodeQuota.ObservedAtUtc.ToLocalTime().ToString("MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
-                string suffix = !hasLocal ? "状态栏已同步，暂未发现本机记录"
-                    : totals.Partial ? "部分本机记录不可读"
-                    : "Claude Code 状态栏与本机统计";
-                antigravitySyncLabel.Text = "最近同步 " + syncedAt + "  ·  " + suffix;
-                return;
-            }
             antigravitySyncLabel.Text = hasLocal
-                ? (totals.Partial ? "等待 CLI 状态栏同步  ·  部分本机记录暂不可读" : "等待 CLI 状态栏同步  ·  本机统计已就绪")
-                : "暂未发现 Claude Code 本机记录  ·  可复制连接设置接入状态栏";
+                ? "等待 Claude Code 状态栏同步"
+                : "等待 Claude Code 状态栏同步，可点击「复制连接设置」接入";
+        }
+
+        private void OpenExternalUrl(string url)
+        {
+            if (MainForm.TryOpenUrl(url)) return;
+            antigravitySyncLabel.ForeColor = UiColors.Warning;
+            antigravitySyncLabel.Text = "无法打开链接，请检查默认浏览器设置。";
+        }
+
+        internal string GetFooterToolTipForTesting(Control control)
+        {
+            return control == null ? string.Empty : (footerToolTip.GetToolTip(control) ?? string.Empty);
         }
 
         private void UpdateQuota(bool force)
@@ -1699,6 +1810,7 @@ namespace UsagePeek
                 if (agGroupChrome != null) agGroupChrome.Dispose();
                 if (ccRangeChrome != null) ccRangeChrome.Dispose();
                 if (ccLiveStyleChrome != null) ccLiveStyleChrome.Dispose();
+                footerToolTip.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1709,7 +1821,7 @@ namespace UsagePeek
             {
                 Text = text,
                 Bounds = bounds,
-                Font = new Font("Microsoft YaHei UI", 9f)
+                Font = UiFonts.Create("Microsoft YaHei UI", 9f)
             };
             UiDrawing.StyleButton(button, false);
             button.Click += delegate { click(); };
@@ -1723,7 +1835,7 @@ namespace UsagePeek
             {
                 Text = text,
                 Bounds = bounds,
-                Font = new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
+                Font = UiFonts.Create("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
                 ForeColor = color,
                 BackColor = Color.Transparent,
                 TextAlign = ContentAlignment.MiddleLeft,
@@ -1975,17 +2087,17 @@ namespace UsagePeek
             bool animating5h = animate && (!fiveHourSpring.IsSettled || fiveHourDelayMs > 0);
             bool animating7d = animate && (!weeklySpring.IsSettled || weeklyDelayMs > 0);
 
-            const int ringSize = 48;
-            const int ringX = 10;
-            const int row1Y = 42;
-            const int row2Y = 108;
+            const int ringSize = 46;
+            const int ringX = 9;
+            const int row1Y = 39;
+            const int row2Y = 102;
             DrawRemainingRingArc(graphics, new RectangleF(ringX, row1Y, ringSize, ringSize), fiveHourWindow, shown5h, false);
             DrawRemainingRingArc(graphics, new RectangleF(ringX, row2Y, ringSize, ringSize), weeklyWindow, shown7d, true);
             graphics.Restore(state);
 
             TextFormatFlags leftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
-            UiDrawing.DrawCrispText(this, graphics, groupTitle, "Segoe UI", 10.0f, FontStyle.Bold,
+            UiDrawing.DrawCrispText(this, graphics, groupTitle, "Segoe UI", 10.4f, FontStyle.Bold,
                 UiColors.Text, new Rectangle(26, 7, Math.Max(1, width - 38), 22), leftFlags);
 
             DateTime nowUtc = DateTime.UtcNow;
@@ -2066,19 +2178,19 @@ namespace UsagePeek
             Color numberColor = !hasPercent ? UiColors.Muted
                 : window.RemainingPercent.Value <= 10m ? UiColors.Danger
                 : UiColors.Text;
-            float numberSize = percentText.Length >= 4 ? 9.0f : 10.5f;
+            float numberSize = percentText.Length >= 4 ? 9.2f : 10.8f;
             UiDrawing.DrawCrispText(this, graphics, percentText, "Segoe UI", numberSize, FontStyle.Bold,
                 numberColor, new Rectangle(ringX, ringY, ringSize, ringSize),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
 
-            int textX = ringX + ringSize + 8;
-            int textW = Math.Max(1, cardWidth - textX - 7);
+            int textX = ringX + ringSize + 7;
+            int textW = Math.Max(1, cardWidth - textX - 5);
             TextFormatFlags leftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
 
-            UiDrawing.DrawCrispText(this, graphics, title, "Microsoft YaHei UI", 8.8f, FontStyle.Bold,
-                UiColors.Text, new Rectangle(textX, ringY - 4, textW, 19), leftFlags);
+            UiDrawing.DrawCrispText(this, graphics, title, "Microsoft YaHei UI", 9.2f, FontStyle.Bold,
+                UiColors.Text, new Rectangle(textX, ringY - 5, textW, 20), leftFlags);
 
             TimeSpan? countdown = window == null ? null : window.GetResetCountdown(nowUtc);
             string countdownText = FormatCountdown(window, nowUtc);
@@ -2086,8 +2198,8 @@ namespace UsagePeek
                 : countdown.Value <= TimeSpan.Zero ? UiColors.Muted
                 : hasPercent && window.RemainingPercent.Value <= 25m ? UiColors.Warning
                 : UiColors.Secondary;
-            UiDrawing.DrawCrispText(this, graphics, countdownText, "Microsoft YaHei UI", 8.2f, FontStyle.Regular,
-                countdownColor, new Rectangle(textX, ringY + 15, textW, 18), leftFlags);
+            UiDrawing.DrawCrispText(this, graphics, countdownText, "Microsoft YaHei UI", 8.5f, FontStyle.Regular,
+                countdownColor, new Rectangle(textX, ringY + 15, textW, 19), leftFlags);
 
             string paceText = FormatPaceSummary(usageWindow);
             if (!string.IsNullOrEmpty(paceText))
@@ -2098,9 +2210,9 @@ namespace UsagePeek
                 Color paceColor = usageWindow != null && usageWindow.UsedPercent >= 90 ? UiColors.Danger
                     : exhausting || faster ? UiColors.Warning
                     : slower ? UiColors.Success : UiColors.Muted;
-                UiDrawing.DrawCrispText(this, graphics, paceText, "Microsoft YaHei UI", 8.0f,
+                UiDrawing.DrawCrispText(this, graphics, paceText, "Microsoft YaHei UI", 8.4f,
                     exhausting || faster || slower ? FontStyle.Bold : FontStyle.Regular,
-                    paceColor, new Rectangle(textX, ringY + 34, textW, 18), leftFlags);
+                    paceColor, new Rectangle(textX, ringY + 34, textW, 19), leftFlags);
             }
         }
 

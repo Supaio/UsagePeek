@@ -517,8 +517,12 @@ namespace UsagePeek
         {
             // The graphics transform handles DPI; pixel fonts avoid a second
             // conversion through the drawing surface's own DPI.
-            return new Font(family, Math.Max(1f, pointSize * 96f / 72f),
-                style, GraphicsUnit.Pixel);
+            FontStyle resolvedStyle = style;
+            float adjustedPointSize;
+            string resolvedFamily = UiFonts.Resolve(family, pointSize, ref resolvedStyle, out adjustedPointSize);
+            float pixelSize = Math.Max(1f, adjustedPointSize * 96f / 72f);
+            return new Font(resolvedFamily, pixelSize,
+                resolvedStyle, GraphicsUnit.Pixel);
         }
 
         public static Font LogicalFont(Control control, Font source)
@@ -652,20 +656,23 @@ namespace UsagePeek
 
         internal static Font CachedLogicalFont(string family, float pointSize, FontStyle style)
         {
-            return GetCachedCrispFont(family, pointSize * 96f / 72f, style);
+            return GetCachedCrispFont(family, pointSize, 1f, style);
         }
 
-        private static Font GetCachedCrispFont(string family, float pixelSize, FontStyle style)
+        private static Font GetCachedCrispFont(string family, float logicalPointSize, float scale, FontStyle style)
         {
-            float clamped = Math.Max(1f, pixelSize);
+            FontStyle resolvedStyle = style;
+            float adjustedPointSize;
+            string resolvedFamily = UiFonts.Resolve(family, logicalPointSize, ref resolvedStyle, out adjustedPointSize);
+            float clamped = Math.Max(1f, adjustedPointSize * 96f / 72f * Math.Max(1f, scale));
             int keySize = (int)Math.Round(clamped * 10f);
-            string key = family + "|" + keySize + "|" + (int)style;
+            string key = resolvedFamily + "|" + keySize + "|" + (int)resolvedStyle;
             lock (CrispFontCache)
             {
                 Font cached;
                 if (CrispFontCache.TryGetValue(key, out cached)) return cached;
-                Font created = new Font(family, clamped, style, GraphicsUnit.Pixel);
-                if (CrispFontCache.Count < 96) CrispFontCache[key] = created;
+                Font created = new Font(resolvedFamily, clamped, resolvedStyle, GraphicsUnit.Pixel);
+                if (CrispFontCache.Count < 128) CrispFontCache[key] = created;
                 return created;
             }
         }
@@ -688,7 +695,7 @@ namespace UsagePeek
                 (int)Math.Round(logicalBounds.Y * scale, MidpointRounding.AwayFromZero),
                 Math.Max(1, (int)Math.Round(logicalBounds.Width * scale, MidpointRounding.AwayFromZero)),
                 Math.Max(1, (int)Math.Round(logicalBounds.Height * scale, MidpointRounding.AwayFromZero)));
-            Font font = GetCachedCrispFont(family, pointSize * 96f / 72f * scale, style);
+            Font font = GetCachedCrispFont(family, pointSize, scale, style);
             TextRenderer.DrawText(graphics, text, font, physical, color, flags | TextFormatFlags.NoPrefix);
         }
 
@@ -699,7 +706,7 @@ namespace UsagePeek
             FontStyle style)
         {
             if (string.IsNullOrEmpty(text)) return Size.Empty;
-            Font font = GetCachedCrispFont(family, pointSize * 96f / 72f, style);
+            Font font = GetCachedCrispFont(family, pointSize, 1f, style);
             return TextRenderer.MeasureText(text, font, new Size(int.MaxValue, int.MaxValue),
                 TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
         }
@@ -720,6 +727,67 @@ namespace UsagePeek
         {
             return (int)Math.Round(value / Math.Max(1f, scale),
                 MidpointRounding.AwayFromZero);
+        }
+    }
+
+    internal static class UiFonts
+    {
+        public static readonly string UiFamily = ResolveFirst(
+            "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI");
+        public static readonly string UiMediumFamily = ResolveFirst(
+            "PingFang SC Medium", "HarmonyOS Sans SC Medium", "MiSans Medium", "Noto Sans SC Medium", UiFamily);
+        public static readonly string NumericFamily = ResolveFirst(
+            "Segoe UI Variable Text", "Segoe UI");
+        public static readonly string DisplayFamily = ResolveFirst(
+            "Segoe UI Variable Display", "Segoe UI");
+
+        private static string ResolveFirst(params string[] candidates)
+        {
+            try
+            {
+                using (System.Drawing.Text.InstalledFontCollection installed = new System.Drawing.Text.InstalledFontCollection())
+                {
+                    HashSet<string> available = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (FontFamily family in installed.Families)
+                        available.Add(family.Name);
+                    foreach (string candidate in candidates)
+                        if (!string.IsNullOrEmpty(candidate) && available.Contains(candidate))
+                            return candidate;
+                }
+            }
+            catch { }
+            return candidates[candidates.Length - 1];
+        }
+
+        private static readonly bool UsesModernUiFont =
+            !string.Equals(UiFamily, "Microsoft YaHei UI", StringComparison.OrdinalIgnoreCase);
+        private static readonly bool UsesModernNumericFont =
+            !string.Equals(NumericFamily, "Segoe UI", StringComparison.OrdinalIgnoreCase);
+
+        public static string Resolve(string requested, float logicalPointSize, ref FontStyle style, out float adjustedPointSize)
+        {
+            adjustedPointSize = logicalPointSize;
+            if (string.Equals(requested, "Microsoft YaHei UI", StringComparison.OrdinalIgnoreCase))
+            {
+                if (UsesModernUiFont && logicalPointSize <= 11.5f)
+                    adjustedPointSize = logicalPointSize + 0.6f;
+                return UiFamily;
+            }
+            if (string.Equals(requested, "Segoe UI", StringComparison.OrdinalIgnoreCase))
+            {
+                if (logicalPointSize >= 13.5f) return DisplayFamily;
+                if (UsesModernNumericFont) adjustedPointSize = logicalPointSize + 0.4f;
+                return NumericFamily;
+            }
+            return requested;
+        }
+
+        public static Font Create(string requested, float pointSize, FontStyle style = FontStyle.Regular)
+        {
+            FontStyle resolvedStyle = style;
+            float adjustedPointSize;
+            string family = Resolve(requested, pointSize, ref resolvedStyle, out adjustedPointSize);
+            return new Font(family, adjustedPointSize, resolvedStyle);
         }
     }
 
@@ -1128,7 +1196,7 @@ namespace UsagePeek
                 ControlStyles.SupportsTransparentBackColor |
                 ControlStyles.UserPaint, true);
             BackColor = Color.Transparent;
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            Font = UiFonts.Create("Segoe UI", 9.2f, FontStyle.Bold);
             Size = new Size(84, 28);
             Text = "--";
             AccessibleRole = AccessibleRole.StaticText;
@@ -1201,7 +1269,7 @@ namespace UsagePeek
             displayText = text;
             Text = text;
             AccessibleName = text;
-            Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Regular);
+            Font = UiFonts.Create("Microsoft YaHei UI", 9.2f, FontStyle.Regular);
             ForeColor = primary ? Color.White : UiColors.Secondary;
         }
 
@@ -1524,19 +1592,19 @@ namespace UsagePeek
 
             if (highest >= 100)
             {
-                headline = "额度已到上限";
+                headline = "额度已耗尽";
                 detail = "请查看对应窗口的重置时间";
                 accent = UiColors.Danger;
             }
             else if (highest >= 90)
             {
-                headline = "额度接近上限";
+                headline = "剩余额度较低";
                 detail = "建议留意最近的额度重置时间";
                 accent = UiColors.Danger;
             }
             else if (highest >= 75)
             {
-                headline = "额度使用较高";
+                headline = "剩余额度偏紧";
                 detail = "仍可继续使用，注意长期窗口余量";
                 accent = UiColors.Warning;
             }
@@ -1548,7 +1616,7 @@ namespace UsagePeek
             }
             else
             {
-                headline = "额度状态良好";
+                headline = "剩余额度充足";
                 detail = snapshot != null && snapshot.Primary == null &&
                     snapshot.Secondary != null ?
                     (snapshot.Secondary.Label ?? "当前额度窗口") + "可正常使用" :
@@ -1624,17 +1692,17 @@ namespace UsagePeek
             Color titleColor = inline ? stateColor : UiColors.Secondary;
             if (inline)
             {
-                int titleX = 23;
+                int titleX = 21;
                 Size headlineSize = UiDrawing.MeasureCrispText(headline, "Microsoft YaHei UI", 9.2f, FontStyle.Bold);
-                int titleW = Math.Min(logicalWidth - titleX - 8, headlineSize.Width + 4);
+                int titleW = Math.Min(logicalWidth - titleX - 8, headlineSize.Width + 2);
                 UiDrawing.DrawCrispText(this, e.Graphics, headline, "Microsoft YaHei UI", 9.2f, FontStyle.Bold,
                     titleColor, new Rectangle(titleX, 0, titleW, logicalHeight),
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-                int detailX = titleX + titleW + 6;
+                int detailX = titleX + titleW + 5;
                 if (detailX < logicalWidth - 16)
                 {
-                    UiDrawing.DrawCrispText(this, e.Graphics, "·  " + detail, "Microsoft YaHei UI", 9.0f, FontStyle.Regular,
-                        UiColors.Muted, new Rectangle(detailX, 0, logicalWidth - detailX - 10, logicalHeight),
+                    UiDrawing.DrawCrispText(this, e.Graphics, "· " + detail, "Microsoft YaHei UI", 9.0f, FontStyle.Regular,
+                        UiColors.Muted, new Rectangle(detailX, 0, logicalWidth - detailX - 8, logicalHeight),
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
                 }
             }

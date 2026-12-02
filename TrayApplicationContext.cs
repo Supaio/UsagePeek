@@ -397,8 +397,11 @@ namespace UsagePeek
                 }
                 if (petForm.Visible && sampleAntigravity)
                 {
-                    petForm.SetTotalTps(reading != null || antigravityRate.GetValueOrDefault() > 0,
-                        tpsMonitor.LiveTokensPerSecond, antigravityRate);
+                    bool codexActive = reading != null;
+                    bool antigravityActive = antigravityRate.GetValueOrDefault() > 0;
+                    petForm.SetTotalTps(codexActive || antigravityActive,
+                        codexActive ? tpsMonitor.LiveTokensPerSecond : null,
+                        antigravityActive ? antigravityRate : null);
                 }
             }
             finally { pollingTps = false; }
@@ -604,10 +607,10 @@ namespace UsagePeek
             snapshot.NormalizeQuotaWindows();
             string primary = snapshot.Primary == null
                 ? "--"
-                : snapshot.Primary.UsedPercent + "%";
+                : "剩余 " + snapshot.Primary.RemainingPercent + "%";
             string secondary = snapshot.Secondary == null
                 ? "--"
-                : snapshot.Secondary.UsedPercent + "%";
+                : "剩余 " + snapshot.Secondary.RemainingPercent + "%";
             string suffix = stale ? " · 缓存" : string.Empty;
             bool weeklyOnly = snapshot.Primary == null &&
                 (snapshot.Secondary != null || snapshot.IsProPlan());

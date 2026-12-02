@@ -249,7 +249,7 @@ namespace UsagePeek
             sourceContentBounds = WhaleContentBounds;
             petAppearance = PetAppearance.WhaleMaid;
             rigAnimation = new PetRigAnimation(sourceImage, sourceContentBounds, petAppearance);
-            usageDisplayMode = PetUsageDisplayMode.Used;
+            usageDisplayMode = PetUsageDisplayMode.Remaining;
             petScalePercent = 100;
             pettingContactXRatio = 0.62f;
             pettingStopwatch = new Stopwatch();
@@ -334,6 +334,11 @@ namespace UsagePeek
             if (active || geminiQuota != null || claudeGptQuota != null)
             {
                 if (!tpsRotationClock.IsRunning) tpsRotationClock.Start();
+            }
+            else tpsRotationClock.Reset();
+
+            if (active)
+            {
                 double rate = codex.GetValueOrDefault() + antigravity.GetValueOrDefault();
                 latestTpsText = codex.HasValue || antigravity.HasValue ? "≈ " + FormatTps(rate) + " TPS" : "— TPS";
                 latestTpsCaption = codex.HasValue && antigravity.HasValue ? "总 TPS · Codex + AGY"
@@ -341,7 +346,6 @@ namespace UsagePeek
             }
             else
             {
-                tpsRotationClock.Reset();
                 latestTpsText = null;
                 latestTpsCaption = null;
             }

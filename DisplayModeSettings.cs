@@ -120,10 +120,10 @@ namespace UsagePeek
 
         public PetUsageDisplayMode GetPetUsageDisplayMode()
         {
-            return string.Equals(PetUsageMode, "remaining",
+            return string.Equals(PetUsageMode, "used",
                 StringComparison.OrdinalIgnoreCase)
-                ? PetUsageDisplayMode.Remaining
-                : PetUsageDisplayMode.Used;
+                ? PetUsageDisplayMode.Used
+                : PetUsageDisplayMode.Remaining;
         }
 
         public void SetPetUsageDisplayMode(PetUsageDisplayMode value)
@@ -238,7 +238,7 @@ namespace UsagePeek
             DisplayModePreference fallback = new DisplayModePreference();
             fallback.SetDisplayMode(UsageDisplayMode.Pet);
             fallback.SetPetAppearance(PetAppearance.WhaleMaid);
-            fallback.SetPetUsageDisplayMode(PetUsageDisplayMode.Used);
+            fallback.SetPetUsageDisplayMode(PetUsageDisplayMode.Remaining);
             fallback.SetPetScalePercent(100);
             fallback.SetPetAlwaysOnTop(false);
             fallback.SetPetAutoMoveEnabled(true);

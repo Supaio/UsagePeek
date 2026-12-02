@@ -511,6 +511,30 @@ internal static class RenderQa
                 {
                     form.SetClaudeCodePreviewForTesting(null, new AdditionalUsageTotals(), new List<QuotaHistorySample>(), nowUtc, null);
                 }
+                else if (string.Equals(mode, "claude-code-low", StringComparison.OrdinalIgnoreCase))
+                {
+                    SourceQuotaSnapshot lowQuota = new SourceQuotaSnapshot
+                    {
+                        ObservedAtUtc = nowUtc.AddSeconds(-5),
+                        PlanType = "Max",
+                        Windows = new List<SourceQuotaWindow>
+                        {
+                            new SourceQuotaWindow
+                            {
+                                Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName,
+                                RemainingPercent = 0.3m,
+                                ResetsAtUtc = nowUtc.AddMinutes(35)
+                            },
+                            new SourceQuotaWindow
+                            {
+                                Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName,
+                                RemainingPercent = 0m,
+                                ResetsAtUtc = nowUtc.AddDays(2)
+                            }
+                        }
+                    };
+                    form.SetClaudeCodePreviewForTesting(lowQuota, new AdditionalUsageTotals(), CreateMarketHistory(nowUtc), nowUtc, null);
+                }
                 else if (string.Equals(mode, "claude-code-partial", StringComparison.OrdinalIgnoreCase))
                 {
                     SourceQuotaSnapshot partialQuota = new SourceQuotaSnapshot

@@ -81,8 +81,8 @@ internal static class PetModeQa
             "new installs have no stale pet position");
         Check(initial.GetPetAppearance() == PetAppearance.WhaleMaid,
             "new installs use the whale maid appearance");
-        Check(initial.GetPetUsageDisplayMode() == PetUsageDisplayMode.Used,
-            "new installs display used percentages");
+        Check(initial.GetPetUsageDisplayMode() == PetUsageDisplayMode.Remaining,
+            "new installs display remaining percentages");
         Check(initial.GetPetScalePercent() == 100,
             "new installs use the standard pet size");
         Check(!initial.GetPetAlwaysOnTop(),
@@ -125,6 +125,11 @@ internal static class PetModeQa
         DisplayModePreference legacy = new DisplayModeSettings(legacyPath).Load();
         Check(legacy.GetPetAutoMoveEnabled() && legacy.GetPetAlwaysOnTop(),
             "older preferences without the movement option retain automatic walking and existing settings");
+        Check(legacy.GetPetUsageDisplayMode() == PetUsageDisplayMode.Remaining,
+            "older preferences without a quota display mode default to remaining");
+        Check(new DisplayModePreference { PetUsageMode = "unknown" }.GetPetUsageDisplayMode() ==
+                PetUsageDisplayMode.Remaining,
+            "unrecognized quota display modes default to remaining");
 
         restored.SetPetScalePercent(10);
         Check(restored.GetPetScalePercent() == 50,
@@ -223,12 +228,13 @@ internal static class PetModeQa
             };
             form.SetUsage(snapshot);
             Check(form.UsageSummaryForTesting ==
-                    "5h 已用 45% · 7d 已用 34%",
-                "usage bubble displays used percentages");
-            form.SetUsageDisplayMode(PetUsageDisplayMode.Remaining);
-            Check(form.UsageSummaryForTesting ==
                     "5h 剩余 55% · 7d 剩余 66%",
-                "usage bubble can display remaining percentages");
+                "usage bubble displays remaining percentages by default");
+            form.SetUsageDisplayMode(PetUsageDisplayMode.Used);
+            Check(form.UsageSummaryForTesting ==
+                    "5h 已用 45% · 7d 已用 34%",
+                "usage bubble can display used percentages");
+            form.SetUsageDisplayMode(PetUsageDisplayMode.Remaining);
             form.SetAppearance(PetAppearance.PhoebeChibi);
             Check(form.AppearanceForTesting == PetAppearance.PhoebeChibi,
                 "pet appearance can switch to Phoebe Chibi");
@@ -789,6 +795,17 @@ internal static class PetModeQa
         {
             form.SetUsage(codex);
             form.SetAntigravityQuotas(gemini, claude);
+            form.SetTotalTps(false, 0, 0);
+            form.UpdateTpsPage(3000);
+            Check(provider.GetValue(form) == gemini && text.GetValue(form) == null,
+                "idle capsule still rotates to Gemini dates");
+            form.UpdateTpsPage(6000);
+            Check(provider.GetValue(form) == claude && text.GetValue(form) == null,
+                "idle capsule still rotates to Claude/GPT dates");
+            form.UpdateTpsPage(9000);
+            Check(provider.GetValue(form) == null && text.GetValue(form) == null,
+                "idle capsule skips TPS and returns directly to Codex dates");
+
             form.SetTotalTps(true, 20, 12.5);
             form.UpdateTpsPage(0);
             Check(provider.GetValue(form) == null && text.GetValue(form) == null,
@@ -815,6 +832,19 @@ internal static class PetModeQa
             form.UpdateTpsPage(6000);
             Check(provider.GetValue(form) == null && (string)text.GetValue(form) == "≈ 32.5 TPS",
                 "total TPS follows the only available Antigravity group");
+
+            form.SetTotalTps(true, null, 12.5);
+            form.UpdateTpsPage(6000);
+            Check((string)text.GetValue(form) == "≈ 12.5 TPS" && (string)caption.GetValue(form) == "总 TPS · 仅 AGY",
+                "an active Antigravity sample alone is enough to show TPS");
+            form.SetTotalTps(true, 20, null);
+            form.UpdateTpsPage(6000);
+            Check((string)text.GetValue(form) == "≈ 20 TPS" && (string)caption.GetValue(form) == "总 TPS · 仅 Codex",
+                "an active Codex turn alone is enough to show TPS");
+            form.SetTotalTps(false, 20, 12.5);
+            form.UpdateTpsPage(6000);
+            Check(provider.GetValue(form) == null && text.GetValue(form) == null && caption.GetValue(form) == null,
+                "ending activity removes the TPS page even if a previous sample remains");
         }
     }
 
@@ -826,6 +856,8 @@ internal static class PetModeQa
         using (PetForm form = new PetForm())
         using (PetForm expected = new PetForm())
         {
+            form.SetUsageDisplayMode(PetUsageDisplayMode.Used);
+            expected.SetUsageDisplayMode(PetUsageDisplayMode.Used);
             UsageSnapshot previous = Snapshot(40, 60, reset.AddHours(-1), reset);
             UsageSnapshot latest = Snapshot(42, 65, reset.AddHours(-1), reset);
             form.SetUsage(previous);
@@ -898,6 +930,7 @@ internal static class PetModeQa
     {
         using (PetForm form = new PetForm())
         {
+            form.SetUsageDisplayMode(PetUsageDisplayMode.Used);
             DateTime primary = new DateTime(2026, 10, 31, 10, 15, 0,
                 DateTimeKind.Utc);
             DateTime secondary = primary.AddDays(3);
@@ -1198,6 +1231,7 @@ internal static class PetModeQa
     {
         using (PetForm form = new PetForm())
         {
+            form.SetUsageDisplayMode(PetUsageDisplayMode.Used);
             DateTime primary = new DateTime(2026, 10, 31, 10, 15, 0,
                 DateTimeKind.Local).ToUniversalTime();
             DateTime secondary = new DateTime(2026, 11, 3, 14, 45, 0,
@@ -1492,6 +1526,7 @@ internal static class PetModeQa
     {
         using (PetForm form = new PetForm())
         {
+            form.SetUsageDisplayMode(PetUsageDisplayMode.Used);
             DateTime reset = DateTime.UtcNow.AddDays(3);
             form.SetUsage(Snapshot(10, 20, reset, reset));
             form.SetLiveUsage(Snapshot(10, 20, reset, reset));
@@ -1546,6 +1581,7 @@ internal static class PetModeQa
     {
         using (PetForm form = new PetForm())
         {
+            form.SetUsageDisplayMode(PetUsageDisplayMode.Used);
             DateTime reset = DateTime.UtcNow.AddDays(3);
             form.SetUsage(Snapshot(10, 20, reset, reset));
             Check(!form.IsUsageTransitionActiveForTesting &&
@@ -1621,8 +1657,8 @@ internal static class PetModeQa
             form.AdvanceUsageTransitionForTesting(0.5d);
             form.SetLiveUsage(Snapshot(40, 65, reset, reset));
             Check(form.IsUsageTransitionActiveForTesting &&
-                    form.WeeklyTransitionDirectionForTesting == 1,
-                "a newer weekly value replaces an in-flight target and updates the arrow direction");
+                    form.WeeklyTransitionDirectionForTesting == -1,
+                "a newer weekly value replaces an in-flight target and points down as remaining quota drops");
             form.AdvanceUsageTransitionForTesting(2.1d);
             expected.SetUsage(Snapshot(40, 65, reset, reset));
             using (Bitmap actual = form.RenderImageForTesting())
@@ -2154,7 +2190,7 @@ internal static class PetModeQa
                 "disabled automatic movement keeps the pet stationary while it watches and animates");
 
             form.SetUsage(Snapshot(55, 65, null, null));
-            Check(form.UsageSummaryForTesting.IndexOf("65%", StringComparison.Ordinal) >= 0,
+            Check(form.UsageSummaryForTesting == "5h 剩余 45% · 7d 剩余 35%",
                 "quota data continues updating while automatic movement is disabled");
             form.SetRefreshing(true);
             using (Bitmap first = form.RenderImageForTesting())

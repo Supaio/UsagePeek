@@ -1,6 +1,6 @@
 {
-  "version": "3.2.0",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v3.2.0/downloads/UsagePeek.exe",
-  "sha256": "E73CFDD60AD4BCE2A7110FBC86C83494D952EAAC6105FD135F686CF8504D8CD8",
-  "notes": "- Claude Code 新增独立用量页，支持本机去重账本、用量历史、模型占比、会话与子智能体排行、API 等价估值及美元／人民币切换。\n- 从 Claude Code 官方状态栏读取 5 小时和 7 天额度，显示重置倒计时、额度历史及可用的网关支出上限。\n- Codex、Antigravity 和 Claude Code 的 TPS 图显示最近 30 秒，支持每秒一格的 K 线、柱形和折线。\n- 修复 Antigravity TPS 误按历史时间戳过滤新输出的问题，并支持读取较大的本机用量记录。"
+  "version": "3.2.1",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v3.2.1/downloads/UsagePeek.exe",
+  "sha256": "AB56557DF3E53B4DEBC50087E689C2BF7EF332376A1053948657258D07B5E1E8",
+  "notes": "- Antigravity 页脚新增系统状态和官方用量入口，保留本机模型占比。Codex、Antigravity 和 Claude Code 的更新时间统一为「更新于 HH:mm:ss」。\n- 面板和额度趋势使用剩余百分比。桌宠默认显示剩余百分比，已保存的已用显示设置继续生效。\n- Claude Code 剩余额度介于 0% 和 1% 时显示「<1%」，额度圆环按原始小数绘制。\n- Codex 有任务或 Antigravity 有近期输出时，桌宠气泡才会轮换显示 TPS。"
 }

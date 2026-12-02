@@ -82,6 +82,7 @@ namespace UsagePeek
             return new UsageWindowSnapshot
             {
                 UsedPercent = used,
+                RemainingPercentExact = remaining,
                 ResetsAtUtc = window.ResetsAtUtc,
                 WindowDurationMinutes = minutes,
                 Label = minutes == 300 ? "5 小时窗口" : "7 天窗口"
