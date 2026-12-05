@@ -46,6 +46,7 @@ namespace UsagePeek
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
             EnableModalEntrance = true;
+            UseGlassBackdrop = true;
 
             BrandMarkControl brandMark = new BrandMarkControl();
             brandMark.Location = new Point(20, 21);
@@ -60,10 +61,11 @@ namespace UsagePeek
 
             GlyphButtonControl closeButton =
                 new GlyphButtonControl("×", false);
-            closeButton.VisualStyle = GlyphButtonStyle.Ghost;
+            closeButton.VisualStyle = GlyphButtonStyle.CircleIcon;
+            closeButton.IconKind = "close";
             closeButton.Size = new Size(30, 30);
             closeButton.Location = new Point(342, 25);
-            closeButton.Font = new Font("Segoe UI", 13f, FontStyle.Regular);
+            closeButton.Font = new Font("Segoe UI", 12.5f, FontStyle.Regular);
             closeButton.ForeColor = UiColors.Muted;
             closeButton.Click += delegate { Close(); };
 
@@ -80,7 +82,7 @@ namespace UsagePeek
             {
                 ExecutableSha256 = null;
             }
-            hashLabel = new LinkLabel();
+            hashLabel = new GlassLinkLabel();
             hashLabel.AutoSize = false;
             hashLabel.BackColor = Color.Transparent;
             hashLabel.Font = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular);
@@ -96,10 +98,11 @@ namespace UsagePeek
             {
                 CopySha256();
             };
-            Label descriptionLabel = CreateLabel(
+            GlassLabel descriptionLabel = (GlassLabel)CreateLabel(
                 "轻量、只读的 Windows 用量查看器。不会上传本机会话内容。",
                 new Point(16, 36), new Size(318, 36),
                 8.1f, FontStyle.Regular, UiColors.Secondary);
+            descriptionLabel.Multiline = true;
             SurfacePanel appInfoCard = new SurfacePanel();
             appInfoCard.ShowTopRule = false;
             appInfoCard.ShowSoftCard = true;
@@ -115,7 +118,7 @@ namespace UsagePeek
                 9.5f, FontStyle.Bold, ForeColor);
 
             Panel openUsageCard = CreateCreditCard(new Point(20, 196));
-            LinkLabel openUsageName = new LinkLabel();
+            LinkLabel openUsageName = new GlassLinkLabel();
             openUsageName.AutoSize = false;
             openUsageName.BackColor = Color.Transparent;
             openUsageName.Font = new Font("Microsoft YaHei UI", 9.2f,
@@ -146,7 +149,7 @@ namespace UsagePeek
             characterCard.Controls.Add(characterName);
             characterCard.Controls.Add(characterDescription);
 
-            LinkLabel clawdCredit = new LinkLabel
+            LinkLabel clawdCredit = new GlassLinkLabel
             {
                 Text = "Clawd 动画 · Clawd Tank",
                 Location = new Point(20, 333),
@@ -214,6 +217,7 @@ namespace UsagePeek
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (IsGlassBackdropActive) return;
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int logicalWidth = UiDrawing.LogicalWidth(this);
@@ -241,7 +245,7 @@ namespace UsagePeek
             FontStyle fontStyle,
             Color color)
         {
-            Label label = new Label();
+            GlassLabel label = new GlassLabel();
             label.AutoSize = false;
             label.BackColor = Color.Transparent;
             label.Font = new Font("Microsoft YaHei UI", fontSize, fontStyle);

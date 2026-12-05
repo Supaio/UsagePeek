@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 
 namespace UsagePeek
 {
@@ -15,10 +16,10 @@ namespace UsagePeek
         private static readonly Regex ClaudeRate = new Regex(@"^\$([0-9]+(?:\.[0-9]+)?)\s*/\s*MTok(?:<sup>[0-9]+</sup>)?$");
         private static readonly Regex GeminiRate = new Regex(@"^\* \$([0-9]+(?:\.[0-9]+)?)(?: \((?:text|text, image, video)\))?$");
 
-        public AntigravityModelPrices(string directory)
+        public AntigravityModelPrices(string directory, Func<string> downloadGemini = null)
         {
             gemini = new PublishedModelPrices(Path.Combine(directory, "gemini-pricing.md"),
-                "https://aistudio.google.com/docs/pricing.md", ParseGemini);
+                "https://aistudio.google.com/docs/pricing.md", ParseGemini, downloadGemini);
             claude = new PublishedModelPrices(Path.Combine(directory, "claude-pricing.md"),
                 "https://platform.claude.com/docs/en/about-claude/pricing.md", ParseClaude);
         }
@@ -28,13 +29,23 @@ namespace UsagePeek
             var result = new Dictionary<string, ModelTokenPrice>(StringComparer.OrdinalIgnoreCase);
             foreach (var row in gemini.GetCached()) result[row.Key] = row.Value;
             foreach (var row in claude.GetCached()) result[row.Key] = row.Value;
+
+            // Antigravity tiered effort variants can be stored under this Hydrogen alias.
+            ModelTokenPrice hydrogen;
+            if (!result.ContainsKey("gemini-4-hydrogen-tiered") &&
+                result.TryGetValue("gemini-4-hydrogen", out hydrogen))
+                result.Add("gemini-4-hydrogen-tiered", hydrogen);
+
             return result;
         }
 
-        public void RefreshIfDue(bool missingGemini, bool missingClaude)
+        public async Task<bool> RefreshIfDueAsync(bool missingGemini, bool missingClaude)
         {
-            if (missingGemini) gemini.RefreshIfDueAsync();
-            if (missingClaude) claude.RefreshIfDueAsync();
+            Task<bool> geminiRefresh = missingGemini ? gemini.RefreshIfDueAsync() : Task.FromResult(false);
+            Task<bool> claudeRefresh = missingClaude ? claude.RefreshIfDueAsync() : Task.FromResult(false);
+            bool geminiUpdated = await geminiRefresh.ConfigureAwait(false);
+            bool claudeUpdated = await claudeRefresh.ConfigureAwait(false);
+            return geminiUpdated || claudeUpdated;
         }
 
         internal static Dictionary<string, ModelTokenPrice> ParseClaude(string markdown)

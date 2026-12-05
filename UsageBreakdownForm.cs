@@ -27,6 +27,7 @@ namespace UsagePeek
             AutoScroll = true;
             DoubleBuffered = true;
             EnableModalEntrance = true;
+            UseGlassBackdrop = true;
 
             AddLabel(this, title, new Rectangle(22, 16, 360, 34), 15f, UiColors.Text, true);
             AddLabel(this, subtitle, new Rectangle(23, 51, 475, 23), 9f, UiColors.Text);
@@ -135,7 +136,13 @@ namespace UsagePeek
 
         private void AddSection(string title, IList<KeyValuePair<string, string>> rows)
         {
-            SurfacePanel panel = new SurfacePanel { Bounds = new Rectangle(18, nextTop, 484, 39 + rows.Count * 24) };
+            SurfacePanel panel = new SurfacePanel
+            {
+                Bounds = new Rectangle(18, nextTop, 484, 39 + rows.Count * 24),
+                ShowTopRule = false,
+                ShowSoftCard = true,
+                CardRadius = 15
+            };
             Controls.Add(panel);
             AddLabel(panel, title, new Rectangle(14, 7, 452, 25), 9.5f, UiColors.Text, true);
             for (int index = 0; index < rows.Count; index++)
@@ -194,7 +201,7 @@ namespace UsagePeek
 
         private static Label AddLabel(Control parent, string text, Rectangle bounds, float size, Color color, bool bold = false)
         {
-            Label label = new Label
+            GlassLabel label = new GlassLabel
             {
                 Text = text,
                 Bounds = bounds,

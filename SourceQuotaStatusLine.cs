@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Net.NetworkInformation;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -112,6 +115,12 @@ namespace UsagePeek
         public const string GeminiFiveHours = "gemini-5h";
         public const string ClaudeGptWeekly = "3p-weekly";
         public const string ClaudeGptFiveHours = "3p-5h";
+
+        internal static bool IsTracked(string key)
+        {
+            return key == GeminiWeekly || key == GeminiFiveHours ||
+                key == ClaudeGptWeekly || key == ClaudeGptFiveHours;
+        }
     }
 
     internal static class SourceQuotaStatusLine
@@ -248,7 +257,23 @@ namespace UsagePeek
             return plan == null ? null : snapshot;
         }
 
-        private static void ReadAntigravityGroups(SourceQuotaSnapshot snapshot, IDictionary<string, object> usage)
+        internal static SourceQuotaSnapshot ParseAntigravityCli(string input, DateTime observedAt)
+        {
+            var reply = AdditionalUsageReader.ParseObject(CreateSerializer(), input);
+            if (AdditionalUsageReader.ReadText(reply, "status") != "SUCCESS" ||
+                AdditionalUsageReader.ReadNumber(reply, "num_turns") != 0m) return null;
+            var command = AdditionalUsageReader.ReadObject(reply, "command");
+            var snapshot = new SourceQuotaSnapshot
+            {
+                ObservedAtUtc = observedAt,
+                Windows = new List<SourceQuotaWindow>()
+            };
+            ReadAntigravityGroups(snapshot, AdditionalUsageReader.ReadObject(command, "data"), true);
+            return snapshot.Windows.Count > 0 ? snapshot : null;
+        }
+
+        private static void ReadAntigravityGroups(SourceQuotaSnapshot snapshot,
+            IDictionary<string, object> usage, bool cli = false)
         {
             object rawGroups;
             if (usage == null || !usage.TryGetValue("groups", out rawGroups)) return;
@@ -264,29 +289,32 @@ namespace UsagePeek
                 foreach (object rawBucket in buckets)
                 {
                     IDictionary<string, object> bucket = rawBucket as IDictionary<string, object>;
-                    AddAntigravityWindow(snapshot, AdditionalUsageReader.ReadText(bucket, "bucketId"), bucket);
+                    string key = AdditionalUsageReader.ReadText(bucket, cli ? "id" : "bucketId");
+                    if (!cli || AntigravityQuotaBuckets.IsTracked(key))
+                        AddAntigravityWindow(snapshot, key, bucket, cli);
                 }
             }
         }
 
         private static void AddAntigravityWindow(SourceQuotaSnapshot snapshot, string key,
-            IDictionary<string, object> quota)
+            IDictionary<string, object> quota, bool cli)
         {
             object disabled;
             if (snapshot.Windows.Count >= MaximumQuotaWindows || !IsBucketId(key) || quota == null ||
                 (quota.TryGetValue("disabled", out disabled) && true.Equals(disabled)) ||
                 snapshot.FindWindow(key) != null) return;
-            decimal? fraction = AdditionalUsageReader.ReadNumber(quota, "remainingFraction");
-            decimal? amount = AdditionalUsageReader.ReadNumber(quota, "remainingAmount");
+            decimal? fraction = AdditionalUsageReader.ReadNumber(quota, cli ? "remaining_fraction" : "remainingFraction");
+            decimal? amount = cli ? null : AdditionalUsageReader.ReadNumber(quota, "remainingAmount");
             bool hasFraction = fraction >= 0 && fraction <= 1;
             if (amount < 0) amount = null;
             if (!hasFraction && !amount.HasValue) return;
 
             DateTime timestamp;
             DateTime? reset = null;
-            if (DateTime.TryParse(AdditionalUsageReader.ReadText(quota, "resetTime"), CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out timestamp)) reset = timestamp;
-            decimal? seconds = AdditionalUsageReader.ReadNumber(quota, "resetInSeconds");
+            if (DateTime.TryParse(AdditionalUsageReader.ReadText(quota, cli ? "reset_time" : "resetTime"), CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out timestamp) &&
+                (!cli || timestamp > new DateTime(1970, 1, 1))) reset = timestamp;
+            decimal? seconds = cli ? null : AdditionalUsageReader.ReadNumber(quota, "resetInSeconds");
             DateTime observedAt = snapshot.ObservedAtUtc;
             if (!reset.HasValue && seconds >= 0 && seconds <= (decimal)(DateTime.MaxValue - observedAt).TotalSeconds - 1)
                 reset = observedAt.AddSeconds((double)seconds.Value);
@@ -348,7 +376,18 @@ namespace UsagePeek
             catch (InvalidOperationException) { return null; }
         }
 
-        public static async Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation)
+        public static Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation)
+        {
+            return RefreshAntigravityAsync(cancellation,
+                () => ReadAntigravityQuota(HasInternetConnection,
+                    () => AntigravityDesktopStatus.Read(cancellation),
+                    () => AntigravityCliQuota.Read(cancellation)),
+                () => Load(AdditionalUsageSource.Antigravity),
+                snapshot => Save(AdditionalUsageSource.Antigravity, snapshot));
+        }
+
+        internal static async Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation,
+            Func<SourceQuotaSnapshot> readQuota, Func<SourceQuotaSnapshot> loadQuota, Action<SourceQuotaSnapshot> saveQuota)
         {
             DateTime requestedAtUtc = DateTime.UtcNow;
             bool waited = !await AntigravityRefresh.WaitAsync(0, cancellation).ConfigureAwait(false);
@@ -360,19 +399,49 @@ namespace UsagePeek
                 {
                     if (waited)
                     {
-                        SourceQuotaSnapshot refreshed = Load(AdditionalUsageSource.Antigravity);
+                        SourceQuotaSnapshot refreshed = loadQuota();
                         if (refreshed != null && refreshed.ObservedAtUtc >= requestedAtUtc) return refreshed;
                     }
-                    SourceQuotaSnapshot desktop = AntigravityDesktopStatus.Read(cancellation);
-                    if (desktop == null) return null;
-                    Save(AdditionalUsageSource.Antigravity, desktop);
-                    return Load(AdditionalUsageSource.Antigravity) ?? desktop;
+                    SourceQuotaSnapshot snapshot = readQuota();
+                    if (snapshot == null) return null;
+                    saveQuota(snapshot);
+                    return loadQuota() ?? snapshot;
                 }, cancellation).ConfigureAwait(false);
             }
             catch (Win32Exception) { return null; }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
             finally { AntigravityRefresh.Release(); }
+        }
+
+        internal static SourceQuotaSnapshot ReadAntigravityQuota(Func<bool> isOnline,
+            Func<SourceQuotaSnapshot> readDesktop, Func<SourceQuotaSnapshot> readCli)
+        {
+            if (!isOnline()) return null;
+            SourceQuotaSnapshot desktop = readDesktop();
+            if (desktop != null && desktop.ObservedAtUtc != default(DateTime)) return desktop;
+            return isOnline() ? readCli() ?? desktop : desktop;
+        }
+
+        private static bool HasInternetConnection()
+        {
+            if (!NetworkInterface.GetIsNetworkAvailable()) return false;
+            object manager = null;
+            try
+            {
+                Type managerType = Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"));
+                manager = Activator.CreateInstance(managerType);
+                object connected = managerType.InvokeMember("IsConnectedToInternet", BindingFlags.GetProperty,
+                    null, manager, null);
+                return !false.Equals(connected);
+            }
+            catch (COMException) { return true; }
+            catch (TargetInvocationException) { return true; }
+            catch (MissingMemberException) { return true; }
+            finally
+            {
+                if (manager != null) Marshal.ReleaseComObject(manager);
+            }
         }
 
         public static async Task<AntigravityCreditsSnapshot> RefreshAntigravityCreditsAsync(CancellationToken cancellation)
@@ -385,7 +454,8 @@ namespace UsagePeek
                 cancellation.ThrowIfCancellationRequested();
                 cached = antigravityCredits;
                 if (cached != null && DateTime.UtcNow - cached.ObservedAtUtc < TimeSpan.FromMinutes(5)) return cached;
-                AntigravityCreditsSnapshot snapshot = await Task.Run(() => AntigravityDesktopStatus.ReadCredits(cancellation), cancellation)
+                AntigravityCreditsSnapshot snapshot = await Task.Run(
+                    () => HasInternetConnection() ? AntigravityDesktopStatus.ReadCredits(cancellation) : null, cancellation)
                     .ConfigureAwait(false);
                 if (snapshot != null) antigravityCredits = snapshot;
                 return snapshot ?? cached;

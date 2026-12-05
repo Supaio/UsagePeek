@@ -1,13 +1,23 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using UsagePeek;
 
 internal static class RenderQa
 {
+    [DllImport("user32.dll")]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
     [STAThread]
     private static void Main(string[] args)
     {
@@ -215,11 +225,27 @@ internal static class RenderQa
             return;
         }
 
+        if (string.Equals(mode, "breakdown", StringComparison.OrdinalIgnoreCase))
+        {
+            LocalUsageDay day = new LocalUsageDay();
+            LocalConversationUsage conv = day.Add("gpt-5.6-sol", LocalUsageCategory.Conversation,
+                14800000, "conv-1", "UsagePeek Liquid Glass 重构", DateTime.UtcNow.AddHours(-2), 11.24m);
+            conv.AddSubagent("sub-1", "Codebase Researcher", 3200000);
+            using (UsageBreakdownForm bd = UsageBreakdownForm.ForConversation(
+                "UsagePeek Liquid Glass 重构", "今日", conv, new CurrencyDisplayState()))
+            {
+                Render(bd, output, dpi);
+            }
+            return;
+        }
+
+        bool isProGlass = string.Equals(mode, "pro-glass", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mode, "pro-glass-cny", StringComparison.OrdinalIgnoreCase);
         UsageSnapshot snapshot = new UsageSnapshot();
         snapshot.ProviderId = "chatgpt-codex";
         snapshot.ProviderName = "ChatGPT / Codex";
-        snapshot.PlanType = string.Equals(mode, "pro",
-            StringComparison.OrdinalIgnoreCase) ? "Pro" : "Plus";
+        snapshot.PlanType = isProGlass ? "Pro 5x"
+            : string.Equals(mode, "pro", StringComparison.OrdinalIgnoreCase) ? "Pro" : "Plus";
         snapshot.FetchedAtUtc = DateTime.UtcNow;
         snapshot.Primary = new UsageWindowSnapshot
         {
@@ -233,14 +259,14 @@ internal static class RenderQa
         {
             Key = "secondary",
             Label = "7 天窗口",
-            UsedPercent = 66,
+            UsedPercent = isProGlass ? 3 : 66,
             WindowDurationMinutes = 10080,
-            ResetsAtUtc = DateTime.UtcNow.AddDays(3).AddHours(9)
+            ResetsAtUtc = isProGlass ? DateTime.UtcNow.AddDays(6).AddHours(23).AddMinutes(40) : DateTime.UtcNow.AddDays(3).AddHours(9)
         };
         snapshot.HasCredits = false;
         snapshot.UnlimitedCredits = false;
         snapshot.CreditBalance = 0m;
-        snapshot.RateLimitResetCreditsAvailable = 1;
+        snapshot.RateLimitResetCreditsAvailable = isProGlass ? 2 : 1;
         snapshot.ResetCredits = new List<RateLimitResetCreditSnapshot>
         {
             new RateLimitResetCreditSnapshot
@@ -252,11 +278,11 @@ internal static class RenderQa
         };
         snapshot.LocalTokenUsage = new LocalTokenUsageSnapshot
         {
-            FirstSeenAtUtc = DateTime.UtcNow.AddMonths(-4),
-            Today = PartialPeriod(13200000, 10900000, 8.59m),
+            FirstSeenAtUtc = DateTime.UtcNow.AddMonths(-7),
+            Today = isProGlass ? Period(16900000, 8.45m) : PartialPeriod(13200000, 10900000, 8.59m),
             Yesterday = Period(6100000, 4.65m),
-            Last30Days = Period(142400000, 83.03m),
-            Lifetime = PartialPeriod(684200000, 659568800, 392.41m),
+            Last30Days = isProGlass ? Period(2600000000L, 1300.68m) : Period(142400000, 83.03m),
+            Lifetime = isProGlass ? Period(14300000000L, 6420.50m) : PartialPeriod(684200000, 659568800, 392.41m),
             ModelUsage = new List<ModelTokenUsageSnapshot>
             {
                 Model("gpt-5.6-sol", 372204800, 54.4d),
@@ -268,10 +294,21 @@ internal static class RenderQa
         };
         snapshot.AccountTokenUsage = new AccountTokenUsageSnapshot
         {
-            LifetimeTokens = 829400000,
+            LifetimeTokens = isProGlass ? 14300000000L : 829400000L,
             DailyTokens = new Dictionary<string, long>()
         };
-        long?[] sampleDays = { 15300000, 28600000, 0, 37200000, null, 6100000, 13200000 };
+        Random heatRng = new Random(20261205);
+        for (int back = 195; back >= 0; back--)
+        {
+            double wave = Math.Sin(back * 0.14d) * 0.35d + 0.55d;
+            double ramp = Math.Min(1.0d, (196 - back) / 140.0d);
+            double roll = heatRng.NextDouble();
+            if (roll < 0.22d + (1.0d - ramp) * 0.45d) continue;
+            double peakBoost = roll > 0.93d ? 2.4d : roll > 0.80d ? 1.55d : 0.75d;
+            long dayTokens = (long)(8000000d * wave * ramp * peakBoost * (0.45d + heatRng.NextDouble()));
+            snapshot.AccountTokenUsage.DailyTokens[DateTime.Today.AddDays(-back).ToString("yyyy-MM-dd")] = dayTokens;
+        }
+        long?[] sampleDays = { 15300000, 28600000, 0, 37200000, null, 6100000, isProGlass ? 16900000L : 13200000L };
         for (int index = 0; index < sampleDays.Length; index++)
         {
             if (sampleDays[index].HasValue)
@@ -400,6 +437,7 @@ internal static class RenderQa
                         ? "UP-CX-006 连接 Codex 超时" : null);
             }
             if (!offline && (string.Equals(mode, "cny", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mode, "pro-glass-cny", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(mode, "large-values", StringComparison.OrdinalIgnoreCase)))
             {
                 form.SetCurrencyState(new CurrencyDisplayState
@@ -408,6 +446,81 @@ internal static class RenderQa
                     UsdToCnyRate = 6.7010m,
                     RateDateUtc = DateTime.UtcNow.Date
                 });
+            }
+            if (mode.StartsWith("gemini-web", StringComparison.OrdinalIgnoreCase))
+            {
+                form.ShowSource(UsageSource.GeminiWeb);
+                DateTime nowUtc = DateTime.UtcNow;
+                if (string.Equals(mode, "gemini-web-empty", StringComparison.OrdinalIgnoreCase))
+                {
+                    form.SetGeminiWebPreviewForTesting(null, new List<QuotaHistorySample>(), nowUtc);
+                }
+                else if (string.Equals(mode, "gemini-web-low", StringComparison.OrdinalIgnoreCase))
+                {
+                    UsageSnapshot lowGw = new UsageSnapshot
+                    {
+                        ProviderId = "gemini-web",
+                        ProviderName = "Gemini Web",
+                        FetchedAtUtc = nowUtc.AddSeconds(-8),
+                        Primary = new UsageWindowSnapshot
+                        {
+                            Key = "primary",
+                            Label = "5 小时窗口",
+                            WindowDurationMinutes = 300,
+                            UsedPercent = 99,
+                            RemainingPercentExact = 0.4m,
+                            ResetsAtUtc = nowUtc.AddMinutes(28).AddSeconds(15)
+                        },
+                        Secondary = new UsageWindowSnapshot
+                        {
+                            Key = "secondary",
+                            Label = "7 天窗口",
+                            WindowDurationMinutes = 10080,
+                            UsedPercent = 100,
+                            RemainingPercentExact = 0m,
+                            ResetsAtUtc = nowUtc.AddDays(2).AddHours(4)
+                        }
+                    };
+                    form.SetGeminiWebPreviewForTesting(lowGw, CreateMarketHistory(nowUtc), nowUtc);
+                }
+                else
+                {
+                    UsageSnapshot gwQuota = new UsageSnapshot
+                    {
+                        ProviderId = "gemini-web",
+                        ProviderName = "Gemini Web",
+                        PlanType = "Google AI Pro",
+                        FetchedAtUtc = nowUtc.AddSeconds(-15),
+                        Primary = new UsageWindowSnapshot
+                        {
+                            Key = "primary",
+                            Label = "5 小时窗口",
+                            WindowDurationMinutes = 300,
+                            UsedPercent = 24,
+                            RemainingPercentExact = 76.5m,
+                            ResetsAtUtc = nowUtc.AddHours(2).AddMinutes(18).AddSeconds(42)
+                        },
+                        Secondary = new UsageWindowSnapshot
+                        {
+                            Key = "secondary",
+                            Label = "7 天窗口",
+                            WindowDurationMinutes = 10080,
+                            UsedPercent = 58,
+                            RemainingPercentExact = 42.25m,
+                            ResetsAtUtc = nowUtc.AddDays(4).AddHours(6).AddMinutes(12)
+                        }
+                    };
+                    form.SetGeminiWebPreviewForTesting(gwQuota, CreateMarketHistory(nowUtc), nowUtc);
+                    if (string.Equals(mode, "gemini-web-7d", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AdditionalUsagePanel panel = FindByType<AdditionalUsagePanel>(form, null);
+                        panel.SelectGwChartPeriod(UsageChartPeriod.WeeklyQuota);
+                    }
+                    else if (string.Equals(mode, "gemini-web-ledger", StringComparison.OrdinalIgnoreCase))
+                    {
+                        FindByType<GlyphButtonControl>(form, "累计与估值").PerformClick();
+                    }
+                }
             }
             if (mode.StartsWith("antigravity", StringComparison.OrdinalIgnoreCase))
             {
@@ -451,6 +564,20 @@ internal static class RenderQa
                 DateTime today = DateTime.Today;
                 long[] agDays = { 8200000, 19400000, 6500000, 24100000, 11300000, 9300000, 14800000 };
                 Dictionary<DateTime, LocalUsageDay> agDaily = new Dictionary<DateTime, LocalUsageDay>();
+                Random agHeatRng = new Random(20261209);
+                for (int back = 195; back >= 7; back--)
+                {
+                    double wave = Math.Cos(back * 0.16d) * 0.35d + 0.52d;
+                    double ramp = Math.Min(1.0d, (196 - back) / 120.0d);
+                    double roll = agHeatRng.NextDouble();
+                    if (roll < 0.25d + (1.0d - ramp) * 0.42d) continue;
+                    double peakBoost = roll > 0.92d ? 2.3d : roll > 0.78d ? 1.5d : 0.75d;
+                    long dayTokens = (long)(6800000d * wave * ramp * peakBoost * (0.45d + agHeatRng.NextDouble()));
+                    LocalUsageDay histDay = new LocalUsageDay();
+                    histDay.Add("gemini-3-pro", LocalUsageCategory.Unknown, dayTokens * 3 / 5);
+                    histDay.Add("claude-sonnet-4-6", LocalUsageCategory.Unknown, dayTokens * 2 / 5);
+                    agDaily[today.AddDays(-back)] = histDay;
+                }
                 for (int index = 0; index < agDays.Length; index++)
                 {
                     LocalUsageDay day = new LocalUsageDay();
@@ -491,6 +618,8 @@ internal static class RenderQa
                 }
                 else if (string.Equals(mode, "antigravity-tps", StringComparison.OrdinalIgnoreCase))
                 {
+                    AdditionalUsagePanel panel = FindByType<AdditionalUsagePanel>(form, null);
+                    panel.SelectAgChartPeriod(UsageChartPeriod.LiveTps);
                     DateTime end = new DateTime(nowUtc.Ticks - nowUtc.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
                     double?[] agRates =
                     {
@@ -608,6 +737,20 @@ internal static class RenderQa
                     AdditionalUsageTotals ccTotals = new AdditionalUsageTotals();
                     long[] ccDays = { 6400000, 14200000, 5100000, 19800000, 9200000, 7400000, 15200000 };
                     Dictionary<DateTime, LocalUsageDay> ccDaily = new Dictionary<DateTime, LocalUsageDay>();
+                    Random ccHeatRng = new Random(20261214);
+                    for (int back = 195; back >= 7; back--)
+                    {
+                        double wave = Math.Sin(back * 0.13d + 1.1d) * 0.35d + 0.54d;
+                        double ramp = Math.Min(1.0d, (196 - back) / 130.0d);
+                        double roll = ccHeatRng.NextDouble();
+                        if (roll < 0.24d + (1.0d - ramp) * 0.44d) continue;
+                        double peakBoost = roll > 0.91d ? 2.4d : roll > 0.77d ? 1.55d : 0.72d;
+                        long dayTokens = (long)(6200000d * wave * ramp * peakBoost * (0.45d + ccHeatRng.NextDouble()));
+                        LocalUsageDay histDay = new LocalUsageDay();
+                        histDay.Add("claude-opus-4-6", LocalUsageCategory.Conversation, dayTokens * 3 / 5);
+                        histDay.Add("claude-sonnet-4-6", LocalUsageCategory.Subagent, dayTokens * 2 / 5);
+                        ccDaily[today.AddDays(-back)] = histDay;
+                    }
                     for (int index = 0; index < ccDays.Length; index++)
                     {
                         LocalUsageDay day = new LocalUsageDay();
@@ -662,20 +805,24 @@ internal static class RenderQa
             }
             if (string.Equals(mode, "ustc", StringComparison.OrdinalIgnoreCase)) form.ShowSource(UsageSource.UstcDeepSeek);
             if (!liveChart) FindByType<GlyphButtonControl>(form, "Token").PerformClick();
-            else if (!string.Equals(mode, "live-idle", StringComparison.OrdinalIgnoreCase))
+            else
             {
-                DateTime end = DateTime.UtcNow;
-                if (mode == "live-bars") FindByType<GlyphButtonControl>(form, "柱形").PerformClick();
-                else if (mode == "live-line") FindByType<GlyphButtonControl>(form, "折线").PerformClick();
-                end = new DateTime(end.Ticks - end.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
-                double?[] rates =
+                FindByType<GlyphButtonControl>(form, "TPS").PerformClick();
+                if (!string.Equals(mode, "live-idle", StringComparison.OrdinalIgnoreCase))
                 {
-                    0, 0, 14, 28, 36, 22, 9, 0, 0, null,
-                    null, 12, 26, 44, 38, 25, 16, 8, 0, 0,
-                    6, 19, 33, 21, 10, 0, 18, 42, 7, 0
-                };
-                for (int index = 0; index < rates.Length; index++)
-                    form.SetLiveTps(end.AddSeconds(index - rates.Length + 1), rates[index]);
+                    DateTime end = DateTime.UtcNow;
+                    if (mode == "live-bars") FindByType<GlyphButtonControl>(form, "柱形").PerformClick();
+                    else if (mode == "live-line") FindByType<GlyphButtonControl>(form, "折线").PerformClick();
+                    end = new DateTime(end.Ticks - end.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+                    double?[] rates =
+                    {
+                        0, 0, 14, 28, 36, 22, 9, 0, 0, null,
+                        null, 12, 26, 44, 38, 25, 16, 8, 0, 0,
+                        6, 19, 33, 21, 10, 0, 18, 42, 7, 0
+                    };
+                    for (int index = 0; index < rates.Length; index++)
+                        form.SetLiveTps(end.AddSeconds(index - rates.Length + 1), rates[index]);
+                }
             }
             if (quotaChart)
             {
@@ -839,11 +986,82 @@ internal static class RenderQa
             form.Width, form.Height,
             form.ClientSize.Width, form.ClientSize.Height);
 
-        using (Bitmap bitmap = new Bitmap(form.Width, form.Height))
+        if (dpiForm != null && dpiForm.IsGlassBackdropActive)
         {
-            form.DrawToBitmap(bitmap,
-                new Rectangle(0, 0, bitmap.Width, bitmap.Height));
-            bitmap.Save(output, ImageFormat.Png);
+            UiColors.GlassShellTintOverrideForTesting = UiTheme.IsDark
+                ? Color.FromArgb(255, 13, 14, 21)
+                : Color.FromArgb(255, 218, 226, 240);
+            try
+            {
+            using (Bitmap win = new Bitmap(form.Width, form.Height, PixelFormat.Format32bppPArgb))
+            {
+                form.DrawToBitmap(win, new Rectangle(0, 0, form.Width, form.Height));
+                // WinForms DrawToBitmap paints top-level siblings in reverse Z-order; repaint the
+                // persistent bottom-right Settings button on top so it matches live DWM composition.
+                GlyphButtonControl settingsBtn = FindByType<GlyphButtonControl>(form, "设置");
+                if (settingsBtn != null && settingsBtn.Visible && settingsBtn.Parent == form)
+                {
+                    using (Bitmap btnBmp = new Bitmap(settingsBtn.Width, settingsBtn.Height, PixelFormat.Format32bppPArgb))
+                    {
+                        settingsBtn.DrawToBitmap(btnBmp, new Rectangle(0, 0, btnBmp.Width, btnBmp.Height));
+                        using (Graphics wg = Graphics.FromImage(win))
+                        {
+                            wg.CompositingMode = CompositingMode.SourceCopy;
+                            wg.DrawImageUnscaled(btnBmp, settingsBtn.Left, settingsBtn.Top);
+                        }
+                    }
+                }
+                int pad = (int)Math.Round(32 * (dpiForm.DpiScaleFactor));
+                using (Bitmap studio = new Bitmap(win.Width + pad * 2, win.Height + pad * 2, PixelFormat.Format32bppPArgb))
+                {
+                    using (Graphics sg = Graphics.FromImage(studio))
+                    {
+                        sg.SmoothingMode = SmoothingMode.AntiAlias;
+                        using (LinearGradientBrush bg = new LinearGradientBrush(
+                            new Rectangle(0, 0, studio.Width, studio.Height),
+                            UiTheme.IsDark ? Color.FromArgb(14, 16, 30) : Color.FromArgb(196, 214, 242),
+                            UiTheme.IsDark ? Color.FromArgb(46, 42, 82) : Color.FromArgb(238, 226, 248),
+                            135f))
+                            sg.FillRectangle(bg, 0, 0, studio.Width, studio.Height);
+
+                        // Ambient curved glass refraction waves behind window (matching Liquid Glass studio wallpaper)
+                        using (SolidBrush orb1 = new SolidBrush(UiTheme.IsDark ? Color.FromArgb(88, 114, 108, 216) : Color.FromArgb(145, 255, 255, 255)))
+                            sg.FillEllipse(orb1, -studio.Width * 0.16f, studio.Height * 0.14f, studio.Width * 0.68f, studio.Height * 0.68f);
+                        using (SolidBrush orb2 = new SolidBrush(UiTheme.IsDark ? Color.FromArgb(78, 146, 152, 232) : Color.FromArgb(110, 132, 186, 255)))
+                            sg.FillEllipse(orb2, studio.Width * 0.44f, studio.Height * 0.44f, studio.Width * 0.76f, studio.Height * 0.60f);
+
+                        Rectangle targetRect = new Rectangle(pad, pad, win.Width, win.Height);
+                        float corner = 12f * dpiForm.DpiScaleFactor;
+                        using (GraphicsPath shadow = UiDrawing.RoundedRectangleF(
+                            new RectangleF(targetRect.X, targetRect.Y + 8f * dpiForm.DpiScaleFactor, targetRect.Width, targetRect.Height), corner))
+                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(UiTheme.IsDark ? 120 : 42, 0, 0, 0)))
+                            sg.FillPath(sb, shadow);
+
+                        using (GraphicsPath clip = UiDrawing.RoundedRectangleF(targetRect, corner))
+                        {
+                            sg.SetClip(clip, CombineMode.Intersect);
+                            using (ImageAttributes attrs = new ImageAttributes())
+                            {
+                                ColorMatrix matrix = new ColorMatrix { Matrix33 = UiTheme.IsDark ? 0.88f : 0.90f };
+                                attrs.SetColorMatrix(matrix);
+                                sg.DrawImage(win, targetRect, 0, 0, win.Width, win.Height, GraphicsUnit.Pixel, attrs);
+                            }
+                        }
+                    }
+                    studio.Save(output, ImageFormat.Png);
+                }
+            }
+            }
+            finally { UiColors.GlassShellTintOverrideForTesting = null; }
+        }
+        else
+        {
+            using (Bitmap bitmap = new Bitmap(form.Width, form.Height))
+            {
+                form.DrawToBitmap(bitmap,
+                    new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+                bitmap.Save(output, ImageFormat.Png);
+            }
         }
 
         form.Hide();

@@ -133,17 +133,44 @@ namespace UsagePeek
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            using (SolidBrush background = new SolidBrush(UiDrawing.BackdropColor(this)))
-                e.Graphics.FillRectangle(background, ClientRectangle);
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+            bool glass = UiDrawing.IsGlassHost(this);
+            GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int width = UiDrawing.LogicalWidth(this);
             int height = UiDrawing.LogicalHeight(this);
+            bool open = popup != null && popup.Visible;
+            if (glass)
+            {
+                RectangleF pill = new RectangleF(1f, 1f, Math.Max(4f, width - 2f), Math.Max(4f, height - 2f));
+                using (GraphicsPath path = UiDrawing.RoundedRectangleF(pill, 8f))
+                using (SolidBrush fill = new SolidBrush(hovered || open ? UiColors.GlassPillHover : UiColors.GlassPillFill))
+                using (Pen border = new Pen(Focused || open ? UiColors.Accent
+                    : (UiTheme.IsDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(140, 255, 255, 255))))
+                using (Pen chevron = new Pen(UiColors.Secondary, 1.4f))
+                {
+                    e.Graphics.FillPath(fill, path);
+                    e.Graphics.DrawPath(border, path);
+                    chevron.StartCap = chevron.EndCap = LineCap.Round;
+                    e.Graphics.DrawLines(chevron, new[]
+                    {
+                        new PointF(width - 23, height / 2f - 2),
+                        new PointF(width - 19, height / 2f + 2),
+                        new PointF(width - 15, height / 2f - 2)
+                    });
+                }
+                e.Graphics.Restore(state);
+                UiDrawing.DrawCrispText(this, e.Graphics, Text, "Microsoft YaHei UI", 8.6f, FontStyle.Regular,
+                    Enabled ? UiColors.Text : UiColors.Muted, new Rectangle(10, 0, Math.Max(1, width - 36), height),
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                return;
+            }
             using (GraphicsPath path = UiDrawing.RoundedRectangle(
                 new Rectangle(1, 1, width - 2, height - 2), 8))
-            using (SolidBrush fill = new SolidBrush(hovered || (popup != null && popup.Visible)
+            using (SolidBrush fill = new SolidBrush(hovered || open
                 ? UiColors.FieldHover : UiColors.Surface))
-            using (Pen border = new Pen(Focused || (popup != null && popup.Visible)
+            using (Pen border = new Pen(Focused || open
                 ? UiColors.Accent : UiColors.Border))
             using (Pen chevron = new Pen(UiColors.Secondary, 1.4f))
             using (Font font = UiDrawing.LogicalFont(this,
@@ -166,6 +193,7 @@ namespace UsagePeek
                     new PointF(width - 15, height / 2f - 2)
                 });
             }
+            e.Graphics.Restore(state);
         }
 
         protected override AccessibleObject CreateAccessibilityInstance()
@@ -331,17 +359,19 @@ namespace UsagePeek
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            using (SolidBrush background = new SolidBrush(UiDrawing.BackdropColor(this)))
-                e.Graphics.FillRectangle(background, ClientRectangle);
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int width = UiDrawing.LogicalWidth(this);
             int height = UiDrawing.LogicalHeight(this);
+            bool glass = UiDrawing.IsGlassHost(this);
             using (GraphicsPath path = UiDrawing.RoundedRectangle(
                 new Rectangle(1, 1, width - 2, height - 2), 8))
             using (SolidBrush fill = new SolidBrush(UiColors.Surface))
-            using (Pen border = new Pen(UiColors.Border))
+            using (Pen border = new Pen(glass
+                ? (UiTheme.IsDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(140, 255, 255, 255))
+                : UiColors.Border))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);

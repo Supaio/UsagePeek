@@ -9,6 +9,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 $outputDirectory = Join-Path $root 'bin'
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 $output = Join-Path $outputDirectory 'DpiLayoutQa.exe'
+$usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
 
 & $compiler /nologo /utf8output /target:exe /optimize+ `
     /reference:System.dll `
@@ -16,6 +17,8 @@ $output = Join-Path $outputDirectory 'DpiLayoutQa.exe'
     /reference:System.Drawing.dll `
     /reference:System.Windows.Forms.dll `
     /reference:System.Web.Extensions.dll `
+    "/reference:$(Join-Path $usagePeekUiaDirectory 'UIAutomationClient.dll')" `
+    "/reference:$(Join-Path $usagePeekUiaDirectory 'UIAutomationTypes.dll')" `
     "/resource:$(Join-Path $root 'assets\pet-whale-maid-curled.png'),UsagePeek.Assets.PetWhaleMaidCurled.png" `
     "/resource:$(Join-Path $root 'assets\pet-phoebe-chibi.png'),UsagePeek.Assets.PetPhoebeChibi.png" `
     "/resource:$(Join-Path $root 'assets\pet-chatgpt-girl.png'),UsagePeek.Assets.PetChatGptGirl.png" `
@@ -41,6 +44,7 @@ $output = Join-Path $outputDirectory 'DpiLayoutQa.exe'
     (Join-Path $root 'DpiAwareForm.cs') `
     (Join-Path $root 'UiTheme.cs') `
     (Join-Path $root 'UiControls.cs') `
+    (Join-Path $root 'GlassControls.cs') `
     (Join-Path $root 'SelectionControls.cs') `
     (Join-Path $root 'UsageCardControl.cs') `
     (Join-Path $root 'UsageDetailsControl.cs') `
@@ -55,6 +59,9 @@ $output = Join-Path $outputDirectory 'DpiLayoutQa.exe'
     (Join-Path $root 'AntigravityUsageDatabase.cs') `
     (Join-Path $root 'SourceQuotaStatusLine.cs') `
     (Join-Path $root 'AntigravityDesktopStatus.cs') `
+    (Join-Path $root 'AntigravityCliQuota.cs') `
+    (Join-Path $root 'GeminiWebQuota.cs') `
+    (Join-Path $root 'GeminiWebUsagePage.cs') `
     (Join-Path $root 'QuotaHistory.cs') `
     (Join-Path $root 'LocalUsageScanner.cs') `
     (Join-Path $root 'OpenAiModelPrices.cs') `

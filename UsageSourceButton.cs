@@ -9,6 +9,7 @@ namespace UsagePeek
     internal enum UsageSource
     {
         Codex,
+        GeminiWeb,
         Antigravity,
         ClaudeCode,
         UstcDeepSeek
@@ -16,9 +17,11 @@ namespace UsagePeek
 
     internal sealed class UsageSourceButton : Button
     {
+        private const string GeminiSparkleResource = "GeminiSparkle";
         private readonly Bitmap mark;
         private readonly Rectangle artwork;
         private readonly bool circular;
+        private readonly bool geminiSparkle;
         private Bitmap bakedDockIcon;
         private float bakedIconScale;
         private int bakedIconLogicalSize;
@@ -43,11 +46,15 @@ namespace UsagePeek
 
             this.artwork = artwork;
             this.circular = circular;
-            using (Stream stream = typeof(UsageSourceButton).Assembly.GetManifestResourceStream("UsagePeek.Assets." + resource))
+            geminiSparkle = string.Equals(resource, GeminiSparkleResource, StringComparison.Ordinal);
+            if (!geminiSparkle && !string.IsNullOrEmpty(resource))
             {
-                if (stream != null)
-                using (Image original = Image.FromStream(stream))
-                    mark = new Bitmap(original);
+                using (Stream stream = typeof(UsageSourceButton).Assembly.GetManifestResourceStream("UsagePeek.Assets." + resource))
+                {
+                    if (stream != null)
+                    using (Image original = Image.FromStream(stream))
+                        mark = new Bitmap(original);
+                }
             }
         }
 
@@ -88,6 +95,16 @@ namespace UsagePeek
             }
         }
 
+        protected override void OnMouseDown(MouseEventArgs mevent)
+        {
+            if (DockMode && Enabled && mevent.Button == MouseButtons.Left)
+            {
+                OnClick(EventArgs.Empty);
+                return;
+            }
+            base.OnMouseDown(mevent);
+        }
+
         protected override void OnMouseEnter(EventArgs e)
         {
             base.OnMouseEnter(e);
@@ -116,6 +133,11 @@ namespace UsagePeek
 
         public bool DockMode { get; set; }
         public bool ExternalDockThumb { get; set; }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -169,7 +191,17 @@ namespace UsagePeek
                     e.Graphics.DrawString(Text, label, ink, new RectangleF(38, 0, width - 39, height), format);
             }
 
-            if (mark != null)
+            if (geminiSparkle)
+            {
+                Bitmap baked = EnsureBakedDockIcon(this, 23);
+                if (baked != null)
+                {
+                    RectangleF target = new RectangleF(iconCenter - 11.5f, (height - 23f) / 2f, 23f, 23f);
+                    e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    e.Graphics.DrawImage(baked, target);
+                }
+            }
+            else if (mark != null)
             {
                 float iconSize = circular ? 26 : 23;
                 float scale = iconSize / Math.Max(artwork.Width, artwork.Height);
@@ -201,9 +233,14 @@ namespace UsagePeek
             }
         }
 
+        internal void WarmDockIcon(Control host)
+        {
+            EnsureBakedDockIcon(host, circular ? 19 : 18);
+        }
+
         private Bitmap EnsureBakedDockIcon(Control host, int logicalSize)
         {
-            if (mark == null) return null;
+            if (mark == null && !geminiSparkle) return null;
             DpiAwareForm form = host as DpiAwareForm ?? (host == null ? null : host.FindForm() as DpiAwareForm);
             float dpiScale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
             if (bakedDockIcon != null && bakedIconLogicalSize == logicalSize &&
@@ -214,6 +251,14 @@ namespace UsagePeek
             {
                 bakedDockIcon.Dispose();
                 bakedDockIcon = null;
+            }
+            if (geminiSparkle)
+            {
+                int side = Math.Max(16, (int)Math.Round(logicalSize * dpiScale));
+                bakedDockIcon = CreateGeminiSparkleBitmap(side);
+                bakedIconLogicalSize = logicalSize;
+                bakedIconScale = dpiScale;
+                return bakedDockIcon;
             }
             float aspectScale = logicalSize / (float)Math.Max(artwork.Width, artwork.Height);
             int pixelW = Math.Max(1, (int)Math.Round(artwork.Width * aspectScale * dpiScale));
@@ -244,6 +289,51 @@ namespace UsagePeek
             return bakedDockIcon;
         }
 
+        private static Bitmap CreateGeminiSparkleBitmap(int side)
+        {
+            Bitmap baked = new Bitmap(side, side, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(baked))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+                float pad = Math.Max(0.6f, side * 0.04f);
+                float cx = side * 0.5f;
+                float cy = side * 0.5f;
+                float r = side * 0.5f - pad;
+                float k = r * 0.23f;
+                using (GraphicsPath star = new GraphicsPath())
+                {
+                    star.AddBezier(cx, cy - r, cx, cy - k, cx + k, cy, cx + r, cy);
+                    star.AddBezier(cx + r, cy, cx + k, cy, cx, cy + k, cx, cy + r);
+                    star.AddBezier(cx, cy + r, cx, cy + k, cx - k, cy, cx - r, cy);
+                    star.AddBezier(cx - r, cy, cx - k, cy, cx, cy - k, cx, cy - r);
+                    star.CloseFigure();
+                    using (LinearGradientBrush gradient = new LinearGradientBrush(
+                        new RectangleF(0f, 0f, side, side),
+                        Color.FromArgb(24, 156, 234),
+                        Color.FromArgb(217, 101, 112),
+                        42f))
+                    {
+                        ColorBlend blend = new ColorBlend
+                        {
+                            Colors = new[]
+                            {
+                                Color.FromArgb(24, 156, 234),
+                                Color.FromArgb(78, 124, 246),
+                                Color.FromArgb(148, 102, 255),
+                                Color.FromArgb(224, 96, 112)
+                            },
+                            Positions = new[] { 0f, 0.35f, 0.70f, 1f }
+                        };
+                        gradient.InterpolationColors = blend;
+                        g.FillPath(gradient, star);
+                    }
+                }
+            }
+            return baked;
+        }
+
         private void PaintDockPill(Graphics graphics, int width, int height)
         {
             PaintDockContent(graphics, this, new RectangleF(0f, 0f, width, height), selected, hovered, !ExternalDockThumb, Focused && ShowFocusCues, false);
@@ -265,8 +355,18 @@ namespace UsagePeek
             float height = bounds.Height;
             if (width < 2f || height < 2f) return;
 
+            bool glass = UiDrawing.IsGlassHost(host);
             RectangleF pill = new RectangleF(x + 1f, y + 1f, width - 2f, height - 2f);
-            if ((drawSelected && drawOwnPill) || (!drawSelected && drawHovered) || drawFocus)
+            if (glass)
+            {
+                if (drawOwnPill)
+                    UiDrawing.DrawGlassCapsule(graphics, pill, drawSelected, drawHovered, false);
+                if (drawFocus)
+                using (GraphicsPath focusPath = UiDrawing.RoundedRectangleF(pill, Math.Min(pill.Width, pill.Height) * 0.5f))
+                using (Pen focus = new Pen(UiColors.Accent, 1.2f))
+                    graphics.DrawPath(focus, focusPath);
+            }
+            else if ((drawSelected && drawOwnPill) || (!drawSelected && drawHovered) || drawFocus)
             {
                 using (GraphicsPath tile = UiDrawing.RoundedRectangleF(pill, 9f))
                 {
@@ -297,15 +397,26 @@ namespace UsagePeek
                 }
             }
 
-            float expandT = UiMotion.Clamp01((width - 38f) / 74f);
+            bool showLabel = width >= 54f;
+            float expandT = showLabel ? 1f : UiMotion.Clamp01((width - MainForm.DockCollapsedWidth) /
+                (float)Math.Max(1, MainForm.DockExpandedWidth - MainForm.DockCollapsedWidth));
             int iconLogical = circular ? 19 : 18;
-            float iconCenter = x + UiMotion.Lerp(width / 2f, 17f, expandT);
+            float iconCenter = showLabel ? (x + 17f) : (x + UiMotion.Lerp(width / 2f, 17f, expandT));
             Bitmap baked = EnsureBakedDockIcon(host, iconLogical);
             if (baked != null)
             {
-                float scale = iconLogical / (float)Math.Max(artwork.Width, artwork.Height);
-                float iw = artwork.Width * scale;
-                float ih = artwork.Height * scale;
+                float iw;
+                float ih;
+                if (geminiSparkle)
+                {
+                    iw = ih = iconLogical;
+                }
+                else
+                {
+                    float scale = iconLogical / (float)Math.Max(artwork.Width, artwork.Height);
+                    iw = artwork.Width * scale;
+                    ih = artwork.Height * scale;
+                }
                 RectangleF target = new RectangleF(iconCenter - iw / 2f, y + (height - ih) / 2f, iw, ih);
                 InterpolationMode prevInterp = graphics.InterpolationMode;
                 PixelOffsetMode prevOffset = graphics.PixelOffsetMode;
@@ -316,43 +427,24 @@ namespace UsagePeek
                 graphics.PixelOffsetMode = prevOffset;
             }
 
-            if (width >= 54f)
+            if (width >= 48f)
             {
-                float textFade = UiMotion.Clamp01((width - 52f) / 42f);
-                string shortTitle = Text == "中科大 DeepSeek" ? "DeepSeek" : Text == "Claude Code" ? "Claude" : Text;
-                if (subpixelMotion)
-                {
-                    int alpha = (int)Math.Round(255f * textFade);
-                    if (alpha > 4)
-                    {
-                        System.Drawing.Text.TextRenderingHint prevHint = graphics.TextRenderingHint;
-                        graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-                        Font f = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 9.0f, FontStyle.Bold);
-                        using (SolidBrush brush = new SolidBrush(UiDrawing.WithAlpha(UiColors.Text, alpha)))
-                        using (StringFormat fmt = new StringFormat(StringFormatFlags.NoWrap)
-                        {
-                            Alignment = StringAlignment.Near,
-                            LineAlignment = StringAlignment.Center,
-                            Trimming = StringTrimming.None
-                        })
-                        {
-                            graphics.DrawString(shortTitle, f, brush,
-                                new RectangleF(x + 28.5f, y, Math.Max(1f, width - 33f), height), fmt);
-                        }
-                        graphics.TextRenderingHint = prevHint;
-                    }
-                }
-                else
-                {
-                    Color textColor = UiMotion.LerpColor(
-                        drawSelected ? UiColors.SegmentActive : UiColors.Field, UiColors.Text, textFade);
-                    TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                        TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
-                    if (width >= 106f) flags |= TextFormatFlags.EndEllipsis;
-                    UiDrawing.DrawCrispText(host, graphics, shortTitle, "Microsoft YaHei UI", 9.0f, FontStyle.Bold,
-                        textColor, new Rectangle((int)Math.Round(x + 30f), (int)Math.Round(y),
-                            Math.Max(1, (int)Math.Round(width - 35f)), (int)Math.Round(height)), flags);
-                }
+                float textFade = showLabel ? 1f : UiMotion.Clamp01((width - 46f) / 42f);
+                string shortTitle = Text == "中科大 DeepSeek" ? "DeepSeek"
+                    : Text == "Claude Code" ? (width >= 106f ? "Claude Code" : "Claude")
+                    : (Text == "Gemini Web" || Text == "Gemini 网页版") ? "Gemini"
+                    : Text;
+                // Keep constant Bold weight & identical typographic coordinates across settled and
+                // animating frames so provider labels never shift or jitter on tab switch.
+                Color baseText = drawSelected || drawHovered ? UiColors.Text : UiColors.Secondary;
+                Color textColor = textFade >= 0.99f ? baseText : UiMotion.LerpColor(
+                    drawSelected ? UiColors.SegmentActive : UiColors.Field, baseText, textFade);
+                TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+                if (width >= 106f) flags |= TextFormatFlags.EndEllipsis;
+                UiDrawing.DrawCrispText(host, graphics, shortTitle, "Microsoft YaHei UI", 9.6f, FontStyle.Bold,
+                    textColor, new Rectangle((int)Math.Round(x + 30f), (int)Math.Round(y),
+                        Math.Max(1, (int)Math.Round(width - 35f)), (int)Math.Round(height)), flags);
             }
         }
 

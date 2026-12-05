@@ -46,26 +46,27 @@ namespace UsagePeek
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
             EnableModalEntrance = true;
+            UseGlassBackdrop = true;
 
             BrandMarkControl brandMark = new BrandMarkControl();
             brandMark.Location = new Point(22, 21);
 
-            Label titleLabel = new Label();
-            titleLabel.AutoSize = true;
+            GlassLabel titleLabel = new GlassLabel();
             titleLabel.BackColor = Color.Transparent;
             titleLabel.Font = new Font("Microsoft YaHei UI", 14.2f,
                 FontStyle.Bold);
             titleLabel.ForeColor = ForeColor;
             titleLabel.Location = new Point(72, 18);
+            titleLabel.Size = new Size(260, 30);
             titleLabel.Text = "模型用量占比";
 
-            Label subtitleLabel = new Label();
-            subtitleLabel.AutoSize = true;
+            GlassLabel subtitleLabel = new GlassLabel();
             subtitleLabel.BackColor = Color.Transparent;
             subtitleLabel.Font = new Font("Microsoft YaHei UI", 8f,
                 FontStyle.Regular);
             subtitleLabel.ForeColor = UiColors.Muted;
             subtitleLabel.Location = new Point(74, 47);
+            subtitleLabel.Size = new Size(296, 20);
             subtitleLabel.Text = snapshot != null && snapshot.ProviderId == "antigravity"
                 ? "Antigravity 本机累计 · 按 Token 分组"
                 : snapshot != null && snapshot.ProviderId == "claude-code"
@@ -73,14 +74,15 @@ namespace UsagePeek
                     : "本机累计 · 按 Token 分组";
 
             GlyphButtonControl closeButton = new GlyphButtonControl("×", false);
-            closeButton.VisualStyle = GlyphButtonStyle.Ghost;
+            closeButton.VisualStyle = GlyphButtonStyle.CircleIcon;
+            closeButton.IconKind = "close";
             closeButton.Size = new Size(30, 30);
             closeButton.Location = new Point(380, 25);
-            closeButton.Font = new Font("Segoe UI", 13f, FontStyle.Regular);
+            closeButton.Font = new Font("Segoe UI", 12.5f, FontStyle.Regular);
             closeButton.ForeColor = UiColors.Muted;
             closeButton.Click += delegate { Close(); };
 
-            summaryLabel = new Label();
+            summaryLabel = new GlassLabel();
             summaryLabel.AutoSize = false;
             summaryLabel.BackColor = Color.Transparent;
             summaryLabel.Font = new Font("Microsoft YaHei UI", 8.2f,
@@ -90,7 +92,7 @@ namespace UsagePeek
             summaryLabel.Size = new Size(380, 22);
             summaryLabel.TextAlign = ContentAlignment.MiddleLeft;
 
-            rowsPanel = new FlowLayoutPanel();
+            rowsPanel = new GlassFlowLayoutPanel();
             rowsPanel.Location = new Point(22, 114);
             rowsPanel.Size = new Size(384, 320);
             rowsPanel.BackColor = UiColors.Background;
@@ -100,7 +102,7 @@ namespace UsagePeek
             rowsPanel.Padding = new Padding(0);
             rowsPanel.ClientSizeChanged += delegate { FitModelRows(); };
 
-            privacyLabel = new Label();
+            privacyLabel = new GlassLabel();
             privacyLabel.AutoSize = false;
             privacyLabel.BackColor = Color.Transparent;
             privacyLabel.Font = new Font("Microsoft YaHei UI", 7.4f,
@@ -111,7 +113,9 @@ namespace UsagePeek
             privacyLabel.TextAlign = ContentAlignment.MiddleLeft;
             privacyLabel.Text = "仅解析模型名与 token_count 元数据，不读取对话正文";
 
-            returnButton = new GlyphButtonControl("←  返回主界面", true);
+            returnButton = new GlyphButtonControl("←  返回主界面", false);
+            returnButton.VisualStyle = GlyphButtonStyle.GlassPill;
+            returnButton.Selected = true;
             returnButton.Size = new Size(130, 34);
             returnButton.Location = new Point(278, 462);
             returnButton.Click += delegate
@@ -158,17 +162,6 @@ namespace UsagePeek
                 Math.Max(workArea.Top + 8, workArea.Bottom - Height - 12));
         }
 
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                const int CsDropShadow = 0x00020000;
-                CreateParams parameters = base.CreateParams;
-                parameters.ClassStyle |= CsDropShadow;
-                return parameters;
-            }
-        }
-
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
@@ -179,6 +172,7 @@ namespace UsagePeek
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (IsGlassBackdropActive) return;
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int logicalWidth = UiDrawing.LogicalWidth(this);
@@ -233,7 +227,7 @@ namespace UsagePeek
 
             if (usage.Count == 0)
             {
-                Label emptyLabel = new Label();
+                GlassLabel emptyLabel = new GlassLabel();
                 emptyLabel.AutoSize = false;
                 emptyLabel.Dock = DockStyle.Fill;
                 emptyLabel.BackColor = Color.Transparent;
@@ -243,6 +237,9 @@ namespace UsagePeek
                 emptyLabel.TextAlign = ContentAlignment.MiddleCenter;
                 emptyLabel.Text = "刷新后会按模型显示 Token 数量与百分比";
                 SurfacePanel emptyCard = new SurfacePanel();
+                emptyCard.ShowTopRule = false;
+                emptyCard.ShowSoftCard = true;
+                emptyCard.CardRadius = 14;
                 emptyCard.Size = new Size(382, 86);
                 emptyCard.Margin = new Padding(0, 0, 0, 8);
                 emptyCard.Padding = new Padding(10);
@@ -453,71 +450,57 @@ namespace UsagePeek
             base.Dispose(disposing);
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
 
             int logicalWidth = UiDrawing.LogicalWidth(this);
             int logicalHeight = UiDrawing.LogicalHeight(this);
             bool animate = UiMotion.ShouldAnimate(this);
-            UiDrawing.DrawAppleCard(e.Graphics, new Rectangle(0, 0, logicalWidth - 1, logicalHeight - 2), 13,
+            UiDrawing.DrawAppleCard(e.Graphics, new Rectangle(0, 0, logicalWidth - 1, logicalHeight - 2), 14,
                 animate ? hoverBlend.Value : (hovered ? 1f : 0f));
 
-            using (Font modelFont = UiDrawing.LogicalFont(
-                this, "Segoe UI", 9.2f, FontStyle.Bold))
-            using (Font percentFont = UiDrawing.LogicalFont(
-                this, "Segoe UI", 9.4f, FontStyle.Bold))
-            using (Font tokensFont = UiDrawing.LogicalFont(
-                this, "Microsoft YaHei UI", 7.4f, FontStyle.Regular))
-            using (SolidBrush modelBrush = new SolidBrush(UiColors.Text))
-            using (SolidBrush percentBrush = new SolidBrush(UiColors.Text))
-            using (SolidBrush mutedBrush = new SolidBrush(UiColors.Muted))
-            using (SolidBrush warningBrush = new SolidBrush(UiColors.Warning))
-            using (StringFormat modelFormat = new StringFormat())
-            {
-                modelFormat.Trimming = StringTrimming.EllipsisCharacter;
-                modelFormat.FormatFlags = StringFormatFlags.NoWrap;
-                string model = string.IsNullOrWhiteSpace(usage.Model)
-                    ? "未知模型"
-                    : usage.Model;
-                e.Graphics.DrawString(model, modelFont, modelBrush,
-                    new RectangleF(14, 9,
-                        Math.Max(80, logicalWidth - 112), 20),
-                    modelFormat);
+            const float barY = 48.5f;
+            const float inset = 14f;
+            float length = Math.Max(8f, logicalWidth - inset * 2f);
+            float ratio = (float)(Math.Min(100d, Math.Max(0d, usage.Percentage)) / 100d);
+            if (animate) ratio *= revealProgress;
+            UiDrawing.DrawGlowingProgressBar(e.Graphics,
+                new RectangleF(inset, barY, length, 6f),
+                ratio,
+                UiColors.AccentCyan,
+                UiColors.Accent,
+                UiDrawing.WithAlpha(UiColors.Accent, UiTheme.IsDark ? 50 : 30));
 
-                string percentage = Math.Max(0d, usage.Percentage)
-                    .ToString("0.0", CultureInfo.InvariantCulture) + "%";
-                SizeF percentSize = e.Graphics.MeasureString(
-                    percentage, percentFont);
-                e.Graphics.DrawString(percentage, percentFont, percentBrush,
-                    logicalWidth - percentSize.Width - 14, 9);
+            e.Graphics.Restore(state);
 
-                string tokens = DisplayFormatting.FormatTokens(
-                    Math.Max(0L, usage.TotalTokens)) + " tokens" +
-                    (usage.HasPriceEstimate == false ? " · 价格待补充" : string.Empty);
-                e.Graphics.DrawString(tokens, tokensFont,
-                    usage.HasPriceEstimate == false ? warningBrush : mutedBrush,
-                    14, 30);
+            string model = string.IsNullOrWhiteSpace(usage.Model) ? "未知模型" : usage.Model;
+            string percentage = Math.Max(0d, usage.Percentage).ToString("0.0", CultureInfo.InvariantCulture) + "%";
+            string tokens = DisplayFormatting.FormatTokens(Math.Max(0L, usage.TotalTokens)) + " tokens" +
+                (usage.HasPriceEstimate == false ? " · 价格待补充" : string.Empty);
 
-                const int barY = 51;
-                const int inset = 16;
-                int length = Math.Max(1, logicalWidth - inset * 2);
-                using (Pen trackPen = new Pen(UiColors.Track, 5.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                    e.Graphics.DrawLine(trackPen, inset, barY, inset + length, barY);
-                float ratio = (float)(Math.Min(100d, Math.Max(0d, usage.Percentage)) / 100d);
-                if (animate) ratio *= revealProgress;
-                if (ratio > 0.002f)
-                {
-                    float endX = inset + Math.Max(2f, length * ratio);
-                    using (LinearGradientBrush grad = new LinearGradientBrush(
-                        new RectangleF(inset, barY - 3, Math.Max(4f, length), 6),
-                        UiColors.AccentCyan, UiColors.Accent, LinearGradientMode.Horizontal))
-                    using (Pen fillPen = new Pen(grad, 5.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                        e.Graphics.DrawLine(fillPen, inset, barY, endX, barY);
-                }
-            }
+            UiDrawing.DrawCrispText(this, e.Graphics, model, "Segoe UI", 9.2f, FontStyle.Bold, UiColors.Text,
+                new Rectangle(14, 8, Math.Max(80, logicalWidth - 96), 20),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+            UiDrawing.DrawCrispText(this, e.Graphics, percentage, "Segoe UI", 9.4f, FontStyle.Bold, UiColors.Text,
+                new Rectangle(logicalWidth - 82, 8, 68, 20),
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+
+            UiDrawing.DrawCrispText(this, e.Graphics, tokens, "Microsoft YaHei UI", 7.5f, FontStyle.Regular,
+                usage.HasPriceEstimate == false ? UiColors.Warning : UiColors.Muted,
+                new Rectangle(14, 28, Math.Max(80, logicalWidth - 28), 16),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
     }
 }

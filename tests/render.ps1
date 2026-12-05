@@ -24,6 +24,8 @@ $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
     /reference:System.Drawing.dll `
     /reference:System.Windows.Forms.dll `
     /reference:System.Web.Extensions.dll `
+    "/reference:$(Join-Path (Split-Path -Parent $compiler) 'WPF\UIAutomationClient.dll')" `
+    "/reference:$(Join-Path (Split-Path -Parent $compiler) 'WPF\UIAutomationTypes.dll')" `
     "/resource:$(Join-Path $root 'assets\pet-whale-maid-curled.png'),UsagePeek.Assets.PetWhaleMaidCurled.png" `
     "/resource:$(Join-Path $root 'assets\pet-phoebe-chibi.png'),UsagePeek.Assets.PetPhoebeChibi.png" `
     "/resource:$(Join-Path $root 'assets\pet-chatgpt-girl.png'),UsagePeek.Assets.PetChatGptGirl.png" `
@@ -49,6 +51,7 @@ $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
     (Join-Path $root 'DpiAwareForm.cs') `
     (Join-Path $root 'UiTheme.cs') `
     (Join-Path $root 'UiControls.cs') `
+    (Join-Path $root 'GlassControls.cs') `
     (Join-Path $root 'SelectionControls.cs') `
     (Join-Path $root 'UsageCardControl.cs') `
     (Join-Path $root 'UsageDetailsControl.cs') `
@@ -60,6 +63,9 @@ $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
     (Join-Path $root 'AntigravityUsageDatabase.cs') `
     (Join-Path $root 'SourceQuotaStatusLine.cs') `
     (Join-Path $root 'AntigravityDesktopStatus.cs') `
+    (Join-Path $root 'AntigravityCliQuota.cs') `
+    (Join-Path $root 'GeminiWebQuota.cs') `
+    (Join-Path $root 'GeminiWebUsagePage.cs') `
     (Join-Path $root 'ModelUsageForm.cs') `
     (Join-Path $root 'UsageHistoryForm.cs') `
     (Join-Path $root 'UsageBreakdownForm.cs') `

@@ -54,10 +54,19 @@ namespace UsagePeek
         private float revealProgress = 1f;
         private bool revealAnimating;
         private float ripplePhase = -1f;
-        private SpringFloat guideX = new SpringFloat(0f, 520f, 38f);
-        private SpringFloat guideY = new SpringFloat(0f, 520f, 38f);
+        private SpringFloat guideX = new SpringFloat(0f, 520f, 38f, 0.15f);
+        private SpringFloat guideY = new SpringFloat(0f, 520f, 38f, 0.15f);
         private bool guideInitialized;
         private bool guideActive;
+        private Bitmap liveGridCache;
+        private int liveGridCacheW;
+        private int liveGridCacheH;
+        private int liveGridCacheTop;
+        private float liveGridCacheScale;
+        private double liveGridCacheAxisStep;
+        private bool liveGridCacheDark;
+        private bool liveGridCacheCompact;
+        private bool liveGridCacheGlass;
 
         private struct LivePoint
         {
@@ -235,7 +244,9 @@ namespace UsagePeek
         private void StartMotionClock()
         {
             if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this)) return;
-            UiMotionHub.Register(this, this, StepMotion);
+            // Immediate VSync flush keeps live TPS locked to native 120/144/165Hz, while
+            // UiMotionHub yields to pending mouse/keyboard input via GetQueueStatus.
+            UiMotionHub.Register(this, this, StepMotion, true);
         }
 
         private bool ShouldRunLiveScroll()
@@ -292,13 +303,28 @@ namespace UsagePeek
             bool scrolling = ShouldRunLiveScroll();
             if (scrolling)
             {
+                DateTime before = liveDisplayUtc;
                 AdvanceLiveClock(dt);
+                bool clockMoved = liveDisplayUtc != before;
                 if (livePointer.HasValue)
                 {
-                    selected = FindLivePoint(livePointer.Value, PlotBounds());
-                    fullInvalidate = true;
+                    int nextSelected = FindLivePoint(livePointer.Value, PlotBounds());
+                    if (nextSelected != selected)
+                    {
+                        selected = nextSelected;
+                        fullInvalidate = true;
+                    }
                 }
-                moving = true;
+                bool pulseActive = LiveStyle == LiveChartStyle.Line && livePoints.Count > 0 &&
+                    livePoints[livePoints.Count - 1].Speed.GetValueOrDefault() > 0d;
+                if (clockMoved || pulseActive)
+                {
+                    moving = true;
+                }
+                else
+                {
+                    scrolling = false;
+                }
             }
 
             if (fullInvalidate) Invalidate();
@@ -539,12 +565,17 @@ namespace UsagePeek
             }
         }
 
+        private int LiveGridCacheTop(RectangleF plot, float scale)
+        {
+            return Math.Max(0, (int)Math.Floor((plot.Top - 10f) * scale));
+        }
+
         private void InvalidateLivePlot()
         {
             if (livePointer.HasValue) { Invalidate(); return; }
             DpiAwareForm form = FindForm() as DpiAwareForm;
             float scale = form == null ? 1 : Math.Max(1, form.DpiScaleFactor);
-            int top = Math.Max(0, (int)((PlotBounds().Top - 10) * scale));
+            int top = LiveGridCacheTop(PlotBounds(), scale);
             Invalidate(Rectangle.FromLTRB(0, top, Width, Height));
         }
 
@@ -553,6 +584,11 @@ namespace UsagePeek
             if (disposing)
             {
                 UiMotionHub.Unregister(this);
+                if (liveGridCache != null)
+                {
+                    liveGridCache.Dispose();
+                    liveGridCache = null;
+                }
             }
             base.Dispose(disposing);
         }
@@ -633,6 +669,7 @@ namespace UsagePeek
                 if (selected >= 0) return quotaPoints[selected].AtUtc.ToLocalTime().ToString("MM/dd HH:mm") +
                     "  ·  剩余 " + RemainingFromUsed(quotaPoints[selected].UsedPercent(IsWeekly).Value) + "%";
                 if (quotaPointer.HasValue) return "此处暂无采样";
+                if (currentQuota != null) return "剩余 " + UsageCardControl.FormatRemainingPercent(currentQuota);
                 int? remaining = CurrentQuotaPercent();
                 return remaining.HasValue ? "剩余 " + remaining.Value + "%" : "暂无采样";
             }
@@ -671,6 +708,11 @@ namespace UsagePeek
                 Math.Max(1, UiDrawing.LogicalHeight(this) - top - 26));
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, true);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
@@ -679,7 +721,7 @@ namespace UsagePeek
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             if (Period == UsageChartPeriod.LiveTps)
             {
-                PaintLiveTps(graphics);
+                PaintLiveTps(graphics, e.ClipRectangle);
                 return;
             }
             if (IsQuota)
@@ -701,9 +743,9 @@ namespace UsagePeek
                     counts[selected].Value.ToString("N0", CultureInfo.CurrentCulture) + " Token" : "当天暂无记录");
             string change = DescribeTokenChange();
             Color accent = UiColors.Accent;
-            using (Font font = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 8.8f, FontStyle.Regular))
-            using (Font badgeFont = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 8.6f, FontStyle.Bold))
-            using (Font headingFont = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.2f, FontStyle.Bold))
+            using (Font font = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.3f, FontStyle.Regular))
+            using (Font badgeFont = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.0f, FontStyle.Bold))
+            using (Font headingFont = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.6f, FontStyle.Bold))
             using (Font metric = UiDrawing.LogicalFont(this, "Segoe UI", 24f, FontStyle.Bold))
             using (SolidBrush muted = new SolidBrush(UiColors.Muted))
             using (SolidBrush ink = new SolidBrush(UiColors.Text))
@@ -810,14 +852,22 @@ namespace UsagePeek
                         using (GraphicsPath fill = new GraphicsPath())
                         {
                             AddMonotoneSpline(stroke, seg);
-                            AddMonotoneSpline(fill, seg);
-                            PointF first = seg[0];
-                            PointF last = seg[seg.Count - 1];
-                            fill.AddLine(last, new PointF(last.X, plot.Bottom));
-                            fill.AddLine(new PointF(last.X, plot.Bottom), new PointF(first.X, plot.Bottom));
-                            fill.CloseFigure();
-                            graphics.FillPath(area, fill);
-                            graphics.DrawPath(trace, stroke);
+                            if (stroke.PointCount >= 2)
+                            {
+                                AddMonotoneSpline(fill, seg);
+                                PointF first = seg[0];
+                                PointF last = seg[seg.Count - 1];
+                                fill.AddLine(last, new PointF(last.X, plot.Bottom));
+                                fill.AddLine(new PointF(last.X, plot.Bottom), new PointF(first.X, plot.Bottom));
+                                fill.CloseFigure();
+                                graphics.FillPath(area, fill);
+                                graphics.DrawPath(trace, stroke);
+                            }
+                            else
+                            {
+                                PointF single = seg[0];
+                                graphics.FillEllipse(pointBrush, single.X - 3.2f, single.Y - 3.2f, 6.4f, 6.4f);
+                            }
                         }
                     }
                     else if (seg.Count == 1)
@@ -867,13 +917,42 @@ namespace UsagePeek
             }
         }
 
+        private static bool IsFinite(float value)
+        {
+            return !float.IsNaN(value) && !float.IsInfinity(value);
+        }
+
         private static void AddMonotoneSpline(GraphicsPath path, IList<PointF> pts)
         {
-            int n = pts.Count;
+            if (pts == null || pts.Count < 2) return;
+            List<PointF> clean = new List<PointF>(pts.Count);
+            for (int i = 0; i < pts.Count; i++)
+            {
+                PointF p = pts[i];
+                if (!IsFinite(p.X) || !IsFinite(p.Y)) continue;
+                if (clean.Count > 0)
+                {
+                    PointF prev = clean[clean.Count - 1];
+                    if (p.X < prev.X) p = new PointF(prev.X, p.Y);
+                    if (Math.Abs(p.X - prev.X) < 0.05f && Math.Abs(p.Y - prev.Y) < 0.05f) continue;
+                    // Collapse collinear horizontal runs so flat segments stay a crisp line
+                    // instead of dozens of sub-pixel Beziers that can trigger GDI+ widening failures.
+                    if (clean.Count >= 2 &&
+                        Math.Abs(clean[clean.Count - 2].Y - prev.Y) < 0.05f &&
+                        Math.Abs(prev.Y - p.Y) < 0.05f)
+                    {
+                        clean[clean.Count - 1] = p;
+                        continue;
+                    }
+                }
+                clean.Add(p);
+            }
+
+            int n = clean.Count;
             if (n < 2) return;
             if (n == 2)
             {
-                path.AddLine(pts[0], pts[1]);
+                path.AddLine(clean[0], clean[1]);
                 return;
             }
             float[] dx = new float[n - 1];
@@ -881,16 +960,16 @@ namespace UsagePeek
             float[] m = new float[n - 1];
             for (int i = 0; i < n - 1; i++)
             {
-                dx[i] = Math.Max(0.001f, pts[i + 1].X - pts[i].X);
-                dy[i] = pts[i + 1].Y - pts[i].Y;
-                m[i] = dy[i] / dx[i];
+                dx[i] = Math.Max(0f, clean[i + 1].X - clean[i].X);
+                dy[i] = clean[i + 1].Y - clean[i].Y;
+                m[i] = dx[i] >= 0.5f ? dy[i] / dx[i] : 0f;
             }
             float[] tangents = new float[n];
             tangents[0] = m[0];
             tangents[n - 1] = m[n - 2];
             for (int i = 1; i < n - 1; i++)
             {
-                if (m[i - 1] * m[i] <= 0f)
+                if (dx[i - 1] < 0.5f || dx[i] < 0.5f || m[i - 1] * m[i] <= 0f)
                 {
                     tangents[i] = 0f;
                 }
@@ -898,16 +977,36 @@ namespace UsagePeek
                 {
                     float w1 = dx[i - 1] + 2f * dx[i];
                     float w2 = 2f * dx[i - 1] + dx[i];
-                    tangents[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
+                    float denom = w1 / m[i - 1] + w2 / m[i];
+                    float tangent = denom != 0f ? (w1 + w2) / denom : 0f;
+                    tangents[i] = IsFinite(tangent) ? tangent : 0f;
                 }
             }
             for (int i = 0; i < n - 1; i++)
             {
+                PointF p0 = clean[i];
+                PointF p3 = clean[i + 1];
+                // Never emit a cubic Bezier for flat or sub-half-pixel spans:
+                // GDI+ DrawPath with LineJoin.Round throws OutOfMemoryException on folded micro-Beziers.
+                if (dx[i] < 0.5f || Math.Abs(dy[i]) < 0.05f)
+                {
+                    path.AddLine(p0, p3);
+                    continue;
+                }
                 float step = dx[i] / 3f;
-                PointF p0 = pts[i];
-                PointF p3 = pts[i + 1];
-                PointF c1 = new PointF(p0.X + step, p0.Y + tangents[i] * step);
-                PointF c2 = new PointF(p3.X - step, p3.Y - tangents[i + 1] * step);
+                float minY = Math.Min(p0.Y, p3.Y);
+                float maxY = Math.Max(p0.Y, p3.Y);
+                float c1Y = p0.Y + tangents[i] * step;
+                float c2Y = p3.Y - tangents[i + 1] * step;
+                if (!IsFinite(c1Y) || !IsFinite(c2Y))
+                {
+                    path.AddLine(p0, p3);
+                    continue;
+                }
+                c1Y = Math.Max(minY, Math.Min(maxY, c1Y));
+                c2Y = Math.Max(minY, Math.Min(maxY, c2Y));
+                PointF c1 = new PointF(p0.X + step, c1Y);
+                PointF c2 = new PointF(p3.X - step, c2Y);
                 path.AddBezier(p0, c1, c2, p3);
             }
         }
@@ -1007,7 +1106,141 @@ namespace UsagePeek
             return LiveX(bucket.StartUtc, plot);
         }
 
-        private void PaintLiveTps(Graphics graphics)
+        private Bitmap EnsureLiveGridCache(RectangleF plot, double axisStep, float scale, out int cacheTop)
+        {
+            cacheTop = LiveGridCacheTop(plot, scale);
+            int cacheH = Math.Max(1, Height - cacheTop);
+            if (Width <= 0 || cacheH <= 0) return null;
+            bool isGlass = UiDrawing.IsGlassHost(this);
+            if (liveGridCache != null &&
+                liveGridCacheW == Width &&
+                liveGridCacheH == cacheH &&
+                liveGridCacheTop == cacheTop &&
+                Math.Abs(liveGridCacheScale - scale) < 0.001f &&
+                Math.Abs(liveGridCacheAxisStep - axisStep) < 0.0001d &&
+                liveGridCacheDark == UiTheme.IsDark &&
+                liveGridCacheCompact == CompactHeader &&
+                liveGridCacheGlass == isGlass)
+            {
+                return liveGridCache;
+            }
+
+            if (liveGridCache != null)
+            {
+                liveGridCache.Dispose();
+                liveGridCache = null;
+            }
+
+            Bitmap bmp = new Bitmap(Width, cacheH, isGlass
+                ? System.Drawing.Imaging.PixelFormat.Format32bppPArgb
+                : System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            Color backdrop = isGlass ? UiDrawing.CompositeGlassCardFill() : UiDrawing.BackdropColor(this);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                if (isGlass) g.CompositingMode = CompositingMode.SourceCopy;
+                g.Clear(backdrop);
+                if (isGlass) g.CompositingMode = CompositingMode.SourceOver;
+                GraphicsState saved = g.Save();
+                g.TranslateTransform(0f, -cacheTop);
+                g.ScaleTransform(scale, scale);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (Pen grid = new Pen(UiDrawing.WithAlpha(UiColors.Border, UiTheme.IsDark ? 95 : 135)) { DashStyle = DashStyle.Dot })
+                {
+                    for (int step = 0; step <= 4; step++)
+                    {
+                        float y = plot.Bottom - step * plot.Height / 4;
+                        g.DrawLine(grid, plot.Left, y, plot.Right, y);
+                    }
+                    const int timeDivisions = LiveChartSeconds / LiveTickSeconds;
+                    for (int step = 1; step < timeDivisions; step++)
+                    {
+                        float x = plot.Left + plot.Width * step / timeDivisions;
+                        g.DrawLine(grid, x, plot.Top, x, plot.Bottom);
+                    }
+                }
+                g.Restore(saved);
+
+                for (int step = 0; step <= 4; step++)
+                {
+                    float y = plot.Bottom - step * plot.Height / 4;
+                    DrawCachedCrispText(g, FormatLiveSpeed(step * axisStep), 8.6f, UiColors.Muted, backdrop, scale, cacheTop,
+                        new Rectangle((int)Math.Round(plot.Right + 8), (int)Math.Round(y - 9), 52, 18),
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding, isGlass);
+                }
+                const int divisions = LiveChartSeconds / LiveTickSeconds;
+                for (int step = 0; step <= divisions; step++)
+                {
+                    float x = plot.Left + plot.Width * step / divisions;
+                    int secondsAgo = LiveChartSeconds - LiveTickSeconds * step;
+                    string label = secondsAgo == 0 ? "现在" : "−" + secondsAgo + "s";
+                    if (step == 0 && plot.Width < 480)
+                    {
+                        DrawCachedCrispText(g, label, 8.6f, UiColors.Muted, backdrop, scale, cacheTop,
+                            new Rectangle((int)Math.Round(plot.Left), (int)Math.Round(plot.Bottom + 6), 44, 20),
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding, isGlass);
+                    }
+                    else
+                    {
+                        DrawCachedCrispText(g, label, 8.6f, UiColors.Muted, backdrop, scale, cacheTop,
+                            new Rectangle(Math.Max(0, (int)Math.Round(x - 28)), (int)Math.Round(plot.Bottom + 6), 56, 20),
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding, isGlass);
+                    }
+                }
+            }
+
+            liveGridCache = bmp;
+            liveGridCacheW = Width;
+            liveGridCacheH = cacheH;
+            liveGridCacheTop = cacheTop;
+            liveGridCacheScale = scale;
+            liveGridCacheAxisStep = axisStep;
+            liveGridCacheDark = UiTheme.IsDark;
+            liveGridCacheCompact = CompactHeader;
+            liveGridCacheGlass = isGlass;
+            return liveGridCache;
+        }
+
+        private static void DrawCachedCrispText(
+            Graphics g,
+            string text,
+            float pointSize,
+            Color color,
+            Color backColor,
+            float scale,
+            int offsetY,
+            Rectangle logicalBounds,
+            TextFormatFlags flags,
+            bool isGlass)
+        {
+            Rectangle physical = new Rectangle(
+                (int)Math.Round(logicalBounds.X * scale, MidpointRounding.AwayFromZero),
+                (int)Math.Round(logicalBounds.Y * scale, MidpointRounding.AwayFromZero) - offsetY,
+                Math.Max(1, (int)Math.Round(logicalBounds.Width * scale, MidpointRounding.AwayFromZero)),
+                Math.Max(1, (int)Math.Round(logicalBounds.Height * scale, MidpointRounding.AwayFromZero)));
+            Font font = UiDrawing.CachedCrispFont("Microsoft YaHei UI", pointSize, scale, FontStyle.Regular);
+            if (isGlass)
+            {
+                System.Drawing.Text.TextRenderingHint prevHint = g.TextRenderingHint;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                using (SolidBrush brush = new SolidBrush(Color.FromArgb(255, color.R, color.G, color.B)))
+                using (StringFormat fmt = new StringFormat(StringFormatFlags.NoWrap | StringFormatFlags.NoClip)
+                {
+                    Alignment = (flags & TextFormatFlags.HorizontalCenter) != 0 ? StringAlignment.Center
+                        : (flags & TextFormatFlags.Right) != 0 ? StringAlignment.Far : StringAlignment.Near,
+                    LineAlignment = (flags & TextFormatFlags.VerticalCenter) != 0 ? StringAlignment.Center : StringAlignment.Near,
+                    Trimming = StringTrimming.None
+                })
+                {
+                    g.DrawString(text ?? string.Empty, font, brush,
+                        new RectangleF(physical.X - 1f, physical.Y, physical.Width + 2f, physical.Height), fmt);
+                }
+                g.TextRenderingHint = prevHint;
+                return;
+            }
+            TextRenderer.DrawText(g, text, font, physical, color, backColor, flags | TextFormatFlags.NoPrefix);
+        }
+
+        private void PaintLiveTps(Graphics graphics, Rectangle clipRect)
         {
             RectangleF plot = PlotBounds();
             double peak = 0;
@@ -1038,66 +1271,58 @@ namespace UsagePeek
                 previous = livePoints[index - 1].Speed;
             double change = previous.HasValue ? speed.Value - previous.Value : 0;
             Color accent = UiColors.Accent;
-            string interval = LiveEstimated
-                ? (drawLine ? "实时输出速度  ·  每秒一点  ·  近 5 秒输出均速" :
-                    LiveStyle == LiveChartStyle.Candlesticks ? "实时输出速度  ·  每秒 K 线  ·  近 5 秒均速" : "实时输出速度  ·  每秒一柱  ·  近 5 秒均速")
-                : (drawLine ? "每秒一点  ·  近 5 秒输出均速" :
-                    LiveStyle == LiveChartStyle.Candlesticks ? "每秒一根 K 线  ·  近 5 秒输出均速" : "每秒一柱  ·  近 5 秒输出均速");
-            string summary = inspectingBucket ? DescribeBucket(liveBuckets[selected]) :
-                selected >= 0 ? "采样  " + livePoints[selected].AtUtc.ToLocalTime().ToString("HH:mm:ss") + "  ·  近 5 秒输出均速" :
-                livePointer.HasValue ? "此处暂无采样" : hasSelection && !speed.HasValue ? "暂未读到本机采样" : interval;
             string value = speed.HasValue ? FormatLiveSpeed(speed.Value) : "—";
 
-            Font font = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 8.8f, FontStyle.Regular);
-            Font heading = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 9.2f, FontStyle.Bold);
-            Font metric = UiDrawing.CachedLogicalFont("Segoe UI", 24f, FontStyle.Bold);
-            using (SolidBrush ink = new SolidBrush(UiColors.Text))
-            using (SolidBrush muted = new SolidBrush(UiColors.Muted))
+            DpiAwareForm dpiForm = FindForm() as DpiAwareForm;
+            float scale = dpiForm == null ? 1f : Math.Max(1f, dpiForm.DpiScaleFactor);
+            int cacheTop;
+            Bitmap cachedGrid = EnsureLiveGridCache(plot, axisStep, scale, out cacheTop);
+            bool paintHeader = clipRect.IsEmpty || clipRect.Top < cacheTop;
+
+            Font font = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 9.3f, FontStyle.Regular);
             using (SolidBrush dot = new SolidBrush(accent))
-            using (Pen grid = new Pen(UiDrawing.WithAlpha(UiColors.Border, UiTheme.IsDark ? 95 : 135)) { DashStyle = DashStyle.Dot })
             using (Pen crosshair = new Pen(UiDrawing.WithAlpha(accent, 147)) { DashStyle = DashStyle.Dot })
             {
-                int logicalWidth = UiDrawing.LogicalWidth(this);
-                int metricY = CompactHeader ? -3 : 14;
-                int summaryY = CompactHeader ? 34 : 50;
-                if (!CompactHeader) graphics.DrawString("实时输出速度 · TPS", heading, muted, 0, 2);
-                graphics.DrawString(value, metric, ink, -1, metricY);
-                if (Math.Abs(change) >= 0.05)
+                if (paintHeader)
                 {
-                    string deltaText = (change < 0 ? "▼ −" : "▲ +") + FormatLiveSpeed(Math.Abs(change)) + " TPS";
-                    DrawDeltaBadge(this, graphics, deltaText, 8.6f, change < 0 ? UiColors.Danger : UiColors.Success,
-                        graphics.MeasureString(value, metric).Width + 6, metricY + 9);
-                }
-                UiDrawing.DrawCrispText(this, graphics, summary, "Microsoft YaHei UI", 8.8f, FontStyle.Regular,
-                    UiColors.Muted, new Rectangle(0, summaryY, logicalWidth, 20),
-                    TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-
-                for (int step = 0; step <= 4; step++)
-                {
-                    float y = plot.Bottom - step * plot.Height / 4;
-                    graphics.DrawLine(grid, plot.Left, y, plot.Right, y);
-                    UiDrawing.DrawCrispText(this, graphics, FormatLiveSpeed(step * axisStep),
-                        "Microsoft YaHei UI", 8.6f, FontStyle.Regular, UiColors.Muted,
-                        new Rectangle((int)Math.Round(plot.Right + 8), (int)Math.Round(y - 9), 52, 18),
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-                }
-                const int timeDivisions = LiveChartSeconds / LiveTickSeconds;
-                for (int step = 0; step <= timeDivisions; step++)
-                {
-                    float x = plot.Left + plot.Width * step / timeDivisions;
-                    if (step > 0 && step < timeDivisions) graphics.DrawLine(grid, x, plot.Top, x, plot.Bottom);
-                    int secondsAgo = LiveChartSeconds - LiveTickSeconds * step;
-                    string label = secondsAgo == 0 ? "现在" : "−" + secondsAgo + "s";
-                    if (step == 0 && plot.Width < 480)
+                    string interval = LiveEstimated
+                        ? (drawLine ? "实时输出速度  ·  每秒一点  ·  近 5 秒输出均速" :
+                            LiveStyle == LiveChartStyle.Candlesticks ? "实时输出速度  ·  每秒 K 线  ·  近 5 秒均速" : "实时输出速度  ·  每秒一柱  ·  近 5 秒均速")
+                        : (drawLine ? "每秒一点  ·  近 5 秒输出均速" :
+                            LiveStyle == LiveChartStyle.Candlesticks ? "每秒一根 K 线  ·  近 5 秒输出均速" : "每秒一柱  ·  近 5 秒输出均速");
+                    string summary = inspectingBucket ? DescribeBucket(liveBuckets[selected]) :
+                        selected >= 0 ? "采样  " + livePoints[selected].AtUtc.ToLocalTime().ToString("HH:mm:ss") + "  ·  近 5 秒输出均速" :
+                        livePointer.HasValue ? "此处暂无采样" : hasSelection && !speed.HasValue ? "暂未读到本机采样" : interval;
+                    Font heading = UiDrawing.CachedLogicalFont("Microsoft YaHei UI", 9.6f, FontStyle.Bold);
+                    Font metric = UiDrawing.CachedLogicalFont("Segoe UI", 24f, FontStyle.Bold);
+                    using (SolidBrush ink = new SolidBrush(UiColors.Text))
+                    using (SolidBrush muted = new SolidBrush(UiColors.Muted))
                     {
-                        UiDrawing.DrawCrispText(this, graphics, label, "Microsoft YaHei UI", 8.6f, FontStyle.Regular,
-                            UiColors.Muted, new Rectangle((int)Math.Round(plot.Left), (int)Math.Round(plot.Bottom + 6), 44, 20),
-                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-                        continue;
+                        int logicalWidth = UiDrawing.LogicalWidth(this);
+                        int metricY = CompactHeader ? -3 : 14;
+                        int summaryY = CompactHeader ? 34 : 50;
+                        if (!CompactHeader) graphics.DrawString("实时输出速度 · TPS", heading, muted, 0, 2);
+                        graphics.DrawString(value, metric, ink, -1, metricY);
+                        if (Math.Abs(change) >= 0.05)
+                        {
+                            string deltaText = (change < 0 ? "▼ −" : "▲ +") + FormatLiveSpeed(Math.Abs(change)) + " TPS";
+                            DrawDeltaBadge(this, graphics, deltaText, 8.6f, change < 0 ? UiColors.Danger : UiColors.Success,
+                                graphics.MeasureString(value, metric).Width + 6, metricY + 9);
+                        }
+                        UiDrawing.DrawCrispText(this, graphics, summary, "Microsoft YaHei UI", 8.8f, FontStyle.Regular,
+                            UiColors.Muted, new Rectangle(0, summaryY, logicalWidth, 20),
+                            TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
                     }
-                    UiDrawing.DrawCrispText(this, graphics, label, "Microsoft YaHei UI", 8.6f, FontStyle.Regular,
-                        UiColors.Muted, new Rectangle(Math.Max(0, (int)Math.Round(x - 28)), (int)Math.Round(plot.Bottom + 6), 56, 20),
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                }
+
+                if (cachedGrid != null)
+                {
+                    GraphicsState saved = graphics.Save();
+                    graphics.ResetTransform();
+                    if (UiDrawing.IsGlassHost(this))
+                        graphics.CompositingMode = CompositingMode.SourceCopy;
+                    graphics.DrawImageUnscaled(cachedGrid, 0, cacheTop);
+                    graphics.Restore(saved);
                 }
 
                 if (drawLine) DrawLiveTrace(graphics, plot, max);
@@ -1214,12 +1439,15 @@ namespace UsagePeek
 
         private static void FillRoundedBar(Graphics graphics, Brush brush, float x, float y, float width, float height)
         {
-            if (width <= 0.05f || height <= 0.05f) return;
+            if (!IsFinite(x) || !IsFinite(y) || !IsFinite(width) || !IsFinite(height) ||
+                width <= 0.05f || height <= 0.05f) return;
             if (width >= 4.5f && height >= 4.5f)
             {
                 float radius = Math.Min(3f, Math.Min(width, height) * 0.5f);
                 using (GraphicsPath rounded = UiDrawing.RoundedRectangleF(new RectangleF(x, y, width, height), radius))
-                    graphics.FillPath(brush, rounded);
+                {
+                    if (rounded.PointCount >= 2) graphics.FillPath(brush, rounded);
+                }
             }
             else
             {
@@ -1334,9 +1562,18 @@ namespace UsagePeek
             DateTime start = QuotaStartUtc;
             QuotaHistorySample point = selected >= 0 ? quotaPoints[selected] : null;
             string title = IsWeekly ? "7 天额度 · 剩余" : "5 小时额度 · 剩余";
-            int? remaining = point != null ? (int?)RemainingFromUsed(point.UsedPercent(IsWeekly).Value)
-                : quotaPointer.HasValue ? null : CurrentQuotaPercent();
-            string value = remaining.HasValue ? remaining.Value + "%" : "—";
+            string value;
+            if (point != null)
+                value = RemainingFromUsed(point.UsedPercent(IsWeekly).Value) + "%";
+            else if (quotaPointer.HasValue)
+                value = "—";
+            else if (currentQuota != null)
+                value = UsageCardControl.FormatRemainingPercent(currentQuota);
+            else
+            {
+                int? remaining = CurrentQuotaPercent();
+                value = remaining.HasValue ? remaining.Value + "%" : "—";
+            }
             string summary;
             if (point != null)
                 summary = "采样  " + point.AtUtc.ToLocalTime().ToString("MM/dd HH:mm");
@@ -1351,8 +1588,8 @@ namespace UsagePeek
                 summary = "本机采样";
 
             Color accent = IsWeekly ? UiColors.WeeklyQuota : UiColors.Accent;
-            using (Font font = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 8.8f, FontStyle.Regular))
-            using (Font titleFont = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.2f, FontStyle.Bold))
+            using (Font font = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.3f, FontStyle.Regular))
+            using (Font titleFont = UiDrawing.LogicalFont(this, "Microsoft YaHei UI", 9.6f, FontStyle.Bold))
             using (Font metric = UiDrawing.LogicalFont(this, "Segoe UI", 24f, FontStyle.Bold))
             using (SolidBrush ink = new SolidBrush(UiColors.Text))
             using (SolidBrush muted = new SolidBrush(UiColors.Muted))
@@ -1364,7 +1601,7 @@ namespace UsagePeek
                 int summaryY = CompactHeader ? 34 : 50;
                 if (!CompactHeader) graphics.DrawString(title, titleFont, muted, 0, 2);
                 graphics.DrawString(value, metric, ink, -1, metricY);
-                UiDrawing.DrawCrispText(this, graphics, summary, "Microsoft YaHei UI", 8.8f, FontStyle.Regular,
+                UiDrawing.DrawCrispText(this, graphics, summary, "Microsoft YaHei UI", 9.3f, FontStyle.Regular,
                     UiColors.Muted, new Rectangle(0, summaryY, logicalWidth - 90, 20),
                     TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
                 for (int step = 0; step <= 4; step++)
@@ -1477,14 +1714,21 @@ namespace UsagePeek
                         using (GraphicsPath fill = new GraphicsPath())
                         {
                             AddMonotoneSpline(stroke, seg);
-                            AddMonotoneSpline(fill, seg);
-                            PointF first = seg[0];
-                            PointF end = seg[seg.Count - 1];
-                            fill.AddLine(end, new PointF(end.X, plot.Bottom));
-                            fill.AddLine(new PointF(end.X, plot.Bottom), new PointF(first.X, plot.Bottom));
-                            fill.CloseFigure();
-                            graphics.FillPath(area, fill);
-                            graphics.DrawPath(line, stroke);
+                            if (stroke.PointCount >= 2)
+                            {
+                                AddMonotoneSpline(fill, seg);
+                                PointF first = seg[0];
+                                PointF end = seg[seg.Count - 1];
+                                fill.AddLine(end, new PointF(end.X, plot.Bottom));
+                                fill.AddLine(new PointF(end.X, plot.Bottom), new PointF(first.X, plot.Bottom));
+                                fill.CloseFigure();
+                                graphics.FillPath(area, fill);
+                                graphics.DrawPath(line, stroke);
+                            }
+                            else
+                            {
+                                graphics.FillEllipse(dot, seg[0].X - 2.4f, seg[0].Y - 2.4f, 4.8f, 4.8f);
+                            }
                         }
                         lastDrawn = seg[seg.Count - 1];
                     }

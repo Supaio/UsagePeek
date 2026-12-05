@@ -122,6 +122,8 @@ namespace UsagePeek
         private static extern IntPtr SendMessage(IntPtr handle, int message,
             IntPtr wParam, IntPtr lParam);
 
+        public event EventHandler ReturnToDetailsRequested;
+
         public UsageHistoryForm(QuotaHistory quotaHistory, CurrencyDisplayState currency = null)
         {
             this.quotaHistory = quotaHistory;
@@ -137,6 +139,7 @@ namespace UsagePeek
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
             DoubleBuffered = true;
+            UseGlassBackdrop = true;
 
             Label title = AddLabel(this, "用量历史", 22, 16, 180, 33, 16f, UiColors.Text, true);
             subtitleLabel = AddLabel(this, "OpenAI 与本机 · Token 用量", 23, 48, 468, 22, 8.5f, UiColors.Secondary);
@@ -167,7 +170,7 @@ namespace UsagePeek
             agClaudeHistoryTab.Click += delegate { SelectAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt); };
             Controls.Add(agClaudeHistoryTab);
 
-            RoundedButton back = AddButton("← 返回详情", 394, 22, 104, Hide);
+            RoundedButton back = AddButton("← 返回详情", 394, 22, 104, RequestReturnToDetails);
             back.ShowBorder = true;
             CancelButton = back;
             weekButton = AddButton("7 天", 22, 78, 76, delegate { SetRange(7); });
@@ -302,7 +305,7 @@ namespace UsagePeek
             for (int index = 0; index < RankingRows; index++)
             {
                 int y = 52 + index * 21;
-                LinkLabel link = new LinkLabel
+                GlassLinkLabel link = new GlassLinkLabel
                 {
                     Bounds = new Rectangle(16, y, 212, 21),
                     Font = new Font("Microsoft YaHei UI", 8.5f),
@@ -1078,9 +1081,11 @@ namespace UsagePeek
             {
                 bool selected = index == categoryFilter;
                 RoundedButton button = categoryButtons[index];
+                button.ShowActiveIndicator = selected;
                 button.BackColor = selected ? UiColors.Selection : UiColors.Surface;
                 button.ForeColor = selected ? UiColors.Text : UiColors.Secondary;
                 button.AccessibleDescription = selected ? "已筛选，按下取消" : "仅显示此分类的本机用量";
+                button.Invalidate();
             }
             tokenLegend.Text = TokenLegendText();
             tokenTotal.Text = DescribeTotals(officialPeriod, localPeriod, false, categoryFilter);
@@ -1165,7 +1170,9 @@ namespace UsagePeek
             float groupWidth = Math.Min(38f, slot * 0.8f);
             float gap = Math.Max(1f, groupWidth * 0.12f);
             float barWidth = (groupWidth - gap) / 2f;
-            using (SolidBrush highlight = new SolidBrush(UiColors.Selection))
+            using (SolidBrush highlight = new SolidBrush(IsGlassBackdropActive
+                ? UiDrawing.WithAlpha(UiColors.Accent, UiTheme.IsDark ? 42 : 28)
+                : UiColors.Selection))
             using (SolidBrush official = new SolidBrush(UiTheme.IsDark
                 ? Color.FromArgb(148, 153, 166) : Color.FromArgb(157, 164, 178)))
             {
@@ -1248,8 +1255,9 @@ namespace UsagePeek
                 int top = Math.Max(3, Math.Min((int)plot.Top, UiDrawing.LogicalHeight(chart) - height - 3));
                 Rectangle bounds = new Rectangle(left, top, width, height);
                 using (GraphicsPath bubble = UiDrawing.RoundedRectangle(bounds, 8))
-                using (SolidBrush fill = new SolidBrush(UiColors.Surface))
-                using (Pen border = new Pen(UiColors.Border))
+                using (SolidBrush fill = new SolidBrush(IsGlassBackdropActive
+                    ? UiDrawing.CompositeGlassCardFill() : UiColors.Surface))
+                using (Pen border = new Pen(IsGlassBackdropActive ? UiColors.GlassCardRimTop : UiColors.Border))
                 using (SolidBrush text = new SolidBrush(UiColors.Text))
                 {
                     graphics.FillPath(fill, bubble);
@@ -1318,7 +1326,7 @@ namespace UsagePeek
         {
             using (Font font = UiDrawing.LogicalFont(this, "Segoe UI", 8f, FontStyle.Regular))
             using (SolidBrush labels = new SolidBrush(UiColors.Secondary))
-            using (Pen grid = new Pen(UiColors.Border))
+            using (Pen grid = new Pen(IsGlassBackdropActive ? UiColors.GlassDivider : UiColors.Border))
             using (StringFormat center = new StringFormat { Alignment = StringAlignment.Center })
             using (StringFormat right = new StringFormat { Alignment = StringAlignment.Far })
             {
@@ -1372,7 +1380,7 @@ namespace UsagePeek
         private static Label AddLabel(Control parent, string text, int x, int y, int width,
             int height, float fontSize, Color color, bool bold = false)
         {
-            Label label = new Label
+            GlassLabel label = new GlassLabel
             {
                 Text = text,
                 Bounds = new Rectangle(x, y, width, height),
@@ -1401,13 +1409,20 @@ namespace UsagePeek
             UpdateRegion();
         }
 
+        private void RequestReturnToDetails()
+        {
+            EventHandler handler = ReturnToDetailsRequested;
+            if (handler != null) handler(this, EventArgs.Empty);
+            if (Visible) Hide();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             base.OnFormClosing(e);
             if (!e.Cancel && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
-                Hide();
+                RequestReturnToDetails();
             }
         }
 
@@ -1458,10 +1473,16 @@ namespace UsagePeek
                     UiDrawing.LogicalHeight(this) - 34); }
             }
 
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, true);
+            }
+
             protected override void OnPaint(PaintEventArgs e)
             {
                 UiDrawing.BeginLogicalPaint(this, e.Graphics);
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 base.OnPaint(e);
             }
         }

@@ -133,6 +133,11 @@ namespace UsagePeek
             return EstimateBounds().Contains((int)(point.X / scale), (int)(point.Y / scale));
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace UsagePeek
@@ -24,6 +25,7 @@ namespace UsagePeek
         private readonly LocalTokenUsageSnapshot legacySnapshot;
         private readonly JavaScriptSerializer ledgerSerializer;
         private readonly OpenAiModelPrices officialPrices;
+        private readonly AntigravityModelPrices additionalPrices;
 
         public LocalUsageScanner()
             : this(ResolveCodexHome(), ResolveLedgerPath(),
@@ -40,12 +42,14 @@ namespace UsagePeek
             string root,
             string persistentLedgerPath,
             LocalTokenUsageSnapshot cachedSnapshot,
-            OpenAiModelPrices officialPrices = null)
+            OpenAiModelPrices officialPrices = null,
+            AntigravityModelPrices additionalPrices = null)
         {
             codexHome = root;
             ledgerPath = persistentLedgerPath;
             legacySnapshot = cachedSnapshot;
             this.officialPrices = officialPrices;
+            this.additionalPrices = additionalPrices;
             ledgerSerializer = new JavaScriptSerializer();
             ledgerSerializer.MaxJsonLength = int.MaxValue;
             ledgerSerializer.RecursionLimit = 100;
@@ -91,31 +95,51 @@ namespace UsagePeek
 
         internal static LocalTokenUsageSnapshot ReconcileAntigravity(string path,
             ICollection<UsageLedgerEvent> events, int filesScanned, DateTime localToday,
-            System.Threading.CancellationToken cancellation, bool fetchPublished)
+            System.Threading.CancellationToken cancellation, bool fetchPublished,
+            AntigravityModelPrices additionalPrices = null)
         {
             OpenAiModelPrices published = fetchPublished ? OfficialPrices.Value : null;
-            LocalUsageScanner scanner = new LocalUsageScanner(null, path, null, published);
-            PricingCatalog pricing = new PricingCatalog(published == null ? null : published.GetCached(), true,
-                fetchPublished ? AntigravityPrices.Value.GetCached() : null);
+            var scanner = new LocalUsageScanner(null, path, null, published,
+                additionalPrices ?? (fetchPublished ? AntigravityPrices.Value : null));
             return scanner.ReconcileAdditional(events, new Dictionary<string, string>(StringComparer.Ordinal),
-                filesScanned, localToday, cancellation, pricing, AntigravityLedgerSync);
+                filesScanned, localToday, cancellation, true, AntigravityLedgerSync);
         }
 
         internal static LocalTokenUsageSnapshot ReconcileClaudeCode(string path,
             ICollection<UsageLedgerEvent> events, Dictionary<string, string> sessionParents,
             int filesScanned, DateTime localToday, System.Threading.CancellationToken cancellation, bool fetchPublished)
         {
-            var scanner = new LocalUsageScanner(null, path, null);
-            var pricing = new PricingCatalog(null, false,
-                fetchPublished ? AntigravityPrices.Value.GetCached() : null, true);
+            var scanner = new LocalUsageScanner(null, path, null, null,
+                fetchPublished ? AntigravityPrices.Value : null);
             return scanner.ReconcileAdditional(events, sessionParents, filesScanned, localToday,
-                cancellation, pricing, ClaudeCodeLedgerSync);
+                cancellation, false, ClaudeCodeLedgerSync);
         }
 
         private LocalTokenUsageSnapshot ReconcileAdditional(ICollection<UsageLedgerEvent> events,
             Dictionary<string, string> sessionParents, int filesScanned, DateTime localToday,
-            System.Threading.CancellationToken cancellation, PricingCatalog pricing, object ledgerSync)
+            System.Threading.CancellationToken cancellation, bool antigravity, object ledgerSync)
         {
+            var refreshes = new List<Task<bool>>();
+            LocalTokenUsageSnapshot snapshot = ReconcileAdditionalOnce(events, sessionParents,
+                filesScanned, localToday, cancellation, antigravity, ledgerSync, refreshes);
+            if (refreshes.Count == 0) return snapshot;
+
+            // Wait on the usage worker so the same read can return the backfilled ledger.
+            Task<bool[]> refreshed = Task.WhenAll(refreshes);
+            refreshed.Wait(cancellation);
+            return Array.Exists(refreshed.Result, updated => updated)
+                ? ReconcileAdditionalOnce(events, sessionParents, filesScanned, localToday,
+                    cancellation, antigravity, ledgerSync, null)
+                : snapshot;
+        }
+
+        private LocalTokenUsageSnapshot ReconcileAdditionalOnce(ICollection<UsageLedgerEvent> events,
+            Dictionary<string, string> sessionParents, int filesScanned, DateTime localToday,
+            System.Threading.CancellationToken cancellation, bool antigravity, object ledgerSync,
+            List<Task<bool>> priceRefreshes)
+        {
+            var pricing = new PricingCatalog(officialPrices == null ? null : officialPrices.GetCached(),
+                antigravity, additionalPrices == null ? null : additionalPrices.GetCached(), !antigravity);
             foreach (UsageLedgerEvent item in events)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -128,7 +152,7 @@ namespace UsagePeek
             {
                 cancellation.ThrowIfCancellationRequested();
                 return MergeWithPersistentLedger(new LocalTokenUsageSnapshot { FilesScanned = filesScanned },
-                    events, sessionParents, pricing, localToday.Date);
+                    events, sessionParents, pricing, localToday.Date, priceRefreshes);
             }
         }
 
@@ -348,7 +372,8 @@ namespace UsagePeek
             ICollection<UsageLedgerEvent> observedEvents,
             Dictionary<string, string> sessionParents,
             PricingCatalog pricing,
-            DateTime localToday)
+            DateTime localToday,
+            List<Task<bool>> priceRefreshes = null)
         {
             bool repairFromBackup;
             bool unreadableLedger;
@@ -361,7 +386,7 @@ namespace UsagePeek
                 // A larger startup cache can still preserve the last good total.
                 UsageLedgerState fallback = CreateLedgerState(
                     current, observedEvents, sessionParents);
-                return BuildLedgerSnapshot(fallback, current.FilesScanned, false, pricing, localToday);
+                return BuildLedgerSnapshot(fallback, current.FilesScanned, false, pricing, localToday, priceRefreshes);
             }
 
             bool changed = repairFromBackup;
@@ -401,6 +426,12 @@ namespace UsagePeek
                     else
                     {
                         changed = MergeEventMetadata(saved, item.Category, item.SessionId) || changed;
+                        if (pricing.IsAntigravity && item.HasVerifiedAntigravityTimestamp && saved.EventUtc != item.EventUtc)
+                        {
+                            // Move the existing entry to its verified date without posting it again.
+                            saved.EventUtc = item.EventUtc;
+                            changed = true;
+                        }
                         if (pricing.IsClaudeCode)
                             changed = UpdateClaudeCodeEvent(saved, item, state.EstimateTotals, pricing) || changed;
                     }
@@ -420,7 +451,7 @@ namespace UsagePeek
                 ledgerSaved = TrySaveLedger(state, repairFromBackup);
             }
 
-            return BuildLedgerSnapshot(state, current.FilesScanned, ledgerSaved, pricing, localToday);
+            return BuildLedgerSnapshot(state, current.FilesScanned, ledgerSaved, pricing, localToday, priceRefreshes);
         }
 
         private static bool UpdateClaudeCodeEvent(UsageLedgerEvent saved, UsageLedgerEvent observed,
@@ -622,7 +653,8 @@ namespace UsagePeek
             int filesScanned,
             bool includeDailyHistory,
             PricingCatalog pricing,
-            DateTime localToday)
+            DateTime localToday,
+            List<Task<bool>> priceRefreshes)
         {
             UsageAccumulator today = new UsageAccumulator();
             UsageAccumulator yesterday = new UsageAccumulator();
@@ -697,9 +729,16 @@ namespace UsagePeek
                 }
             }
 
-            if (needsPriceRefresh && officialPrices != null) officialPrices.RefreshIfDueAsync();
-            if ((missingGeminiPrice || missingClaudePrice) && (officialPrices != null || pricing.RefreshClaudePrices))
-                AntigravityPrices.Value.RefreshIfDue(missingGeminiPrice, missingClaudePrice);
+            if (needsPriceRefresh && officialPrices != null)
+            {
+                Task<bool> refresh = officialPrices.RefreshIfDueAsync();
+                if (priceRefreshes != null) priceRefreshes.Add(refresh);
+            }
+            if ((missingGeminiPrice || missingClaudePrice) && additionalPrices != null)
+            {
+                Task<bool> refresh = additionalPrices.RefreshIfDueAsync(missingGeminiPrice, missingClaudePrice);
+                if (priceRefreshes != null) priceRefreshes.Add(refresh);
+            }
 
             return new LocalTokenUsageSnapshot
             {
@@ -1497,6 +1536,7 @@ namespace UsagePeek
 
             public string Fingerprint { get; set; }
             public DateTime EventUtc { get; set; }
+            internal bool HasVerifiedAntigravityTimestamp { get; set; }
             public string Model { get; set; }
             public LocalUsageCategory Category { get; set; }
             public string SessionId { get; set; }
@@ -1685,7 +1725,6 @@ namespace UsagePeek
 
             public bool IsAntigravity { get; private set; }
             public bool IsClaudeCode { get; private set; }
-            public bool RefreshClaudePrices { get { return IsClaudeCode && antigravityPrices != null; } }
 
             public bool HasPrice(string model)
             {

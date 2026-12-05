@@ -13,6 +13,8 @@ if not exist "%CSC%" (
   exit /b 1
 )
 
+for %%I in ("%CSC%") do set "USAGEPEEK_UIA_DIR=%%~dpIWPF"
+
 if not exist "bin" mkdir "bin"
 
 if not exist "assets\usagepeek.ico" (
@@ -47,16 +49,19 @@ if not "%~1"=="" set "OUTPUT=%~1"
   /reference:System.Drawing.dll ^
   /reference:System.Windows.Forms.dll ^
   /reference:System.Web.Extensions.dll ^
+  /reference:"%USAGEPEEK_UIA_DIR%\UIAutomationClient.dll" ^
+  /reference:"%USAGEPEEK_UIA_DIR%\UIAutomationTypes.dll" ^
   /out:"%OUTPUT%" ^
   Program.cs UsageModels.cs IUsageProvider.cs CodexResponseParser.cs ^
   CodexExecutableLocator.cs CodexUsageProvider.cs CodexTpsMonitor.cs LocalUsageScanner.cs OpenAiModelPrices.cs AntigravityModelPrices.cs UsageCache.cs DisplayFormatting.cs ^
-  AdditionalUsageReader.cs AntigravityUsageDatabase.cs AntigravityTpsMonitor.cs ClaudeCodeTpsMonitor.cs AntigravityDesktopStatus.cs SourceQuotaStatusLine.cs AdditionalUsagePanel.cs UsageSourceButton.cs ^
+  AdditionalUsageReader.cs AntigravityUsageDatabase.cs AntigravityTpsMonitor.cs ClaudeCodeTpsMonitor.cs AntigravityDesktopStatus.cs AntigravityCliQuota.cs SourceQuotaStatusLine.cs AdditionalUsagePanel.cs UsageSourceButton.cs ^
+  GeminiWebQuota.cs GeminiWebUsagePage.cs ^
   ExchangeRateService.cs StartupManager.cs ExecutableIntegrity.cs UpdateService.cs ^
   DisplayModeSettings.cs DiagnosticsSnapshot.cs SettingsForm.cs ^
   PetRigAnimation.cs PetGifAnimation.cs AnimationFrameClock.cs LayeredPetSurface.cs ^
   PetForm.cs PetSizeDialog.cs TaskbarCreatedListener.cs ^
   ResetCreditNotificationTracker.cs QuotaHistory.cs ^
-  DpiAwareForm.cs UiTheme.cs UiControls.cs SelectionControls.cs UsageCardControl.cs UsageDetailsControl.cs ^
+  DpiAwareForm.cs UiTheme.cs UiControls.cs GlassControls.cs SelectionControls.cs UsageCardControl.cs UsageDetailsControl.cs ^
   MainForm.cs UsageActivityControl.cs ModelUsageForm.cs UsageHistoryForm.cs UsageBreakdownForm.cs AboutForm.cs IconFactory.cs TrayApplicationContext.cs
 
 if errorlevel 1 (

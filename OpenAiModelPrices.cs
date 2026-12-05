@@ -47,7 +47,7 @@ namespace UsagePeek
         private readonly Func<string, Dictionary<string, ModelTokenPrice>> parse;
         private IReadOnlyDictionary<string, ModelTokenPrice> current;
         private DateTime nextAttemptUtc;
-        private Task refresh;
+        private Task<bool> refresh;
 
         public PublishedModelPrices(string cachePath, string endpoint,
             Func<string, Dictionary<string, ModelTokenPrice>> parse, Func<string> download = null)
@@ -66,14 +66,14 @@ namespace UsagePeek
             }
         }
 
-        public Task RefreshIfDueAsync()
+        public Task<bool> RefreshIfDueAsync()
         {
             lock (sync)
             {
                 if (current == null) current = LoadCache();
                 if (refresh != null && !refresh.IsCompleted) return refresh;
                 if (DateTime.UtcNow < nextAttemptUtc) return Task.FromResult(false);
-                refresh = Task.Run(new Action(Refresh));
+                refresh = Task.Run(new Func<bool>(Refresh));
                 return refresh;
             }
         }
@@ -98,7 +98,7 @@ namespace UsagePeek
             return new Dictionary<string, ModelTokenPrice>(StringComparer.OrdinalIgnoreCase);
         }
 
-        private void Refresh()
+        private bool Refresh()
         {
             Dictionary<string, ModelTokenPrice> parsed = null;
             try
@@ -116,6 +116,7 @@ namespace UsagePeek
                 bool succeeded = parsed != null && parsed.Count > 0;
                 if (succeeded) current = parsed;
                 nextAttemptUtc = DateTime.UtcNow + (succeeded ? RefreshInterval : RetryInterval);
+                return succeeded;
             }
         }
 

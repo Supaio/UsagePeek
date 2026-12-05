@@ -18,24 +18,28 @@ namespace UsagePeek
         internal const string AntigravityOfficialUsageUrl = "https://one.google.com/ai/activity";
         internal const string AntigravityStatusTooltip = "第三方故障监测（StatusGator）";
         internal const string AntigravityOfficialUsageTooltip = "查看 Google One AI 积分明细；5 小时和 7 天订阅额度可在 Antigravity 桌面版的『设置 → 模型』查看";
+        internal const string GeminiWebOfficialUsageTooltip = "打开 Gemini 官方用量页（gemini.google.com/usage），保持页面打开后点击刷新读取额度";
 
-        private readonly RoundedButton refresh;
+        private readonly GlyphButtonControl refresh;
         private readonly GlyphButtonControl antigravityStatusButton;
         private readonly GlyphButtonControl antigravityUsageButton;
+        private readonly GlyphButtonControl geminiWebUsageButton;
         private readonly GlyphButtonControl antigravityModelButton;
         private readonly Label antigravitySyncLabel;
         private readonly ToolTip footerToolTip = new ToolTip();
 
-        // Antigravity two-tab Bento pages (matching Codex UX)
+        // Antigravity 3-tier Liquid Glass Bento pages (matching Codex UX)
         private readonly Panel agTrendPage;
         private readonly Panel agLedgerPage;
-        private readonly AntigravityQuotaGroupCard geminiGroupCard;
-        private readonly AntigravityQuotaGroupCard claudeGptGroupCard;
+        private readonly GlassAntigravityHeroCard agHeroCard;
+        private readonly GlassAccountCard agAccountCard;
+        private readonly GlassCostSparklineCard agCostCard;
         private readonly SurfacePanel agChartCard;
         private readonly Label agChartTitleLabel;
+        private readonly GlassHeatmapControl agHeatmap;
         private readonly UsageActivityControl agActivity;
+        private readonly GlyphButtonControl agHeatmapRange;
         private readonly GlyphButtonControl agTpsRange;
-        private readonly GlyphButtonControl agTokenRange;
         private readonly GlyphButtonControl agSessionRange;
         private readonly GlyphButtonControl agWeeklyRange;
         private readonly GlyphButtonControl[] agLiveStyleTabs = new GlyphButtonControl[3];
@@ -43,31 +47,54 @@ namespace UsagePeek
         private readonly AnimatedSegmentChrome agRangeChrome;
         private readonly AnimatedSegmentChrome agLiveStyleChrome;
         private readonly AnimatedSegmentChrome agGroupChrome;
+        private const string GeminiWebSyncHint = "受 Google 同步限制，请打开 Gemini 并进入官方用量页后刷新";
+        private const string AntigravitySyncHint = "受 Google 同步限制，请打开并登录 Antigravity 桌面版后刷新";
+
         private readonly StatusBannerControl agStatusBanner;
         private readonly UsageDetailsControl agTotalsPanel;
         private readonly UsageDetailsControl agDetailsPanel;
         private readonly GlyphButtonControl agCurrencyButton;
+        private bool agHeatmapSelected = true;
 
-        // Claude Code two-tab Bento pages (first-class source matching Codex UX)
+        // Claude Code 3-tier Liquid Glass Bento pages (matching Codex UX)
         private readonly Panel ccTrendPage;
         private readonly Panel ccLedgerPage;
-        private readonly UsageCardControl ccPrimaryCard;
-        private readonly UsageCardControl ccSecondaryCard;
+        private readonly GlassQuotaHeroCard ccHeroCard;
+        private readonly GlassAccountCard ccAccountCard;
+        private readonly GlassCostSparklineCard ccCostCard;
         private readonly SurfacePanel ccChartCard;
         private readonly Label ccChartTitleLabel;
+        private readonly GlassHeatmapControl ccHeatmap;
         private readonly UsageActivityControl ccActivity;
+        private readonly GlyphButtonControl ccHeatmapRange;
         private readonly GlyphButtonControl ccTpsRange;
-        private readonly GlyphButtonControl ccTokenRange;
         private readonly GlyphButtonControl ccSessionRange;
         private readonly GlyphButtonControl ccWeeklyRange;
         private readonly GlyphButtonControl[] ccLiveStyleTabs = new GlyphButtonControl[3];
         private readonly AnimatedSegmentChrome ccRangeChrome;
         private readonly AnimatedSegmentChrome ccLiveStyleChrome;
-        private readonly StatusBannerControl ccStatusBanner;
         private readonly UsageDetailsControl ccTotalsPanel;
         private readonly UsageDetailsControl ccDetailsPanel;
         private readonly GlyphButtonControl ccCurrencyButton;
         private readonly RoundedButton copySetupButton;
+        private bool ccHeatmapSelected = true;
+
+        // Gemini Web Liquid Glass Bento pages (main dashboard only)
+        private readonly Panel gwPage;
+        private readonly Panel gwLedgerPage;
+        private readonly GlassWindowQuotaCard gwPrimaryCard;
+        private readonly GlassWindowQuotaCard gwSecondaryCard;
+        private readonly SurfacePanel gwChartCard;
+        private readonly Label gwChartTitleLabel;
+        private readonly UsageActivityControl gwActivity;
+        private readonly GlyphButtonControl gwSessionRange;
+        private readonly GlyphButtonControl gwWeeklyRange;
+        private readonly AnimatedSegmentChrome gwRangeChrome;
+        private readonly StatusBannerControl gwStatusBanner;
+        private readonly UsageDetailsControl gwTotalsPanel;
+        private readonly UsageDetailsControl gwDetailsPanel;
+        private readonly GlyphButtonControl gwCurrencyButton;
+        private readonly SurfacePanel gwLedgerEmptyCard;
 
         // Pending / USTC card
         private readonly SurfacePanel pendingCard;
@@ -82,8 +109,10 @@ namespace UsagePeek
         private CancellationTokenSource pending;
         private CancellationTokenSource antigravityQuotaPending;
         private CancellationTokenSource antigravityCreditsPending;
+        private CancellationTokenSource geminiWebQuotaPending;
         private SourceQuotaSnapshot lastAntigravityQuota;
         private SourceQuotaSnapshot lastClaudeCodeQuota;
+        private UsageSnapshot lastGeminiWebQuota;
         private UsageSnapshot claudeCodeAccountExtras;
         private AntigravityCreditsSnapshot lastAntigravityCredits;
         private DateTime? lastAntigravityLedgerAtUtc;
@@ -92,17 +121,26 @@ namespace UsagePeek
         private AntigravityQuotaGroup selectedQuotaGroup = AntigravityQuotaGroup.Gemini;
         private bool agLedgerSelected;
         private bool ccLedgerSelected;
+        private bool gwLedgerSelected;
         private bool antigravityQuotaRendered;
         private bool claudeCodeQuotaRendered;
         private bool antigravityQuotaLoading;
         private bool antigravityCreditsLoading;
         private bool claudeCodeTotalsLoading;
+        private bool geminiWebQuotaLoading;
         private bool antigravityHistoryLoading;
         private bool antigravityHistoryDirty = true;
         private bool claudeCodeHistoryLoading;
         private bool claudeCodeHistoryDirty = true;
+        private bool geminiWebHistoryLoading;
+        private bool geminiWebHistoryDirty = true;
+        private int geminiWebHistoryGeneration;
         private bool antigravityPreviewPinned;
         private bool claudeCodePreviewPinned;
+        private bool geminiWebPreviewPinned;
+        private Func<UsageSnapshot> geminiWebLoadOverride;
+        private Func<CancellationToken, Task<UsageSnapshot>> geminiWebRefreshOverride;
+        private Func<DateTime, DateTime, List<QuotaHistorySample>> geminiWebHistoryOverride;
         private int refreshGeneration;
         private string lastObservedAgPlanType;
         private DateTime? lastObservedAgPlanAtUtc;
@@ -110,6 +148,7 @@ namespace UsagePeek
 
         public event EventHandler AntigravityPlanChanged;
         public event EventHandler CurrencyToggleRequested;
+        public event EventHandler RefreshAllModelsRequested;
         public event EventHandler EstimateAuditRequested;
         public event EventHandler ModelUsageRequested;
         public event EventHandler LiveChartVisibilityChanged;
@@ -119,7 +158,7 @@ namespace UsagePeek
             get
             {
                 return Visible && selectedSource == UsageSource.Antigravity && !agLedgerSelected &&
-                    agActivity.Period == UsageChartPeriod.LiveTps;
+                    !agHeatmapSelected && agActivity.Period == UsageChartPeriod.LiveTps;
             }
         }
 
@@ -128,7 +167,7 @@ namespace UsagePeek
             get
             {
                 return Visible && selectedSource == UsageSource.ClaudeCode && !ccLedgerSelected &&
-                    ccActivity.Period == UsageChartPeriod.LiveTps;
+                    !ccHeatmapSelected && ccActivity.Period == UsageChartPeriod.LiveTps;
             }
         }
 
@@ -146,54 +185,67 @@ namespace UsagePeek
             get { return previousTotals[(int)AdditionalUsageSource.ClaudeCode]; }
         }
 
+        public UsageSnapshot CurrentGeminiWebQuota { get { return lastGeminiWebQuota; } }
+
         public AdditionalUsagePanel()
         {
             SuspendLayout();
-            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor |
-                ControlStyles.ResizeRedraw, true);
-            BackColor = Color.Transparent;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            BackColor = UiColors.Background;
             Size = new Size(460, 520);
             Visible = false;
             Paint += PaintFooterRule;
 
-            // --- Antigravity two-tab pages ---
-            agTrendPage = new Panel { BackColor = Color.Transparent, Visible = false };
-            agLedgerPage = new Panel { BackColor = Color.Transparent, Visible = false };
+            // --- Antigravity 3-tier Liquid Glass Bento ---
+            agTrendPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
+            agLedgerPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
             Controls.Add(agTrendPage);
             Controls.Add(agLedgerPage);
 
-            geminiGroupCard = new AntigravityQuotaGroupCard("Gemini", "Gemini 模型组", true) { Selected = true };
-            claudeGptGroupCard = new AntigravityQuotaGroupCard("Claude / GPT", "Claude／GPT 模型组", false);
-            geminiGroupCard.Click += delegate { SelectAntigravityQuotaGroup(AntigravityQuotaGroup.Gemini); };
-            claudeGptGroupCard.Click += delegate { SelectAntigravityQuotaGroup(AntigravityQuotaGroup.ClaudeGpt); };
-            agTrendPage.Controls.Add(geminiGroupCard);
-            agTrendPage.Controls.Add(claudeGptGroupCard);
+            agHeroCard = new GlassAntigravityHeroCard();
+            agHeroCard.GroupSelected += delegate(object s, AntigravityQuotaGroup grp) { SelectAntigravityQuotaGroup(grp); };
+            agAccountCard = new GlassAccountCard();
+            agCostCard = new GlassCostSparklineCard();
+            agCostCard.EstimateAuditRequested += delegate
+            {
+                EventHandler handler = EstimateAuditRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            agCostCard.CurrencyToggleRequested += delegate
+            {
+                EventHandler handler = CurrencyToggleRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            agTrendPage.Controls.Add(agHeroCard);
+            agTrendPage.Controls.Add(agAccountCard);
+            agTrendPage.Controls.Add(agCostCard);
 
-            agChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 15 };
+            agChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
             agChartCard.Paint += PaintAgChartCardChrome;
             agTrendPage.Controls.Add(agChartCard);
             agRangeChrome = new AnimatedSegmentChrome(agChartCard, delegate
             {
-                agChartCard.Invalidate();
+                InvalidateTopStrip(agChartCard, 44);
+                if (agHeatmapRange != null) agHeatmapRange.Invalidate();
                 if (agTpsRange != null) agTpsRange.Invalidate();
-                if (agTokenRange != null) agTokenRange.Invalidate();
                 if (agSessionRange != null) agSessionRange.Invalidate();
                 if (agWeeklyRange != null) agWeeklyRange.Invalidate();
             });
             agLiveStyleChrome = new AnimatedSegmentChrome(agChartCard, delegate
             {
-                agChartCard.Invalidate();
+                InvalidateTopStrip(agChartCard, 44);
                 foreach (GlyphButtonControl tab in agLiveStyleTabs) if (tab != null) tab.Invalidate();
             });
             agGroupChrome = new AnimatedSegmentChrome(agChartCard, delegate
             {
-                agChartCard.Invalidate();
+                InvalidateTopStrip(agChartCard, 44);
                 foreach (GlyphButtonControl tab in agGroupTabs) if (tab != null) tab.Invalidate();
             });
 
-            agChartTitleLabel = AddLabel(agChartCard, "实时输出速度 · TPS", Rectangle.Empty, 9.5f, UiColors.Secondary, true);
+            agChartTitleLabel = AddLabel(agChartCard, "Token 活动", Rectangle.Empty, 10.8f, UiColors.Text, true);
+            agHeatmapRange = CreateAgHeatmapTab("Token", "热力", "近 28 周本机每日 Token 活动热力图");
             agTpsRange = CreateAgRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Antigravity 实时输出速度（近 5 秒输出均速）", UsageChartPeriod.LiveTps);
-            agTokenRange = CreateAgRangeTab("Token", "近 7 天本机每日 Token", UsageChartPeriod.Tokens);
             agSessionRange = CreateAgRangeTab("5h", "近 5 小时分组剩余额度", UsageChartPeriod.SessionQuota);
             agWeeklyRange = CreateAgRangeTab("7d", "近 7 天分组剩余额度", UsageChartPeriod.WeeklyQuota);
 
@@ -204,17 +256,21 @@ namespace UsagePeek
             agGroupTabs[0] = CreateAgGroupTab("Gemini", AntigravityQuotaGroup.Gemini);
             agGroupTabs[1] = CreateAgGroupTab("CG", AntigravityQuotaGroup.ClaudeGpt);
 
+            agHeatmap = new GlassHeatmapControl();
+            agChartCard.Controls.Add(agHeatmap);
+
             agActivity = new UsageActivityControl
             {
                 CompactHeader = true,
                 SourceLabel = "Antigravity",
-                LiveEstimated = true
+                LiveEstimated = true,
+                Visible = false
             };
             agChartCard.Controls.Add(agActivity);
             SelectAgLiveStyle(LiveChartStyle.Candlesticks);
-            SelectAgChartPeriod(UsageChartPeriod.LiveTps);
+            SelectAgHeatmapMode();
 
-            agStatusBanner = new StatusBannerControl();
+            agStatusBanner = new StatusBannerControl { Visible = false };
             agTrendPage.Controls.Add(agStatusBanner);
 
             agTotalsPanel = new UsageDetailsControl(true) { AntigravityMode = true };
@@ -226,9 +282,10 @@ namespace UsagePeek
             agLedgerPage.Controls.Add(agTotalsPanel);
 
             agDetailsPanel = new UsageDetailsControl(false) { AntigravityMode = true };
-            agCurrencyButton = new GlyphButtonControl("$ USD  ·  换算", false)
+            agCurrencyButton = new GlyphButtonControl("USD  ·  换算", false)
             {
-                VisualStyle = GlyphButtonStyle.Subtle
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Regular)
             };
             agCurrencyButton.Click += delegate
             {
@@ -238,7 +295,7 @@ namespace UsagePeek
             agDetailsPanel.Controls.Add(agCurrencyButton);
             agLedgerPage.Controls.Add(agDetailsPanel);
 
-            antigravitySyncLabel = AddLabel(this, "正在读取 Antigravity 订阅额度…", Rectangle.Empty, 8.8f, UiColors.Muted);
+            antigravitySyncLabel = AddLabel(this, "正在读取 Antigravity 订阅额度…", Rectangle.Empty, 9.2f, UiColors.Muted);
             footerToolTip.AutoPopDelay = 12000;
             footerToolTip.InitialDelay = 250;
             footerToolTip.ReshowDelay = 100;
@@ -246,7 +303,8 @@ namespace UsagePeek
 
             antigravityStatusButton = new GlyphButtonControl("系统状态 ↗", false)
             {
-                VisualStyle = GlyphButtonStyle.Subtle,
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
                 Visible = false,
                 AccessibleDescription = AntigravityStatusTooltip
             };
@@ -256,7 +314,8 @@ namespace UsagePeek
 
             antigravityUsageButton = new GlyphButtonControl("官方用量 ↗", false)
             {
-                VisualStyle = GlyphButtonStyle.Subtle,
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
                 Visible = false,
                 AccessibleDescription = AntigravityOfficialUsageTooltip
             };
@@ -264,9 +323,21 @@ namespace UsagePeek
             footerToolTip.SetToolTip(antigravityUsageButton, AntigravityOfficialUsageTooltip);
             Controls.Add(antigravityUsageButton);
 
+            geminiWebUsageButton = new GlyphButtonControl("官方用量 ↗", false)
+            {
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
+                Visible = false,
+                AccessibleDescription = GeminiWebOfficialUsageTooltip
+            };
+            geminiWebUsageButton.Click += delegate { OpenExternalUrl(GeminiWebQuota.UsagePageUrl); };
+            footerToolTip.SetToolTip(geminiWebUsageButton, GeminiWebOfficialUsageTooltip);
+            Controls.Add(geminiWebUsageButton);
+
             antigravityModelButton = new GlyphButtonControl("模型占比", false)
             {
-                VisualStyle = GlyphButtonStyle.Subtle,
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
                 Enabled = false,
                 Visible = false
             };
@@ -277,41 +348,68 @@ namespace UsagePeek
             };
             Controls.Add(antigravityModelButton);
 
-            refresh = AddButton(this, "↻  刷新", new Rectangle(360, 483, 88, 34),
-                async delegate { await RefreshAllAsync(); });
-            UiDrawing.StyleButton(refresh, true);
+            refresh = new GlyphButtonControl("↻  刷新", false)
+            {
+                VisualStyle = GlyphButtonStyle.CircleIcon,
+                IconKind = "refresh",
+                AccessibleName = "刷新全部来源用量"
+            };
+            refresh.Click += async delegate
+            {
+                EventHandler allHandler = RefreshAllModelsRequested;
+                if (allHandler != null)
+                {
+                    allHandler(this, EventArgs.Empty);
+                    return;
+                }
+                await RefreshAllAsync();
+            };
+            footerToolTip.SetToolTip(refresh, "刷新全部模型用量");
+            Controls.Add(refresh);
 
-            // --- Claude Code two-tab Bento pages ---
-            ccTrendPage = new Panel { BackColor = Color.Transparent, Visible = false };
-            ccLedgerPage = new Panel { BackColor = Color.Transparent, Visible = false };
+            // --- Claude Code 3-tier Liquid Glass Bento ---
+            ccTrendPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
+            ccLedgerPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
             Controls.Add(ccTrendPage);
             Controls.Add(ccLedgerPage);
 
-            ccPrimaryCard = new UsageCardControl("5 小时窗口") { ShowPendingSyncOnExpiry = true };
-            ccSecondaryCard = new UsageCardControl("7 天窗口") { ShowPendingSyncOnExpiry = true };
-            ccTrendPage.Controls.Add(ccPrimaryCard);
-            ccTrendPage.Controls.Add(ccSecondaryCard);
+            ccHeroCard = new GlassQuotaHeroCard { ShowPendingSyncOnExpiry = true };
+            ccAccountCard = new GlassAccountCard();
+            ccCostCard = new GlassCostSparklineCard();
+            ccCostCard.EstimateAuditRequested += delegate
+            {
+                EventHandler handler = EstimateAuditRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            ccCostCard.CurrencyToggleRequested += delegate
+            {
+                EventHandler handler = CurrencyToggleRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            ccTrendPage.Controls.Add(ccHeroCard);
+            ccTrendPage.Controls.Add(ccAccountCard);
+            ccTrendPage.Controls.Add(ccCostCard);
 
-            ccChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 15 };
+            ccChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
             ccChartCard.Paint += PaintCcChartCardChrome;
             ccTrendPage.Controls.Add(ccChartCard);
             ccRangeChrome = new AnimatedSegmentChrome(ccChartCard, delegate
             {
-                ccChartCard.Invalidate();
+                InvalidateTopStrip(ccChartCard, 44);
+                if (ccHeatmapRange != null) ccHeatmapRange.Invalidate();
                 if (ccTpsRange != null) ccTpsRange.Invalidate();
-                if (ccTokenRange != null) ccTokenRange.Invalidate();
                 if (ccSessionRange != null) ccSessionRange.Invalidate();
                 if (ccWeeklyRange != null) ccWeeklyRange.Invalidate();
             });
             ccLiveStyleChrome = new AnimatedSegmentChrome(ccChartCard, delegate
             {
-                ccChartCard.Invalidate();
+                InvalidateTopStrip(ccChartCard, 44);
                 foreach (GlyphButtonControl tab in ccLiveStyleTabs) if (tab != null) tab.Invalidate();
             });
 
-            ccChartTitleLabel = AddLabel(ccChartCard, "实时输出速度 · TPS", Rectangle.Empty, 9.5f, UiColors.Secondary, true);
+            ccChartTitleLabel = AddLabel(ccChartCard, "Token 活动", Rectangle.Empty, 10.8f, UiColors.Text, true);
+            ccHeatmapRange = CreateCcHeatmapTab("Token", "热力", "近 28 周 Claude Code 本机每日 Token 活动热力图");
             ccTpsRange = CreateCcRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Claude Code 实时输出速度（近 5 秒输出均速）", UsageChartPeriod.LiveTps);
-            ccTokenRange = CreateCcRangeTab("Token", "近 7 天 Claude Code 本机每日 Token", UsageChartPeriod.Tokens);
             ccSessionRange = CreateCcRangeTab("5h", "近 5 小时 Claude Code 剩余额度", UsageChartPeriod.SessionQuota);
             ccWeeklyRange = CreateCcRangeTab("7d", "近 7 天 Claude Code 剩余额度", UsageChartPeriod.WeeklyQuota);
 
@@ -319,18 +417,19 @@ namespace UsagePeek
             ccLiveStyleTabs[1] = CreateCcLiveStyleTab("柱形", "每秒一根柱形，展示近 5 秒输出均速", LiveChartStyle.Bars);
             ccLiveStyleTabs[2] = CreateCcLiveStyleTab("折线", "每秒一个采样点，展示近 5 秒输出均速", LiveChartStyle.Line);
 
+            ccHeatmap = new GlassHeatmapControl();
+            ccChartCard.Controls.Add(ccHeatmap);
+
             ccActivity = new UsageActivityControl
             {
                 CompactHeader = true,
                 SourceLabel = "Claude Code",
-                LiveEstimated = false
+                LiveEstimated = false,
+                Visible = false
             };
             ccChartCard.Controls.Add(ccActivity);
             SelectCcLiveStyle(LiveChartStyle.Candlesticks);
-            SelectCcChartPeriod(UsageChartPeriod.LiveTps);
-
-            ccStatusBanner = new StatusBannerControl();
-            ccTrendPage.Controls.Add(ccStatusBanner);
+            SelectCcHeatmapMode();
 
             ccTotalsPanel = new UsageDetailsControl(true) { ClaudeCodeMode = true };
             ccTotalsPanel.EstimateAuditRequested += delegate
@@ -341,9 +440,10 @@ namespace UsagePeek
             ccLedgerPage.Controls.Add(ccTotalsPanel);
 
             ccDetailsPanel = new UsageDetailsControl(false) { ClaudeCodeMode = true };
-            ccCurrencyButton = new GlyphButtonControl("$ USD  ·  换算", false)
+            ccCurrencyButton = new GlyphButtonControl("USD  ·  换算", false)
             {
-                VisualStyle = GlyphButtonStyle.Subtle
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Regular)
             };
             ccCurrencyButton.Click += delegate
             {
@@ -353,16 +453,90 @@ namespace UsagePeek
             ccDetailsPanel.Controls.Add(ccCurrencyButton);
             ccLedgerPage.Controls.Add(ccDetailsPanel);
 
-            copySetupButton = AddButton(this, "复制连接设置", new Rectangle(92, 483, 114, 34), CopySetup);
+            copySetupButton = AddButton(this, "复制连接设置", new Rectangle(292, 553, 114, 32), CopySetup);
+            copySetupButton.Font = UiFonts.Create("Microsoft YaHei UI", 9.0f, FontStyle.Regular);
             copySetupButton.BackColor = UiColors.Surface;
             copySetupButton.ShowBorder = true;
             copySetupButton.Visible = false;
 
+            // --- Gemini Web Liquid Glass Bento pages (main dashboard only) ---
+            gwPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
+            gwLedgerPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
+            Controls.Add(gwPage);
+            Controls.Add(gwLedgerPage);
+
+            gwPrimaryCard = new GlassWindowQuotaCard("5 小时额度", false)
+            {
+                ShowPendingSyncOnExpiry = true,
+                ExpiredSyncHint = "等待网页刷新同步"
+            };
+            gwSecondaryCard = new GlassWindowQuotaCard("每周额度", true)
+            {
+                ShowPendingSyncOnExpiry = true,
+                ExpiredSyncHint = "等待网页刷新同步"
+            };
+            gwPage.Controls.Add(gwPrimaryCard);
+            gwPage.Controls.Add(gwSecondaryCard);
+
+            gwChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
+            gwChartCard.Paint += PaintGwChartCardChrome;
+            gwPage.Controls.Add(gwChartCard);
+            gwRangeChrome = new AnimatedSegmentChrome(gwChartCard, delegate
+            {
+                InvalidateTopStrip(gwChartCard, 44);
+                if (gwSessionRange != null) gwSessionRange.Invalidate();
+                if (gwWeeklyRange != null) gwWeeklyRange.Invalidate();
+            });
+
+            gwChartTitleLabel = AddLabel(gwChartCard, "5 小时额度 · 剩余", Rectangle.Empty, 10.8f, UiColors.Text, true);
+            gwSessionRange = CreateGwRangeTab("5h", "近 5 小时 Gemini Web 剩余额度", UsageChartPeriod.SessionQuota);
+            gwWeeklyRange = CreateGwRangeTab("7d", "近 7 天 Gemini Web 剩余额度", UsageChartPeriod.WeeklyQuota);
+
+            gwActivity = new UsageActivityControl
+            {
+                CompactHeader = true,
+                SourceLabel = "Gemini Web"
+            };
+            gwChartCard.Controls.Add(gwActivity);
+            SelectGwChartPeriod(UsageChartPeriod.SessionQuota);
+
+            gwStatusBanner = new StatusBannerControl();
+            gwPage.Controls.Add(gwStatusBanner);
+
+            gwTotalsPanel = new UsageDetailsControl(true) { Visible = false };
+            gwDetailsPanel = new UsageDetailsControl(false) { Visible = false };
+            gwCurrencyButton = new GlyphButtonControl("USD  ·  换算", false)
+            {
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
+                AccessibleDescription = "在美元和人民币参考估值之间切换"
+            };
+            gwCurrencyButton.Click += delegate
+            {
+                EventHandler handler = CurrencyToggleRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            gwLedgerEmptyCard = new SurfacePanel
+            {
+                ShowTopRule = false,
+                ShowSoftCard = true,
+                CardRadius = 16,
+                Visible = true
+            };
+            AddLabel(gwLedgerEmptyCard, "暂无可用统计", new Rectangle(20, 22, 492, 32), 14.5f, UiColors.Text, true);
+            AddLabel(gwLedgerEmptyCard, "当前仅同步网页额度与会员状态，暂不提供本地 Token 与成本估值。",
+                new Rectangle(20, 62, 492, 26), 9.6f, UiColors.Secondary);
+            gwDetailsPanel.Controls.Add(gwCurrencyButton);
+            gwLedgerPage.Controls.Add(gwLedgerEmptyCard);
+            gwLedgerPage.Controls.Add(gwTotalsPanel);
+            gwLedgerPage.Controls.Add(gwDetailsPanel);
+            gwCurrencyButton.BringToFront();
+
             // --- USTC pending card ---
-            pendingCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, Bounds = new Rectangle(0, 0, 400, 96) };
-            AddLabel(pendingCard, "待接入", new Rectangle(16, 12, 340, 32), 14f, UiColors.Text, true);
+            pendingCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16, Bounds = new Rectangle(0, 0, 532, 120) };
+            AddLabel(pendingCard, "待接入", new Rectangle(18, 18, 460, 34), 15.5f, UiColors.Text, true);
             AddLabel(pendingCard, "科大 DeepSeek 用量接入后会显示在这里。",
-                new Rectangle(16, 46, 340, 28), 8.8f, UiColors.Secondary);
+                new Rectangle(18, 58, 460, 30), 10.0f, UiColors.Secondary);
             Controls.Add(pendingCard);
 
             quotaTimer = new System.Windows.Forms.Timer { Interval = 2000 };
@@ -374,19 +548,22 @@ namespace UsagePeek
                 if (!Visible) return;
                 if (selectedSource == UsageSource.Antigravity && !agLedgerSelected)
                 {
-                    geminiGroupCard.Invalidate();
-                    claudeGptGroupCard.Invalidate();
+                    agHeroCard.Invalidate();
                     UpdateAntigravityStatusBanner();
                 }
                 else if (selectedSource == UsageSource.ClaudeCode && !ccLedgerSelected)
                 {
-                    ccPrimaryCard.RefreshCountdown();
-                    ccSecondaryCard.RefreshCountdown();
-                    UpdateClaudeCodeStatusBanner();
+                    ccHeroCard.Invalidate();
+                }
+                else if (selectedSource == UsageSource.GeminiWeb)
+                {
+                    gwPrimaryCard.RefreshCountdown();
+                    gwSecondaryCard.RefreshCountdown();
+                    UpdateGeminiWebStatusBanner();
                 }
             };
 
-            deferredReadTimer = new System.Windows.Forms.Timer { Interval = 180 };
+            deferredReadTimer = new System.Windows.Forms.Timer { Interval = 280 };
             deferredReadTimer.Tick += delegate
             {
                 deferredReadTimer.Stop();
@@ -400,10 +577,36 @@ namespace UsagePeek
             ResumeLayout(false);
         }
 
+        private void InvalidateTopStrip(Control card, int logicalHeight)
+        {
+            if (card == null || card.IsDisposed) return;
+            DpiAwareForm form = FindForm() as DpiAwareForm;
+            float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+            int h = Math.Max(1, (int)Math.Ceiling(logicalHeight * scale));
+            card.Invalidate(new Rectangle(0, 0, card.Width, h));
+        }
+
         private bool IsSelectedSourcePreviewPinned()
         {
             return (selectedSource == UsageSource.Antigravity && antigravityPreviewPinned) ||
-                (selectedSource == UsageSource.ClaudeCode && claudeCodePreviewPinned);
+                (selectedSource == UsageSource.ClaudeCode && claudeCodePreviewPinned) ||
+                (selectedSource == UsageSource.GeminiWeb && geminiWebPreviewPinned);
+        }
+
+        private GlyphButtonControl CreateAgHeatmapTab(string text, string caption, string description)
+        {
+            GlyphButtonControl tab = new GlyphButtonControl(text, false)
+            {
+                VisualCaption = caption,
+                VisualStyle = GlyphButtonStyle.Segment,
+                ExternalSegmentThumb = true,
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold),
+                AccessibleRole = AccessibleRole.PageTab,
+                AccessibleDescription = description
+            };
+            tab.Click += delegate { SelectAgHeatmapMode(); };
+            agChartCard.Controls.Add(tab);
+            return tab;
         }
 
         private GlyphButtonControl CreateAgRangeTab(string text, string description, UsageChartPeriod period)
@@ -412,7 +615,7 @@ namespace UsagePeek
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Segoe UI", 9.0f, FontStyle.Regular),
+                Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = description
             };
@@ -427,7 +630,7 @@ namespace UsagePeek
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular),
+                Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = description
             };
@@ -442,7 +645,7 @@ namespace UsagePeek
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Segoe UI", 8.6f, FontStyle.Regular),
+                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = "切换至 " + text + " 分组额度趋势"
             };
@@ -460,13 +663,36 @@ namespace UsagePeek
             SyncAgLiveStyleThumb(true);
         }
 
+        public void SelectAgHeatmapMode()
+        {
+            agHeatmapSelected = true;
+            agActivity.SetPeriod(UsageChartPeriod.Tokens);
+            agHeatmapRange.Selected = true;
+            agTpsRange.Selected = false;
+            agSessionRange.Selected = false;
+            agWeeklyRange.Selected = false;
+            agHeatmap.Visible = true;
+            agActivity.Visible = false;
+            UpdateAgChartHeader();
+            SyncAgRangeThumb(true);
+            NotifyLiveChartVisibilityChanged();
+        }
+
         public void SelectAgChartPeriod(UsageChartPeriod period)
         {
+            if (period == UsageChartPeriod.Tokens)
+            {
+                SelectAgHeatmapMode();
+                return;
+            }
+            agHeatmapSelected = false;
             agActivity.SetPeriod(period);
+            agHeatmapRange.Selected = false;
             agTpsRange.Selected = period == UsageChartPeriod.LiveTps;
-            agTokenRange.Selected = period == UsageChartPeriod.Tokens;
             agSessionRange.Selected = period == UsageChartPeriod.SessionQuota;
             agWeeklyRange.Selected = period == UsageChartPeriod.WeeklyQuota;
+            agHeatmap.Visible = false;
+            agActivity.Visible = true;
             UpdateAgChartHeader();
             SyncAgRangeThumb(true);
             SyncAgLiveStyleThumb(false);
@@ -479,8 +705,9 @@ namespace UsagePeek
         {
             bool changed = selectedQuotaGroup != group;
             selectedQuotaGroup = group;
-            geminiGroupCard.Selected = group == AntigravityQuotaGroup.Gemini;
-            claudeGptGroupCard.Selected = group == AntigravityQuotaGroup.ClaudeGpt;
+            agHeroCard.SelectedGroup = group;
+            agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
+                lastAntigravityCredits, antigravityCreditsLoading, selectedQuotaGroup);
             agGroupTabs[0].Selected = group == AntigravityQuotaGroup.Gemini;
             agGroupTabs[1].Selected = group == AntigravityQuotaGroup.ClaudeGpt;
             UpdateAgChartHeader();
@@ -488,11 +715,27 @@ namespace UsagePeek
             SyncAntigravityActivitySnapshot();
             if (changed)
             {
-                if (agActivity.Period == UsageChartPeriod.SessionQuota || agActivity.Period == UsageChartPeriod.WeeklyQuota)
+                if (!agHeatmapSelected && (agActivity.Period == UsageChartPeriod.SessionQuota || agActivity.Period == UsageChartPeriod.WeeklyQuota))
                     agActivity.ReplayReveal();
                 antigravityHistoryDirty = true;
                 LoadAntigravityQuotaHistory();
             }
+        }
+
+        private GlyphButtonControl CreateCcHeatmapTab(string text, string caption, string description)
+        {
+            GlyphButtonControl tab = new GlyphButtonControl(text, false)
+            {
+                VisualCaption = caption,
+                VisualStyle = GlyphButtonStyle.Segment,
+                ExternalSegmentThumb = true,
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold),
+                AccessibleRole = AccessibleRole.PageTab,
+                AccessibleDescription = description
+            };
+            tab.Click += delegate { SelectCcHeatmapMode(); };
+            ccChartCard.Controls.Add(tab);
+            return tab;
         }
 
         private GlyphButtonControl CreateCcRangeTab(string text, string description, UsageChartPeriod period)
@@ -501,7 +744,7 @@ namespace UsagePeek
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Segoe UI", 9.0f, FontStyle.Regular),
+                Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = description
             };
@@ -516,7 +759,7 @@ namespace UsagePeek
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular),
+                Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = description
             };
@@ -534,13 +777,36 @@ namespace UsagePeek
             SyncCcLiveStyleThumb(true);
         }
 
+        public void SelectCcHeatmapMode()
+        {
+            ccHeatmapSelected = true;
+            ccActivity.SetPeriod(UsageChartPeriod.Tokens);
+            ccHeatmapRange.Selected = true;
+            ccTpsRange.Selected = false;
+            ccSessionRange.Selected = false;
+            ccWeeklyRange.Selected = false;
+            ccHeatmap.Visible = true;
+            ccActivity.Visible = false;
+            UpdateCcChartHeader();
+            SyncCcRangeThumb(true);
+            NotifyLiveChartVisibilityChanged();
+        }
+
         public void SelectCcChartPeriod(UsageChartPeriod period)
         {
+            if (period == UsageChartPeriod.Tokens)
+            {
+                SelectCcHeatmapMode();
+                return;
+            }
+            ccHeatmapSelected = false;
             ccActivity.SetPeriod(period);
+            ccHeatmapRange.Selected = false;
             ccTpsRange.Selected = period == UsageChartPeriod.LiveTps;
-            ccTokenRange.Selected = period == UsageChartPeriod.Tokens;
             ccSessionRange.Selected = period == UsageChartPeriod.SessionQuota;
             ccWeeklyRange.Selected = period == UsageChartPeriod.WeeklyQuota;
+            ccHeatmap.Visible = false;
+            ccActivity.Visible = true;
             UpdateCcChartHeader();
             SyncCcRangeThumb(true);
             SyncCcLiveStyleThumb(false);
@@ -553,15 +819,19 @@ namespace UsagePeek
             if (!UiMotion.ShouldAnimate(this)) return;
             if (selectedSource == UsageSource.Antigravity && !agLedgerSelected)
             {
-                geminiGroupCard.ReplayEntrance(0);
-                claudeGptGroupCard.ReplayEntrance(60);
-                agActivity.ReplayReveal();
+                agHeroCard.Invalidate();
+                if (!agHeatmapSelected) agActivity.ReplayReveal();
             }
             else if (selectedSource == UsageSource.ClaudeCode && !ccLedgerSelected)
             {
-                ccPrimaryCard.ReplayEntrance(0);
-                ccSecondaryCard.ReplayEntrance(55);
-                ccActivity.ReplayReveal();
+                ccHeroCard.ReplayEntrance();
+                if (!ccHeatmapSelected) ccActivity.ReplayReveal();
+            }
+            else if (selectedSource == UsageSource.GeminiWeb)
+            {
+                gwPrimaryCard.ReplayEntrance();
+                gwSecondaryCard.ReplayEntrance();
+                gwActivity.ReplayReveal();
             }
         }
 
@@ -570,50 +840,128 @@ namespace UsagePeek
             if (!UiMotion.ShouldAnimate(this)) return;
             if (selectedSource == UsageSource.Antigravity && !agLedgerSelected)
             {
-                geminiGroupCard.ReplayEntrance(baseDelayMs);
-                claudeGptGroupCard.ReplayEntrance(baseDelayMs + 55);
+                agHeroCard.Invalidate();
             }
             else if (selectedSource == UsageSource.ClaudeCode && !ccLedgerSelected)
             {
-                ccPrimaryCard.ReplayEntrance(baseDelayMs);
-                ccSecondaryCard.ReplayEntrance(baseDelayMs + 55);
+                ccHeroCard.ReplayEntrance();
             }
+            else if (selectedSource == UsageSource.GeminiWeb)
+            {
+                gwPrimaryCard.ReplayEntrance();
+                gwSecondaryCard.ReplayEntrance();
+            }
+        }
+
+        private GlyphButtonControl CreateGwRangeTab(string text, string description, UsageChartPeriod period)
+        {
+            GlyphButtonControl tab = new GlyphButtonControl(text, false)
+            {
+                VisualStyle = GlyphButtonStyle.Segment,
+                ExternalSegmentThumb = true,
+                Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
+                AccessibleRole = AccessibleRole.PageTab,
+                AccessibleDescription = description
+            };
+            tab.Click += delegate { SelectGwChartPeriod(period); };
+            gwChartCard.Controls.Add(tab);
+            return tab;
+        }
+
+        public void SelectGwChartPeriod(UsageChartPeriod period)
+        {
+            UsageChartPeriod normalized = period == UsageChartPeriod.WeeklyQuota
+                ? UsageChartPeriod.WeeklyQuota : UsageChartPeriod.SessionQuota;
+            gwActivity.SetPeriod(normalized);
+            gwSessionRange.Selected = normalized == UsageChartPeriod.SessionQuota;
+            gwWeeklyRange.Selected = normalized == UsageChartPeriod.WeeklyQuota;
+            gwChartTitleLabel.Text = normalized == UsageChartPeriod.WeeklyQuota
+                ? "7 天额度 · 剩余" : "5 小时额度 · 剩余";
+            SyncGwRangeThumb(true);
+            gwChartCard.Invalidate();
+            LoadGeminiWebQuotaHistory();
+        }
+
+        private static void GetTopFourRangeLayout(int cardWidth, out int trackX, out int trackW, out int[] xs, out int[] ws)
+        {
+            ws = new[] { 48, 48, 42, 42 };
+            trackW = 48 + 48 + 42 + 42 + 4;
+            trackX = Math.Max(190, cardWidth - 16 - trackW);
+            xs = new int[4];
+            int cursor = trackX + 2;
+            for (int i = 0; i < 4; i++)
+            {
+                xs[i] = cursor;
+                cursor += ws[i];
+            }
+        }
+
+        private int GwChartLogicalWidth()
+        {
+            int w = UiDrawing.LogicalWidth(gwChartCard);
+            if (w < 60) w = UiDrawing.LogicalWidth(this);
+            return w < 60 ? 532 : w;
+        }
+
+        private void SyncGwRangeThumb(bool allowAnimate)
+        {
+            if (gwRangeChrome == null) return;
+            int w = GwChartLogicalWidth();
+            int trackW = 104;
+            int trackX = Math.Max(180, w - 16 - trackW);
+            bool weekly = gwActivity.Period == UsageChartPeriod.WeeklyQuota;
+            gwRangeChrome.SetTarget(weekly ? trackX + 52 : trackX + 2, 50f, allowAnimate);
+        }
+
+        private void PaintGwChartCardChrome(object sender, PaintEventArgs e)
+        {
+            GraphicsState state = e.Graphics.Save();
+            UiDrawing.BeginLogicalPaint(gwChartCard, e.Graphics);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            int w = UiDrawing.LogicalWidth(gwChartCard);
+            int trackW = 104;
+            int trackX = Math.Max(180, w - 16 - trackW);
+            gwRangeChrome.Paint(e.Graphics, new Rectangle(trackX, 11, trackW, 28), 14, 12);
+            e.Graphics.Restore(state);
         }
 
         private int CcChartLogicalWidth()
         {
             int w = UiDrawing.LogicalWidth(ccChartCard);
             if (w < 60) w = UiDrawing.LogicalWidth(this);
-            return w < 60 ? 420 : w;
+            return w < 60 ? 532 : w;
         }
 
         private void SyncCcRangeThumb(bool allowAnimate)
         {
             if (ccRangeChrome == null) return;
             int w = CcChartLogicalWidth();
-            int segInnerWidth = Math.Max(4, w - 28);
-            int segW = segInnerWidth / 4;
-            int idx = ccActivity.Period == UsageChartPeriod.LiveTps ? 0
-                : ccActivity.Period == UsageChartPeriod.Tokens ? 1
+            int trackX, trackW;
+            int[] xs, ws;
+            GetTopFourRangeLayout(w, out trackX, out trackW, out xs, out ws);
+            int idx = ccHeatmapSelected ? 0
+                : ccActivity.Period == UsageChartPeriod.LiveTps ? 1
                 : ccActivity.Period == UsageChartPeriod.SessionQuota ? 2 : 3;
-            int x = 14 + segW * idx;
-            int width = idx == 3 ? segInnerWidth - segW * 3 : segW;
-            ccRangeChrome.SetTarget(x, width, allowAnimate);
+            ccRangeChrome.SetTarget(xs[idx], ws[idx], allowAnimate);
         }
 
         private void SyncCcLiveStyleThumb(bool allowAnimate)
         {
             if (ccLiveStyleChrome == null) return;
             int w = CcChartLogicalWidth();
+            int trackX, trackW;
+            int[] xs, ws;
+            GetTopFourRangeLayout(w, out trackX, out trackW, out xs, out ws);
+            int styleTrackX = Math.Max(164, trackX - 8 - 142);
             int idx = ccActivity.LiveStyle == LiveChartStyle.Candlesticks ? 0
                 : ccActivity.LiveStyle == LiveChartStyle.Bars ? 1 : 2;
-            ccLiveStyleChrome.SetTarget(w - 14 - 144 + idx * 48, 48f, allowAnimate);
+            ccLiveStyleChrome.SetTarget(styleTrackX + 2 + idx * 46, 46f, allowAnimate);
         }
 
         private void UpdateCcChartHeader()
         {
-            bool isLive = ccActivity.Period == UsageChartPeriod.LiveTps;
-            ccChartTitleLabel.Text = ccActivity.Period == UsageChartPeriod.Tokens ? "近 7 天本机 Token"
+            bool isLive = !ccHeatmapSelected && ccActivity.Period == UsageChartPeriod.LiveTps;
+            ccChartTitleLabel.Text = ccHeatmapSelected ? "Token 活动"
                 : ccActivity.Period == UsageChartPeriod.SessionQuota ? "5 小时额度 · 剩余"
                 : ccActivity.Period == UsageChartPeriod.WeeklyQuota ? "7 天额度 · 剩余"
                 : "实时输出速度 · TPS";
@@ -627,12 +975,15 @@ namespace UsagePeek
             UiDrawing.BeginLogicalPaint(ccChartCard, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int w = UiDrawing.LogicalWidth(ccChartCard);
-            int h = UiDrawing.LogicalHeight(ccChartCard);
-            if (ccActivity.Period == UsageChartPeriod.LiveTps && w > 180)
+            int trackX, trackW;
+            int[] xs, ws;
+            GetTopFourRangeLayout(w, out trackX, out trackW, out xs, out ws);
+            ccRangeChrome.Paint(e.Graphics, new Rectangle(trackX, 11, trackW, 28), 14, 12);
+            if (!ccHeatmapSelected && ccActivity.Period == UsageChartPeriod.LiveTps && w > 240)
             {
-                ccLiveStyleChrome.Paint(e.Graphics, new Rectangle(w - 14 - 146, 10, 146, 26), 8, 6);
+                int styleTrackX = Math.Max(164, trackX - 8 - 142);
+                ccLiveStyleChrome.Paint(e.Graphics, new Rectangle(styleTrackX, 11, 142, 28), 14, 12);
             }
-            ccRangeChrome.Paint(e.Graphics, new Rectangle(12, h - 40, Math.Max(1, w - 24), 30), 9, 7);
             e.Graphics.Restore(state);
         }
 
@@ -640,47 +991,54 @@ namespace UsagePeek
         {
             int w = UiDrawing.LogicalWidth(agChartCard);
             if (w < 60) w = UiDrawing.LogicalWidth(this);
-            return w < 60 ? 420 : w;
+            return w < 60 ? 532 : w;
         }
 
         private void SyncAgRangeThumb(bool allowAnimate)
         {
             if (agRangeChrome == null) return;
             int w = AgChartLogicalWidth();
-            int segInnerWidth = Math.Max(4, w - 28);
-            int segW = segInnerWidth / 4;
-            int idx = agActivity.Period == UsageChartPeriod.LiveTps ? 0
-                : agActivity.Period == UsageChartPeriod.Tokens ? 1
+            int trackX, trackW;
+            int[] xs, ws;
+            GetTopFourRangeLayout(w, out trackX, out trackW, out xs, out ws);
+            int idx = agHeatmapSelected ? 0
+                : agActivity.Period == UsageChartPeriod.LiveTps ? 1
                 : agActivity.Period == UsageChartPeriod.SessionQuota ? 2 : 3;
-            int x = 14 + segW * idx;
-            int width = idx == 3 ? segInnerWidth - segW * 3 : segW;
-            agRangeChrome.SetTarget(x, width, allowAnimate);
+            agRangeChrome.SetTarget(xs[idx], ws[idx], allowAnimate);
         }
 
         private void SyncAgLiveStyleThumb(bool allowAnimate)
         {
             if (agLiveStyleChrome == null) return;
             int w = AgChartLogicalWidth();
+            int trackX, trackW;
+            int[] xs, ws;
+            GetTopFourRangeLayout(w, out trackX, out trackW, out xs, out ws);
+            int styleTrackX = Math.Max(164, trackX - 8 - 142);
             int idx = agActivity.LiveStyle == LiveChartStyle.Candlesticks ? 0
                 : agActivity.LiveStyle == LiveChartStyle.Bars ? 1 : 2;
-            agLiveStyleChrome.SetTarget(w - 14 - 144 + idx * 48, 48f, allowAnimate);
+            agLiveStyleChrome.SetTarget(styleTrackX + 2 + idx * 46, 46f, allowAnimate);
         }
 
         private void SyncAgGroupThumb(bool allowAnimate)
         {
             if (agGroupChrome == null) return;
             int w = AgChartLogicalWidth();
+            int trackX, trackW;
+            int[] xs, ws;
+            GetTopFourRangeLayout(w, out trackX, out trackW, out xs, out ws);
+            int grpTrackX = Math.Max(176, trackX - 8 - 108);
             bool gemini = selectedQuotaGroup == AntigravityQuotaGroup.Gemini;
-            agGroupChrome.SetTarget(gemini ? w - 14 - 102 : w - 14 - 44, gemini ? 58f : 44f, allowAnimate);
+            agGroupChrome.SetTarget(gemini ? grpTrackX + 2 : grpTrackX + 62, gemini ? 60f : 44f, allowAnimate);
         }
 
         private void UpdateAgChartHeader()
         {
-            bool isLive = agActivity.Period == UsageChartPeriod.LiveTps;
-            bool isQuota = agActivity.Period == UsageChartPeriod.SessionQuota ||
-                agActivity.Period == UsageChartPeriod.WeeklyQuota;
+            bool isLive = !agHeatmapSelected && agActivity.Period == UsageChartPeriod.LiveTps;
+            bool isQuota = !agHeatmapSelected && (agActivity.Period == UsageChartPeriod.SessionQuota ||
+                agActivity.Period == UsageChartPeriod.WeeklyQuota);
             string groupLabel = selectedQuotaGroup == AntigravityQuotaGroup.Gemini ? "Gemini" : "Claude / GPT";
-            agChartTitleLabel.Text = agActivity.Period == UsageChartPeriod.Tokens ? "近 7 天本机 Token"
+            agChartTitleLabel.Text = agHeatmapSelected ? "Token 活动"
                 : agActivity.Period == UsageChartPeriod.SessionQuota ? groupLabel + " · 5 小时剩余"
                 : agActivity.Period == UsageChartPeriod.WeeklyQuota ? groupLabel + " · 7 天剩余"
                 : "实时输出速度 · TPS";
@@ -697,29 +1055,32 @@ namespace UsagePeek
             UiDrawing.BeginLogicalPaint(agChartCard, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int w = UiDrawing.LogicalWidth(agChartCard);
-            int h = UiDrawing.LogicalHeight(agChartCard);
-            if (agActivity.Period == UsageChartPeriod.LiveTps && w > 180)
+            int trackX, trackW;
+            int[] xs, ws;
+            GetTopFourRangeLayout(w, out trackX, out trackW, out xs, out ws);
+            agRangeChrome.Paint(e.Graphics, new Rectangle(trackX, 11, trackW, 28), 14, 12);
+            if (!agHeatmapSelected && agActivity.Period == UsageChartPeriod.LiveTps && w > 240)
             {
-                agLiveStyleChrome.Paint(e.Graphics, new Rectangle(w - 14 - 146, 10, 146, 26), 8, 6);
+                int styleTrackX = Math.Max(164, trackX - 8 - 142);
+                agLiveStyleChrome.Paint(e.Graphics, new Rectangle(styleTrackX, 11, 142, 28), 14, 12);
             }
-            else if ((agActivity.Period == UsageChartPeriod.SessionQuota ||
-                agActivity.Period == UsageChartPeriod.WeeklyQuota) && w > 160)
+            else if (!agHeatmapSelected && (agActivity.Period == UsageChartPeriod.SessionQuota ||
+                agActivity.Period == UsageChartPeriod.WeeklyQuota) && w > 240)
             {
-                agGroupChrome.Paint(e.Graphics, new Rectangle(w - 14 - 104, 10, 104, 26), 8, 6);
+                int grpTrackX = Math.Max(176, trackX - 8 - 108);
+                agGroupChrome.Paint(e.Graphics, new Rectangle(grpTrackX, 11, 108, 28), 14, 12);
             }
-            agRangeChrome.Paint(e.Graphics, new Rectangle(12, h - 40, Math.Max(1, w - 24), 30), 9, 7);
             e.Graphics.Restore(state);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
         }
 
         private void PaintFooterRule(object sender, PaintEventArgs e)
         {
-            if (selectedSource != UsageSource.Antigravity && selectedSource != UsageSource.ClaudeCode) return;
-            GraphicsState state = e.Graphics.Save();
-            UiDrawing.BeginLogicalPaint(this, e.Graphics);
-            int width = UiDrawing.LogicalWidth(this);
-            using (Pen divider = new Pen(UiDrawing.WithAlpha(UiColors.Border, UiTheme.IsDark ? 110 : 145)))
-                e.Graphics.DrawLine(divider, 0, 452, width, 452);
-            e.Graphics.Restore(state);
+            // Clean floating glass footer matching Codex Bento
         }
 
         public void SetAntigravityPage(bool showLedger)
@@ -760,31 +1121,57 @@ namespace UsagePeek
             NotifyLiveChartVisibilityChanged();
         }
 
+        public void SetGeminiWebPage(bool showLedger)
+        {
+            if (gwLedgerSelected == showLedger) return;
+            gwLedgerSelected = showLedger;
+            if (selectedSource == UsageSource.GeminiWeb)
+            {
+                gwPage.Visible = !showLedger;
+                gwLedgerPage.Visible = showLedger;
+                if (!showLedger)
+                {
+                    LoadGeminiWebQuotaHistory();
+                    ReplayEntrance();
+                }
+            }
+            NotifyLiveChartVisibilityChanged();
+        }
+
         public void SetCurrencyState(CurrencyDisplayState state)
         {
             currentCurrency = state ?? new CurrencyDisplayState();
+            agAccountCard.SetCurrency(currentCurrency);
+            agCostCard.SetCurrency(currentCurrency);
+            ccAccountCard.SetCurrency(currentCurrency);
+            ccCostCard.SetCurrency(currentCurrency);
             agTotalsPanel.SetCurrency(currentCurrency);
             agDetailsPanel.SetCurrency(currentCurrency);
             ccTotalsPanel.SetCurrency(currentCurrency);
             ccDetailsPanel.SetCurrency(currentCurrency);
+            gwTotalsPanel.SetCurrency(currentCurrency);
+            gwDetailsPanel.SetCurrency(currentCurrency);
             string currencyText = currentCurrency.ShowCny && currentCurrency.UsdToCnyRate.HasValue
-                ? "¥ CNY  ·  " + currentCurrency.UsdToCnyRate.Value.ToString("0.00")
-                : "$ USD  ·  换算";
+                ? "CNY  ·  " + currentCurrency.UsdToCnyRate.Value.ToString("0.00")
+                : "USD  ·  换算";
             agCurrencyButton.Enabled = true;
             agCurrencyButton.DisplayText = currencyText;
             ccCurrencyButton.Enabled = true;
             ccCurrencyButton.DisplayText = currencyText;
-            UpdateClaudeCodeStatusBanner();
+            gwCurrencyButton.Enabled = true;
+            gwCurrencyButton.DisplayText = currencyText;
         }
 
         public void SetCurrencyLoading(bool loading)
         {
             agCurrencyButton.Enabled = !loading;
             ccCurrencyButton.Enabled = !loading;
+            gwCurrencyButton.Enabled = !loading;
             if (loading)
             {
                 agCurrencyButton.DisplayText = "正在读取汇率…";
                 ccCurrencyButton.DisplayText = "正在读取汇率…";
+                gwCurrencyButton.DisplayText = "正在读取汇率…";
             }
         }
 
@@ -866,92 +1253,171 @@ namespace UsagePeek
 
             bool isAntigravity = selectedSource == UsageSource.Antigravity;
             bool isClaudeCode = selectedSource == UsageSource.ClaudeCode;
+            bool isGeminiWeb = selectedSource == UsageSource.GeminiWeb;
             const int bentoGap = 10;
+            const int heroW = 352;
+            const int heroH = 180;
+            const int costH = 110;
+            const int chartTop = heroH + bentoGap + costH + bentoGap; // 310
+            const int chartH = 232;
+            const int footerY = 554;
             int half = (width - bentoGap) / 2;
 
             if (isAntigravity)
             {
-                SetBounds(agTrendPage, scale, new Rectangle(0, 0, width, 448));
-                SetBounds(agLedgerPage, scale, new Rectangle(0, 0, width, 448));
+                SetBounds(agTrendPage, scale, new Rectangle(0, 0, width, 544));
+                SetBounds(agLedgerPage, scale, new Rectangle(0, 0, width, 544));
 
-                const int groupHeight = 162;
-                SetBounds(geminiGroupCard, scale, new Rectangle(0, 0, half, groupHeight));
-                SetBounds(claudeGptGroupCard, scale, new Rectangle(half + bentoGap, 0, width - half - bentoGap, groupHeight));
+                SetBounds(agHeroCard, scale, new Rectangle(0, 0, Math.Min(heroW, width - 140), heroH));
+                int agAccX = Math.Min(heroW, width - 140) + bentoGap;
+                SetBounds(agAccountCard, scale, new Rectangle(agAccX, 0, Math.Max(100, width - agAccX), heroH));
+                SetBounds(agCostCard, scale, new Rectangle(0, heroH + bentoGap, width, costH));
 
-                const int chartTop = groupHeight + 8;
-                const int chartHeight = 238;
-                SetBounds(agChartCard, scale, new Rectangle(0, chartTop, width, chartHeight));
-                SetBounds(agChartTitleLabel, scale, new Rectangle(14, 10, 218, 24));
-                SetBounds(agActivity, scale, new Rectangle(14, 36, Math.Max(1, width - 28), 160));
+                LayoutAntigravityChartAndBanner(scale, width);
 
-                int segY = chartHeight - 39;
-                int segInnerWidth = Math.Max(4, width - 28);
-                int segW = segInnerWidth / 4;
-                SetBounds(agTpsRange, scale, new Rectangle(14, segY, segW, 28));
-                SetBounds(agTokenRange, scale, new Rectangle(14 + segW, segY, segW, 28));
-                SetBounds(agSessionRange, scale, new Rectangle(14 + segW * 2, segY, segW, 28));
-                SetBounds(agWeeklyRange, scale, new Rectangle(14 + segW * 3, segY, segInnerWidth - segW * 3, 28));
+                int trackX, trackW;
+                int[] xs, ws;
+                GetTopFourRangeLayout(width, out trackX, out trackW, out xs, out ws);
+                SetBounds(agHeatmapRange, scale, new Rectangle(xs[0], 12, ws[0], 26));
+                SetBounds(agTpsRange, scale, new Rectangle(xs[1], 12, ws[1], 26));
+                SetBounds(agSessionRange, scale, new Rectangle(xs[2], 12, ws[2], 26));
+                SetBounds(agWeeklyRange, scale, new Rectangle(xs[3], 12, ws[3], 26));
 
+                int styleTrackX = Math.Max(164, trackX - 8 - 142);
                 for (int index = 0; index < agLiveStyleTabs.Length; index++)
-                    SetBounds(agLiveStyleTabs[index], scale, new Rectangle(width - 14 - 144 + index * 48, 11, 48, 24));
-                SetBounds(agGroupTabs[0], scale, new Rectangle(width - 14 - 102, 11, 58, 24));
-                SetBounds(agGroupTabs[1], scale, new Rectangle(width - 14 - 44, 11, 44, 24));
-
-                SetBounds(agStatusBanner, scale, new Rectangle(0, 415, width, 32));
+                    SetBounds(agLiveStyleTabs[index], scale, new Rectangle(styleTrackX + 2 + index * 46, 12, 46, 26));
+                int grpTrackX = Math.Max(176, trackX - 8 - 108);
+                SetBounds(agGroupTabs[0], scale, new Rectangle(grpTrackX + 2, 12, 60, 26));
+                SetBounds(agGroupTabs[1], scale, new Rectangle(grpTrackX + 62, 12, 44, 26));
 
                 SetBounds(agTotalsPanel, scale, new Rectangle(0, 0, width, 98));
-                SetBounds(agDetailsPanel, scale, new Rectangle(0, 108, width, 336));
-                SetBounds(agCurrencyButton, scale, new Rectangle(width - 142, 12, 126, 30));
+                SetBounds(agDetailsPanel, scale, new Rectangle(0, 108, width, 426));
+                SetBounds(agCurrencyButton, scale, new Rectangle(width - 148, 12, 132, 32));
 
-                SetBounds(antigravitySyncLabel, scale, new Rectangle(2, 457, width - 4, 21));
-                SetBounds(antigravityStatusButton, scale, new Rectangle(0, 483, 86, 34));
-                SetBounds(antigravityUsageButton, scale, new Rectangle(92, 483, 86, 34));
-                SetBounds(antigravityModelButton, scale, new Rectangle(184, 483, 82, 34));
-                SetBounds(refresh, scale, new Rectangle(width - 88, 483, 88, 34));
+                SetBounds(antigravitySyncLabel, scale, new Rectangle(2, footerY, 144, 30));
+                SetBounds(antigravityStatusButton, scale, new Rectangle(150, footerY, 88, 30));
+                SetBounds(antigravityUsageButton, scale, new Rectangle(244, footerY, 88, 30));
+                SetBounds(antigravityModelButton, scale, new Rectangle(338, footerY, 84, 30));
+                SetBounds(refresh, scale, new Rectangle(width - 78, footerY - 2, 34, 34));
                 SyncAgRangeThumb(false);
                 SyncAgLiveStyleThumb(false);
                 SyncAgGroupThumb(false);
             }
             else if (isClaudeCode)
             {
-                SetBounds(ccTrendPage, scale, new Rectangle(0, 0, width, 448));
-                SetBounds(ccLedgerPage, scale, new Rectangle(0, 0, width, 448));
+                SetBounds(ccTrendPage, scale, new Rectangle(0, 0, width, 544));
+                SetBounds(ccLedgerPage, scale, new Rectangle(0, 0, width, 544));
 
-                SetBounds(ccPrimaryCard, scale, new Rectangle(0, 0, half, UsageCardControl.RowHeight));
-                SetBounds(ccSecondaryCard, scale, new Rectangle(half + bentoGap, 0, width - half - bentoGap, UsageCardControl.RowHeight));
+                SetBounds(ccHeroCard, scale, new Rectangle(0, 0, Math.Min(heroW, width - 140), heroH));
+                int ccAccX = Math.Min(heroW, width - 140) + bentoGap;
+                SetBounds(ccAccountCard, scale, new Rectangle(ccAccX, 0, Math.Max(100, width - ccAccX), heroH));
+                SetBounds(ccCostCard, scale, new Rectangle(0, heroH + bentoGap, width, costH));
 
-                const int chartTop = 132;
-                const int chartHeight = 276;
-                SetBounds(ccChartCard, scale, new Rectangle(0, chartTop, width, chartHeight));
-                SetBounds(ccChartTitleLabel, scale, new Rectangle(14, 11, 218, 24));
-                SetBounds(ccActivity, scale, new Rectangle(14, 38, Math.Max(1, width - 28), 194));
+                SetBounds(ccChartCard, scale, new Rectangle(0, chartTop, width, chartH));
+                SetBounds(ccChartTitleLabel, scale, new Rectangle(16, 12, 166, 26));
+                SetBounds(ccHeatmap, scale, new Rectangle(16, 46, Math.Max(1, width - 32), chartH - 56));
+                SetBounds(ccActivity, scale, new Rectangle(16, 44, Math.Max(1, width - 32), chartH - 50));
 
-                int segY = chartHeight - 39;
-                int segInnerWidth = Math.Max(4, width - 28);
-                int segW = segInnerWidth / 4;
-                SetBounds(ccTpsRange, scale, new Rectangle(14, segY, segW, 28));
-                SetBounds(ccTokenRange, scale, new Rectangle(14 + segW, segY, segW, 28));
-                SetBounds(ccSessionRange, scale, new Rectangle(14 + segW * 2, segY, segW, 28));
-                SetBounds(ccWeeklyRange, scale, new Rectangle(14 + segW * 3, segY, segInnerWidth - segW * 3, 28));
+                int trackX, trackW;
+                int[] xs, ws;
+                GetTopFourRangeLayout(width, out trackX, out trackW, out xs, out ws);
+                SetBounds(ccHeatmapRange, scale, new Rectangle(xs[0], 12, ws[0], 26));
+                SetBounds(ccTpsRange, scale, new Rectangle(xs[1], 12, ws[1], 26));
+                SetBounds(ccSessionRange, scale, new Rectangle(xs[2], 12, ws[2], 26));
+                SetBounds(ccWeeklyRange, scale, new Rectangle(xs[3], 12, ws[3], 26));
 
+                int styleTrackX = Math.Max(164, trackX - 8 - 142);
                 for (int index = 0; index < ccLiveStyleTabs.Length; index++)
-                    SetBounds(ccLiveStyleTabs[index], scale, new Rectangle(width - 14 - 144 + index * 48, 11, 48, 24));
-
-                SetBounds(ccStatusBanner, scale, new Rectangle(0, 415, width, 32));
+                    SetBounds(ccLiveStyleTabs[index], scale, new Rectangle(styleTrackX + 2 + index * 46, 12, 46, 26));
 
                 SetBounds(ccTotalsPanel, scale, new Rectangle(0, 0, width, 98));
-                SetBounds(ccDetailsPanel, scale, new Rectangle(0, 108, width, 336));
-                SetBounds(ccCurrencyButton, scale, new Rectangle(width - 142, 12, 126, 30));
+                SetBounds(ccDetailsPanel, scale, new Rectangle(0, 108, width, 426));
+                SetBounds(ccCurrencyButton, scale, new Rectangle(width - 148, 12, 132, 32));
 
-                SetBounds(antigravitySyncLabel, scale, new Rectangle(2, 457, width - 4, 21));
-                SetBounds(antigravityModelButton, scale, new Rectangle(0, 483, 84, 34));
-                SetBounds(copySetupButton, scale, new Rectangle(92, 483, 114, 34));
-                SetBounds(refresh, scale, new Rectangle(width - 88, 483, 88, 34));
+                SetBounds(antigravitySyncLabel, scale, new Rectangle(2, footerY, 212, 30));
+                SetBounds(antigravityModelButton, scale, new Rectangle(220, footerY, 84, 30));
+                SetBounds(copySetupButton, scale, new Rectangle(310, footerY - 1, 114, 32));
+                SetBounds(refresh, scale, new Rectangle(width - 78, footerY - 2, 34, 34));
                 SyncCcRangeThumb(false);
                 SyncCcLiveStyleThumb(false);
             }
+            else if (isGeminiWeb)
+            {
+                SetBounds(gwPage, scale, new Rectangle(0, 0, width, 544));
+                SetBounds(gwLedgerPage, scale, new Rectangle(0, 0, width, 544));
 
-            SetBounds(pendingCard, scale, new Rectangle(0, 0, width, 100));
+                const int gwCardH = 172;
+                SetBounds(gwPrimaryCard, scale, new Rectangle(0, 0, half, gwCardH));
+                SetBounds(gwSecondaryCard, scale, new Rectangle(half + bentoGap, 0, width - half - bentoGap, gwCardH));
+
+                const int gwChartTop = gwCardH + bentoGap; // 182
+                const int gwChartH = 318;
+                SetBounds(gwChartCard, scale, new Rectangle(0, gwChartTop, width, gwChartH));
+                SetBounds(gwChartTitleLabel, scale, new Rectangle(16, 12, 220, 26));
+                SetBounds(gwActivity, scale, new Rectangle(16, 44, Math.Max(1, width - 32), gwChartH - 52));
+
+                int gwTrackW = 104;
+                int gwTrackX = Math.Max(180, width - 16 - gwTrackW);
+                SetBounds(gwSessionRange, scale, new Rectangle(gwTrackX + 2, 12, 50, 26));
+                SetBounds(gwWeeklyRange, scale, new Rectangle(gwTrackX + 52, 12, 50, 26));
+
+                SetBounds(gwStatusBanner, scale, new Rectangle(0, gwChartTop + gwChartH + 10, width, 32));
+
+                SetBounds(gwLedgerEmptyCard, scale, new Rectangle(0, 0, width, 114));
+                SetBounds(gwTotalsPanel, scale, new Rectangle(0, 0, width, 98));
+                SetBounds(gwDetailsPanel, scale, new Rectangle(0, 108, width, 426));
+                SetBounds(gwCurrencyButton, scale, new Rectangle(width - 148, 12, 132, 32));
+
+                SetBounds(antigravitySyncLabel, scale, new Rectangle(2, footerY, 336, 30));
+                SetBounds(geminiWebUsageButton, scale, new Rectangle(346, footerY, 96, 30));
+                SetBounds(refresh, scale, new Rectangle(width - 78, footerY - 2, 34, 34));
+                SyncGwRangeThumb(false);
+            }
+
+            SetBounds(pendingCard, scale, new Rectangle(0, 0, width, 122));
+        }
+
+        private void LayoutAntigravityChartAndBanner(float scale, int width)
+        {
+            const int chartTop = 310;
+            bool showBanner = agStatusBanner != null && agStatusBanner.Visible;
+            int agChartH = showBanner ? 190 : 232;
+            SetBounds(agChartCard, scale, new Rectangle(0, chartTop, width, agChartH));
+            SetBounds(agChartTitleLabel, scale, new Rectangle(16, 12, 166, 26));
+            SetBounds(agHeatmap, scale, new Rectangle(16, 46, Math.Max(1, width - 32), agChartH - 56));
+            SetBounds(agActivity, scale, new Rectangle(16, 44, Math.Max(1, width - 32), agChartH - 50));
+            if (agStatusBanner != null)
+                SetBounds(agStatusBanner, scale, new Rectangle(0, chartTop + agChartH + 10, width, 32));
+        }
+
+        private static bool NeedsAntigravitySyncBanner(SourceQuotaSnapshot quota, DateTime nowUtc)
+        {
+            if (quota == null || quota.Windows == null || quota.Windows.Count == 0) return true;
+            bool hasAnyPercent = false;
+            for (int index = 0; index < quota.Windows.Count; index++)
+            {
+                SourceQuotaWindow window = quota.Windows[index];
+                if (window == null) continue;
+                if (window.RemainingPercent.HasValue) hasAnyPercent = true;
+                if (window.ResetsAtUtc.HasValue && window.ResetsAtUtc.Value <= nowUtc) return true;
+            }
+            return !hasAnyPercent;
+        }
+
+        private void UpdateAntigravityStatusBanner()
+        {
+            if (agStatusBanner == null) return;
+            bool show = NeedsAntigravitySyncBanner(lastAntigravityQuota, DateTime.UtcNow);
+            if (show)
+                agStatusBanner.SetCustom("待同步", AntigravitySyncHint, UiColors.Warning);
+            if (agStatusBanner.Visible != show)
+            {
+                agStatusBanner.Visible = show;
+                DpiAwareForm form = FindForm() as DpiAwareForm;
+                float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+                int width = Math.Max(320, UiDrawing.LogicalWidth(this));
+                LayoutAntigravityChartAndBanner(scale, width);
+            }
         }
 
         private static void SetBounds(Control control, float scale, Rectangle logical)
@@ -969,6 +1435,7 @@ namespace UsagePeek
             selectedSource = selected;
             antigravityPreviewPinned = false;
             claudeCodePreviewPinned = false;
+            geminiWebPreviewPinned = false;
             quotaTimer.Stop();
             countdownTimer.Stop();
             CancelPendingRequests();
@@ -982,13 +1449,17 @@ namespace UsagePeek
             bool connectedSource = selected != UsageSource.UstcDeepSeek;
             bool isAntigravity = selected == UsageSource.Antigravity;
             bool isClaudeCode = selected == UsageSource.ClaudeCode;
+            bool isGeminiWeb = selected == UsageSource.GeminiWeb;
             agTrendPage.Visible = isAntigravity && !agLedgerSelected;
             agLedgerPage.Visible = isAntigravity && agLedgerSelected;
             ccTrendPage.Visible = isClaudeCode && !ccLedgerSelected;
             ccLedgerPage.Visible = isClaudeCode && ccLedgerSelected;
-            antigravitySyncLabel.Visible = isAntigravity || isClaudeCode;
+            gwPage.Visible = isGeminiWeb && !gwLedgerSelected;
+            gwLedgerPage.Visible = isGeminiWeb && gwLedgerSelected;
+            antigravitySyncLabel.Visible = isGeminiWeb || isAntigravity || isClaudeCode;
             antigravityStatusButton.Visible = isAntigravity;
             antigravityUsageButton.Visible = isAntigravity;
+            geminiWebUsageButton.Visible = isGeminiWeb;
             antigravityModelButton.Visible = isAntigravity || isClaudeCode;
             copySetupButton.Visible = isClaudeCode;
             refresh.Visible = connectedSource;
@@ -996,35 +1467,46 @@ namespace UsagePeek
 
             if (connectedSource)
             {
-                source = isAntigravity ? AdditionalUsageSource.Antigravity : AdditionalUsageSource.ClaudeCode;
-                if (isAntigravity)
+                if (isGeminiWeb)
                 {
-                    antigravityQuotaRendered = false;
-                    if (lastAntigravityQuota == null)
-                    {
-                        SourceQuotaSnapshot cached = SourceQuotaStatusLine.Load(AdditionalUsageSource.Antigravity);
-                        ApplyAntigravityQuota(cached);
-                    }
-                    else
-                    {
-                        ApplyAntigravityQuota(lastAntigravityQuota);
-                    }
-                    ShowTotals(previousTotals[(int)source]);
-                    agDetailsPanel.SetAntigravityCredits(lastAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
+                    UsageSnapshot cached = LoadGeminiWebQuota();
+                    if (cached != null) ApplyGeminiWebQuota(cached);
+                    else if (lastGeminiWebQuota != null) ApplyGeminiWebQuota(lastGeminiWebQuota);
+                    else ApplyGeminiWebQuota(null);
+                    geminiWebHistoryDirty = true;
                 }
-                else if (isClaudeCode)
+                else
                 {
-                    claudeCodeQuotaRendered = false;
-                    if (lastClaudeCodeQuota == null)
+                    source = isAntigravity ? AdditionalUsageSource.Antigravity : AdditionalUsageSource.ClaudeCode;
+                    if (isAntigravity)
                     {
-                        SourceQuotaSnapshot cached = SourceQuotaStatusLine.Load(AdditionalUsageSource.ClaudeCode);
-                        ApplyClaudeCodeQuota(cached);
+                        antigravityQuotaRendered = false;
+                        if (lastAntigravityQuota == null)
+                        {
+                            SourceQuotaSnapshot cached = SourceQuotaStatusLine.Load(AdditionalUsageSource.Antigravity);
+                            ApplyAntigravityQuota(cached);
+                        }
+                        else
+                        {
+                            ApplyAntigravityQuota(lastAntigravityQuota);
+                        }
+                        ShowTotals(previousTotals[(int)source]);
+                        agDetailsPanel.SetAntigravityCredits(lastAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
                     }
-                    else
+                    else if (isClaudeCode)
                     {
-                        ApplyClaudeCodeQuota(lastClaudeCodeQuota);
+                        claudeCodeQuotaRendered = false;
+                        if (lastClaudeCodeQuota == null)
+                        {
+                            SourceQuotaSnapshot cached = SourceQuotaStatusLine.Load(AdditionalUsageSource.ClaudeCode);
+                            ApplyClaudeCodeQuota(cached);
+                        }
+                        else
+                        {
+                            ApplyClaudeCodeQuota(lastClaudeCodeQuota);
+                        }
+                        ShowTotals(previousTotals[(int)source]);
                     }
-                    ShowTotals(previousTotals[(int)source]);
                 }
             }
 
@@ -1098,6 +1580,180 @@ namespace UsagePeek
                 ccActivity.SetQuotaHistory(quotaHistorySamples, quotaHistoryUntilUtc ?? DateTime.UtcNow);
         }
 
+        internal void ConfigureGeminiWebForTesting(
+            Func<UsageSnapshot> loadOverride,
+            Func<CancellationToken, Task<UsageSnapshot>> refreshOverride,
+            Func<DateTime, DateTime, List<QuotaHistorySample>> historyOverride)
+        {
+            geminiWebLoadOverride = loadOverride;
+            geminiWebRefreshOverride = refreshOverride;
+            geminiWebHistoryOverride = historyOverride;
+        }
+
+        internal void SetGeminiWebPreviewForTesting(
+            UsageSnapshot quota,
+            IList<QuotaHistorySample> quotaHistorySamples = null,
+            DateTime? quotaHistoryUntilUtc = null,
+            Func<CancellationToken, Task<UsageSnapshot>> refreshOverride = null,
+            Func<UsageSnapshot> loadOverride = null,
+            Func<DateTime, DateTime, List<QuotaHistorySample>> historyOverride = null)
+        {
+            geminiWebPreviewPinned = true;
+            geminiWebHistoryGeneration++;
+            geminiWebLoadOverride = loadOverride;
+            geminiWebRefreshOverride = refreshOverride;
+            geminiWebHistoryOverride = historyOverride;
+            quotaTimer.Stop();
+            CancelPendingRequests();
+            geminiWebQuotaLoading = false;
+            ApplyGeminiWebQuota(quota);
+            if (quotaHistorySamples != null)
+                gwActivity.SetQuotaHistory(quotaHistorySamples, quotaHistoryUntilUtc ?? DateTime.UtcNow);
+        }
+
+        internal Task TriggerRefreshForTestingAsync()
+        {
+            return RefreshAllAsync();
+        }
+
+        public async Task RefreshAllModelsAsync()
+        {
+            if (IsDisposed || Disposing) return;
+            int generation = ++refreshGeneration;
+            RunOnUi(delegate
+            {
+                if (!IsDisposed && !Disposing && refresh != null && !refresh.IsDisposed)
+                {
+                    refresh.Enabled = false;
+                    refresh.DisplayText = "同步中…";
+                    refresh.Text = "同步中…";
+                }
+            });
+            try
+            {
+                List<Task> jobs = new List<Task>();
+                if (!geminiWebPreviewPinned)
+                {
+                    jobs.Add(RefreshGeminiWebBackgroundAsync());
+                }
+                if (!antigravityPreviewPinned)
+                {
+                    jobs.Add(RefreshAntigravityBackgroundAsync());
+                    jobs.Add(RefreshAntigravityCreditsAsync());
+                }
+                if (!claudeCodePreviewPinned)
+                {
+                    jobs.Add(RefreshClaudeCodeBackgroundAsync());
+                }
+                if (jobs.Count > 0) await Task.WhenAll(jobs.ToArray());
+            }
+            catch { }
+            finally
+            {
+                RunOnUi(delegate
+                {
+                    if (generation == refreshGeneration && !IsDisposed && !Disposing &&
+                        refresh != null && !refresh.IsDisposed && !refresh.Disposing)
+                    {
+                        refresh.DisplayText = "↻  刷新";
+                        refresh.Text = "↻  刷新";
+                        refresh.Enabled = true;
+                    }
+                });
+            }
+        }
+
+        private async Task RefreshGeminiWebBackgroundAsync()
+        {
+            try
+            {
+                using (CancellationTokenSource cts = new CancellationTokenSource())
+                {
+                    UsageSnapshot fresh = await RefreshGeminiWebAsync(cts.Token);
+                    if (fresh != null && !IsDisposed && !Disposing && !geminiWebPreviewPinned)
+                    {
+                        RunOnUi(delegate
+                        {
+                            if (IsDisposed || Disposing || geminiWebPreviewPinned) return;
+                            if (lastGeminiWebQuota != null && fresh.FetchedAtUtc < lastGeminiWebQuota.FetchedAtUtc) return;
+                            ApplyGeminiWebQuota(fresh);
+                            geminiWebHistoryDirty = true;
+                            if (Visible && selectedSource == UsageSource.GeminiWeb) LoadGeminiWebQuotaHistory();
+                        });
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private async Task RefreshAntigravityBackgroundAsync()
+        {
+            try
+            {
+                using (CancellationTokenSource cts = new CancellationTokenSource())
+                {
+                    SourceQuotaSnapshot fresh = await SourceQuotaStatusLine.RefreshAntigravityAsync(cts.Token);
+                    SourceQuotaSnapshot resolved = fresh ?? SourceQuotaStatusLine.Load(AdditionalUsageSource.Antigravity);
+                    AdditionalUsageTotals totals = await Task.Run(delegate
+                    {
+                        return AdditionalUsageReader.Read(AdditionalUsageSource.Antigravity, cts.Token);
+                    });
+                    if (IsDisposed || Disposing || antigravityPreviewPinned) return;
+                    RunOnUi(delegate
+                    {
+                        if (IsDisposed || Disposing || antigravityPreviewPinned) return;
+                        if (totals != null)
+                        {
+                            previousTotals[(int)AdditionalUsageSource.Antigravity] = totals;
+                            lastAntigravityLedgerAtUtc = DateTime.UtcNow;
+                        }
+                        if (resolved != null)
+                        {
+                            ApplyAntigravityQuota(resolved);
+                            antigravityHistoryDirty = true;
+                            if (Visible && selectedSource == UsageSource.Antigravity) LoadAntigravityQuotaHistory();
+                        }
+                        if (selectedSource == UsageSource.Antigravity && totals != null) ShowTotals(totals);
+                    });
+                }
+            }
+            catch { }
+        }
+
+        private async Task RefreshClaudeCodeBackgroundAsync()
+        {
+            try
+            {
+                using (CancellationTokenSource cts = new CancellationTokenSource())
+                {
+                    SourceQuotaSnapshot fresh = null;
+                    AdditionalUsageTotals totals = await Task.Run(delegate
+                    {
+                        fresh = SourceQuotaStatusLine.Load(AdditionalUsageSource.ClaudeCode);
+                        return AdditionalUsageReader.Read(AdditionalUsageSource.ClaudeCode, cts.Token);
+                    });
+                    if (IsDisposed || Disposing || claudeCodePreviewPinned) return;
+                    RunOnUi(delegate
+                    {
+                        if (IsDisposed || Disposing || claudeCodePreviewPinned) return;
+                        if (totals != null)
+                        {
+                            previousTotals[(int)AdditionalUsageSource.ClaudeCode] = totals;
+                            lastClaudeCodeLedgerAtUtc = DateTime.UtcNow;
+                        }
+                        if (fresh != null)
+                        {
+                            ApplyClaudeCodeQuota(fresh);
+                            claudeCodeHistoryDirty = true;
+                            if (Visible && selectedSource == UsageSource.ClaudeCode) LoadClaudeCodeQuotaHistory();
+                        }
+                        if (selectedSource == UsageSource.ClaudeCode && totals != null) ShowTotals(totals);
+                    });
+                }
+            }
+            catch { }
+        }
+
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
@@ -1146,15 +1802,19 @@ namespace UsagePeek
             // Only signal cancellation here; each async request owns and disposes its own CTS in finally.
             if (deferredReadTimer != null) deferredReadTimer.Stop();
             refreshGeneration++;
+            geminiWebHistoryGeneration++;
             CancelSilently(pending);
             pending = null;
             CancelSilently(antigravityQuotaPending);
             antigravityQuotaPending = null;
             CancelSilently(antigravityCreditsPending);
             antigravityCreditsPending = null;
+            CancelSilently(geminiWebQuotaPending);
+            geminiWebQuotaPending = null;
             antigravityQuotaLoading = false;
             antigravityCreditsLoading = false;
             claudeCodeTotalsLoading = false;
+            geminiWebQuotaLoading = false;
             if (!IsDisposed && !Disposing && !InvokeRequired &&
                 refresh != null && !refresh.IsDisposed && !refresh.Disposing)
             {
@@ -1165,6 +1825,20 @@ namespace UsagePeek
 
         private async void ReadSelectedSource()
         {
+            if (selectedSource == UsageSource.GeminiWeb)
+            {
+                quotaTimer.Start();
+                countdownTimer.Start();
+                UsageSnapshot cached = LoadGeminiWebQuota();
+                if (cached != null && (lastGeminiWebQuota == null || cached.FetchedAtUtc > lastGeminiWebQuota.FetchedAtUtc))
+                    ApplyGeminiWebQuota(cached);
+                else if (lastGeminiWebQuota == null)
+                    ApplyGeminiWebQuota(null);
+                geminiWebHistoryDirty = true;
+                LoadGeminiWebQuotaHistory();
+                await RefreshAllAsync();
+                return;
+            }
             UpdateQuota(true);
             quotaTimer.Start();
             countdownTimer.Start();
@@ -1185,6 +1859,34 @@ namespace UsagePeek
 
         private async Task RefreshAllAsync()
         {
+            if (selectedSource == UsageSource.GeminiWeb)
+            {
+                geminiWebPreviewPinned = false;
+                int generation = ++refreshGeneration;
+                refresh.Enabled = false;
+                refresh.Text = "同步中…";
+                try
+                {
+                    UsageSnapshot cached = LoadGeminiWebQuota();
+                    if (cached != null && (lastGeminiWebQuota == null || cached.FetchedAtUtc > lastGeminiWebQuota.FetchedAtUtc))
+                        ApplyGeminiWebQuota(cached);
+                    await RefreshGeminiWebQuotaAsync();
+                }
+                finally
+                {
+                    RunOnUi(delegate
+                    {
+                        if (generation == refreshGeneration && !IsDisposed && !Disposing &&
+                            refresh != null && !refresh.IsDisposed && !refresh.Disposing)
+                        {
+                            refresh.Text = "↻  刷新";
+                            refresh.Enabled = true;
+                        }
+                    });
+                }
+                return;
+            }
+
             if (selectedSource == UsageSource.Antigravity)
             {
                 antigravityPreviewPinned = false;
@@ -1308,6 +2010,8 @@ namespace UsagePeek
             antigravityCreditsPending = request;
             antigravityCreditsLoading = true;
             agDetailsPanel.SetAntigravityCredits(lastAntigravityCredits, true, lastAntigravityLedgerAtUtc);
+            agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
+                lastAntigravityCredits, true, selectedQuotaGroup);
             try
             {
                 AntigravityCreditsSnapshot credits = await SourceQuotaStatusLine.RefreshAntigravityCreditsAsync(token);
@@ -1326,7 +2030,11 @@ namespace UsagePeek
                     RunOnUi(delegate
                     {
                         if (reqGen == refreshGeneration && !IsDisposed && !Disposing)
+                        {
                             agDetailsPanel.SetAntigravityCredits(lastAntigravityCredits, false, lastAntigravityLedgerAtUtc);
+                            agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
+                                lastAntigravityCredits, false, selectedQuotaGroup);
+                        }
                     });
                 }
                 request.Dispose();
@@ -1386,6 +2094,177 @@ namespace UsagePeek
             finally { claudeCodeHistoryLoading = false; }
             if (claudeCodeHistoryDirty)
                 RunOnUi(delegate { if (!IsDisposed && !Disposing && claudeCodeHistoryDirty) LoadClaudeCodeQuotaHistory(); });
+        }
+
+        private UsageSnapshot LoadGeminiWebQuota()
+        {
+            return geminiWebLoadOverride != null ? geminiWebLoadOverride() : GeminiWebQuota.Default.Load();
+        }
+
+        private Task<UsageSnapshot> RefreshGeminiWebAsync(CancellationToken token)
+        {
+            return geminiWebRefreshOverride != null
+                ? geminiWebRefreshOverride(token)
+                : GeminiWebQuota.Default.RefreshAsync(token);
+        }
+
+        private List<QuotaHistorySample> ReadGeminiWebHistory(DateTime fromUtc, DateTime untilUtc)
+        {
+            return geminiWebHistoryOverride != null
+                ? geminiWebHistoryOverride(fromUtc, untilUtc)
+                : GeminiWebQuota.Default.ReadHistory(fromUtc, untilUtc);
+        }
+
+        private async Task RefreshGeminiWebQuotaAsync()
+        {
+            CancelSilently(geminiWebQuotaPending);
+            CancellationTokenSource request = new CancellationTokenSource();
+            CancellationToken token = request.Token;
+            int reqGen = refreshGeneration;
+            geminiWebQuotaPending = request;
+            geminiWebQuotaLoading = true;
+            UpdateGeminiWebSyncStatus();
+            try
+            {
+                UsageSnapshot fresh = await RefreshGeminiWebAsync(token);
+                if (geminiWebQuotaPending != request || token.IsCancellationRequested ||
+                    IsDisposed || Disposing || selectedSource != UsageSource.GeminiWeb)
+                    return;
+                if (fresh != null)
+                {
+                    RunOnUi(delegate
+                    {
+                        if (reqGen != refreshGeneration || IsDisposed || Disposing ||
+                            selectedSource != UsageSource.GeminiWeb)
+                            return;
+                        if (lastGeminiWebQuota != null && fresh.FetchedAtUtc < lastGeminiWebQuota.FetchedAtUtc)
+                            return;
+                        ApplyGeminiWebQuota(fresh);
+                        geminiWebHistoryDirty = true;
+                        LoadGeminiWebQuotaHistory();
+                    });
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (geminiWebQuotaPending == request)
+                {
+                    geminiWebQuotaPending = null;
+                    geminiWebQuotaLoading = false;
+                    RunOnUi(delegate
+                    {
+                        if (reqGen == refreshGeneration && !IsDisposed && !Disposing &&
+                            selectedSource == UsageSource.GeminiWeb)
+                            UpdateGeminiWebSyncStatus();
+                    });
+                }
+                request.Dispose();
+            }
+        }
+
+        private async void LoadGeminiWebQuotaHistory()
+        {
+            if (geminiWebPreviewPinned || geminiWebHistoryLoading || !geminiWebHistoryDirty ||
+                selectedSource != UsageSource.GeminiWeb)
+                return;
+            geminiWebHistoryLoading = true;
+            geminiWebHistoryDirty = false;
+            int histGen = ++geminiWebHistoryGeneration;
+            gwActivity.SetQuotaLoading();
+            try
+            {
+                DateTime untilUtc = DateTime.UtcNow;
+                List<QuotaHistorySample> samples = await Task.Run(delegate
+                {
+                    return ReadGeminiWebHistory(untilUtc.AddDays(-7).AddMinutes(-15), untilUtc.AddTicks(1));
+                });
+                RunOnUi(delegate
+                {
+                    if (!geminiWebPreviewPinned && histGen == geminiWebHistoryGeneration &&
+                        !IsDisposed && !Disposing && selectedSource == UsageSource.GeminiWeb)
+                        gwActivity.SetQuotaHistory(samples, untilUtc);
+                });
+            }
+            finally { geminiWebHistoryLoading = false; }
+            if (geminiWebHistoryDirty && !geminiWebPreviewPinned)
+                RunOnUi(delegate { if (!IsDisposed && !Disposing && geminiWebHistoryDirty && !geminiWebPreviewPinned) LoadGeminiWebQuotaHistory(); });
+        }
+
+        private void ApplyGeminiWebQuota(UsageSnapshot snapshot)
+        {
+            lastGeminiWebQuota = snapshot;
+            UsageWindowSnapshot primary = snapshot == null ? null : snapshot.Primary;
+            UsageWindowSnapshot secondary = snapshot == null ? null : snapshot.Secondary;
+            if (primary != null && string.IsNullOrEmpty(primary.Key)) primary.Key = "primary";
+            if (secondary != null && string.IsNullOrEmpty(secondary.Key)) secondary.Key = "secondary";
+            gwPrimaryCard.SetWindow(primary);
+            gwSecondaryCard.SetWindow(secondary);
+            gwActivity.SetSnapshot(snapshot);
+            gwTotalsPanel.SetSnapshot(snapshot);
+            gwDetailsPanel.SetSnapshot(snapshot);
+            bool hasLocalStats = snapshot != null && snapshot.LocalTokenUsage != null;
+            gwLedgerEmptyCard.Visible = !hasLocalStats;
+            gwTotalsPanel.Visible = hasLocalStats;
+            gwDetailsPanel.Visible = hasLocalStats;
+            UpdateGeminiWebStatusBanner();
+            if (selectedSource == UsageSource.GeminiWeb) UpdateGeminiWebSyncStatus();
+            EventHandler planHandler = AntigravityPlanChanged;
+            if (planHandler != null) planHandler(this, EventArgs.Empty);
+        }
+
+        internal void PollGeminiWebCacheForTesting()
+        {
+            UpdateQuota(false);
+        }
+
+        private void UpdateGeminiWebStatusBanner()
+        {
+            if (gwStatusBanner == null) return;
+            UsageSnapshot quota = lastGeminiWebQuota;
+            if (quota == null || (quota.Primary == null && quota.Secondary == null))
+            {
+                gwStatusBanner.SetCustom("待同步", GeminiWebSyncHint, UiColors.Warning);
+                return;
+            }
+            DateTime nowUtc = DateTime.UtcNow;
+            bool pExpired = quota.Primary != null && quota.Primary.ResetsAtUtc.HasValue && quota.Primary.ResetsAtUtc.Value <= nowUtc;
+            bool sExpired = quota.Secondary != null && quota.Secondary.ResetsAtUtc.HasValue && quota.Secondary.ResetsAtUtc.Value <= nowUtc;
+            if (pExpired || sExpired)
+            {
+                gwStatusBanner.SetCustom("待同步", GeminiWebSyncHint, UiColors.Warning);
+                return;
+            }
+            decimal? lowest = null;
+            if (quota.Primary != null)
+                lowest = UsageCardControl.ResolveRemainingExact(quota.Primary);
+            if (quota.Secondary != null)
+            {
+                decimal sec = UsageCardControl.ResolveRemainingExact(quota.Secondary);
+                lowest = lowest.HasValue ? Math.Min(lowest.Value, sec) : sec;
+            }
+            if (lowest.HasValue && lowest.Value <= 0m)
+                gwStatusBanner.SetCustom("额度已耗尽", "请查看对应窗口的重置时间", UiColors.Danger);
+            else if (lowest.HasValue && lowest.Value <= 10m)
+                gwStatusBanner.SetCustom("剩余额度较低", "建议留意最近的额度重置时间", UiColors.Danger);
+            else if (lowest.HasValue && lowest.Value <= 25m)
+                gwStatusBanner.SetCustom("剩余额度偏紧", "仍可继续使用，注意窗口余量", UiColors.Warning);
+            else
+                gwStatusBanner.SetCustom("剩余额度充足", "5 小时与 7 天窗口均可正常使用", UiColors.Success);
+        }
+
+        private void UpdateGeminiWebSyncStatus()
+        {
+            antigravitySyncLabel.ForeColor = UiColors.Muted;
+            bool hasFetched = lastGeminiWebQuota != null && lastGeminiWebQuota.FetchedAtUtc != default(DateTime);
+            if (hasFetched)
+            {
+                antigravitySyncLabel.Text = DisplayFormatting.FormatFetched(lastGeminiWebQuota.FetchedAtUtc);
+                return;
+            }
+            antigravitySyncLabel.Text = geminiWebQuotaLoading
+                ? "正在读取 Gemini Web 额度…"
+                : "请先在 Chrome 或 Edge 打开官方用量页后刷新";
         }
 
         private async Task RefreshTotalsAsync()
@@ -1471,6 +2350,11 @@ namespace UsagePeek
             if (selectedSource == UsageSource.Antigravity)
             {
                 UsageSnapshot agSnap = BuildAntigravityUsageSnapshot();
+                agHeroCard.SetLocalUsage(agSnap.LocalTokenUsage);
+                agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
+                    lastAntigravityCredits, antigravityCreditsLoading, selectedQuotaGroup);
+                agCostCard.SetSnapshot(agSnap);
+                agHeatmap.SetSnapshot(agSnap);
                 agTotalsPanel.SetSnapshot(agSnap);
                 agDetailsPanel.SetSnapshot(agSnap);
                 agDetailsPanel.SetAntigravityCredits(lastAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
@@ -1481,6 +2365,13 @@ namespace UsagePeek
             else if (selectedSource == UsageSource.ClaudeCode)
             {
                 UsageSnapshot ccSnap = BuildClaudeCodeUsageSnapshot();
+                ccHeroCard.SetSnapshot(ccSnap);
+                ccAccountCard.SetClaudeCodeData(ccSnap, lastClaudeCodeQuota);
+                ccCostCard.SetSnapshot(ccSnap);
+                ccHeatmap.SetSnapshot(ccSnap);
+                if ((ccSnap.LocalTokenUsage == null || ccSnap.LocalTokenUsage.DailyHistory == null) &&
+                    totals != null && totals.RecentDays != null && totals.RecentDays.Count > 0)
+                    ccHeatmap.SetLocalDays(totals.RecentDays);
                 ccTotalsPanel.SetSnapshot(ccSnap);
                 ccDetailsPanel.SetSnapshot(ccSnap);
                 ccDetailsPanel.SetClaudeCodeQuota(lastClaudeCodeQuota, lastClaudeCodeLedgerAtUtc);
@@ -1495,17 +2386,20 @@ namespace UsagePeek
         {
             UsageSnapshot agSnap = BuildAntigravityUsageSnapshot();
             agActivity.SetSnapshot(agSnap);
+            agHeatmap.SetSnapshot(agSnap);
         }
 
         private void SyncClaudeCodeActivitySnapshot()
         {
             UsageSnapshot ccSnap = BuildClaudeCodeUsageSnapshot();
             ccActivity.SetSnapshot(ccSnap);
+            ccHeatmap.SetSnapshot(ccSnap);
             AdditionalUsageTotals totals = CurrentClaudeCodeTotals;
             if ((ccSnap.LocalTokenUsage == null || ccSnap.LocalTokenUsage.DailyHistory == null) &&
                 totals != null && totals.RecentDays != null && totals.RecentDays.Count > 0)
             {
                 ccActivity.SetLocalDays(totals.RecentDays);
+                ccHeatmap.SetLocalDays(totals.RecentDays);
             }
         }
 
@@ -1517,11 +2411,13 @@ namespace UsagePeek
             SourceQuotaWindow gemini7d = snapshot == null ? null : snapshot.FindWindow(AntigravityQuotaBuckets.GeminiWeekly);
             SourceQuotaWindow claudeGpt5h = snapshot == null ? null : snapshot.FindWindow(AntigravityQuotaBuckets.ClaudeGptFiveHours);
             SourceQuotaWindow claudeGpt7d = snapshot == null ? null : snapshot.FindWindow(AntigravityQuotaBuckets.ClaudeGptWeekly);
-            UsageSnapshot geminiGroup = snapshot == null ? null : snapshot.GetAntigravityGroup(AntigravityQuotaGroup.Gemini);
-            UsageSnapshot claudeGroup = snapshot == null ? null : snapshot.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt);
 
-            geminiGroupCard.SetWindows(gemini5h, gemini7d, geminiGroup);
-            claudeGptGroupCard.SetWindows(claudeGpt5h, claudeGpt7d, claudeGroup);
+            AdditionalUsageTotals agTotals = CurrentAntigravityTotals;
+            agHeroCard.SetData(gemini5h, gemini7d, claudeGpt5h, claudeGpt7d, agTotals == null ? null : agTotals.LocalUsage);
+            agAccountCard.SetAntigravityData(snapshot == null ? null : snapshot.PlanType,
+                lastAntigravityCredits, antigravityCreditsLoading, selectedQuotaGroup);
+            UsageSnapshot agSnap = BuildAntigravityUsageSnapshot();
+            agCostCard.SetSnapshot(agSnap);
             SyncAntigravityActivitySnapshot();
             UpdateAntigravityStatusBanner();
             if (selectedSource == UsageSource.Antigravity) UpdateAntigravitySyncStatus();
@@ -1546,19 +2442,18 @@ namespace UsagePeek
         {
             claudeCodeQuotaRendered = true;
             lastClaudeCodeQuota = snapshot;
-            UsageSnapshot quota = snapshot == null ? null : snapshot.GetClaudeCodeQuota();
-            if (quota != null && quota.Primary != null && string.IsNullOrEmpty(quota.Primary.Key))
-                quota.Primary.Key = "primary";
-            if (quota != null && quota.Secondary != null && string.IsNullOrEmpty(quota.Secondary.Key))
-                quota.Secondary.Key = "secondary";
-            ccPrimaryCard.SetWindow(quota == null ? null : quota.Primary);
-            ccSecondaryCard.SetWindow(quota == null ? null : quota.Secondary);
             UsageSnapshot combined = BuildClaudeCodeUsageSnapshot();
+            if (combined.Primary != null && string.IsNullOrEmpty(combined.Primary.Key))
+                combined.Primary.Key = "primary";
+            if (combined.Secondary != null && string.IsNullOrEmpty(combined.Secondary.Key))
+                combined.Secondary.Key = "secondary";
+            ccHeroCard.SetSnapshot(combined);
+            ccAccountCard.SetClaudeCodeData(combined, snapshot);
+            ccCostCard.SetSnapshot(combined);
             ccTotalsPanel.SetSnapshot(combined);
             ccDetailsPanel.SetSnapshot(combined);
             ccDetailsPanel.SetClaudeCodeQuota(snapshot, lastClaudeCodeLedgerAtUtc);
             SyncClaudeCodeActivitySnapshot();
-            UpdateClaudeCodeStatusBanner();
             if (selectedSource == UsageSource.ClaudeCode) UpdateClaudeCodeSyncStatus();
 
             string planType = combined.PlanType;
@@ -1569,124 +2464,6 @@ namespace UsagePeek
                 EventHandler handler = AntigravityPlanChanged;
                 if (handler != null) handler(this, EventArgs.Empty);
             }
-        }
-
-        private void UpdateAntigravityStatusBanner()
-        {
-            if (agStatusBanner == null) return;
-            if (lastAntigravityQuota == null || lastAntigravityQuota.Windows == null || lastAntigravityQuota.Windows.Count == 0)
-            {
-                agStatusBanner.SetCustom("等待桌面版同步", "请打开并登录 Antigravity 桌面版后刷新", UiColors.Muted);
-                return;
-            }
-            DateTime nowUtc = DateTime.UtcNow;
-            SourceQuotaWindow[] all =
-            {
-                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours),
-                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.GeminiWeekly),
-                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.ClaudeGptFiveHours),
-                lastAntigravityQuota.FindWindow(AntigravityQuotaBuckets.ClaudeGptWeekly)
-            };
-            string[] names = { "Gemini 5h", "Gemini 7d", "Claude / GPT 5h", "Claude / GPT 7d" };
-            decimal? lowest = null;
-            string lowestName = null;
-            bool anyExpired = false;
-            int validCount = 0;
-            for (int index = 0; index < all.Length; index++)
-            {
-                SourceQuotaWindow w = all[index];
-                if (w == null) continue;
-                TimeSpan? countdown = w.GetResetCountdown(nowUtc);
-                bool expired = countdown.HasValue && countdown.Value <= TimeSpan.Zero;
-                if (expired) anyExpired = true;
-                if (w.RemainingPercent.HasValue)
-                {
-                    validCount++;
-                    if (!expired && (!lowest.HasValue || w.RemainingPercent.Value < lowest.Value))
-                    {
-                        lowest = w.RemainingPercent.Value;
-                        lowestName = names[index];
-                    }
-                }
-            }
-            if (validCount == 0 && !anyExpired)
-            {
-                agStatusBanner.SetCustom("暂无额度数据", "请打开并登录 Antigravity 桌面版后刷新", UiColors.Muted);
-                return;
-            }
-            if (lowest.HasValue && lowest.Value <= 0m)
-            {
-                agStatusBanner.SetCustom("额度已耗尽", lowestName + " 窗口已耗尽，请查看重置时间", UiColors.Danger);
-                return;
-            }
-            if (lowest.HasValue && lowest.Value <= 10m)
-            {
-                agStatusBanner.SetCustom("剩余额度较低", lowestName + " 余量较低，建议留意重置时间", UiColors.Danger);
-                return;
-            }
-            if (lowest.HasValue && lowest.Value <= 25m)
-            {
-                agStatusBanner.SetCustom("剩余额度偏紧", "仍可继续使用，注意 " + lowestName + " 余量", UiColors.Warning);
-                return;
-            }
-            if (anyExpired)
-            {
-                agStatusBanner.SetCustom("待同步", "部分窗口已到点，等待桌面版同步", UiColors.Warning);
-                return;
-            }
-            agStatusBanner.SetCustom("剩余额度充足",
-                validCount < 4 ? "已同步分组均可正常使用" : "Gemini 与 Claude / GPT 分组均可正常使用",
-                UiColors.Success);
-        }
-
-        private void UpdateClaudeCodeStatusBanner()
-        {
-            DateTime nowUtc = DateTime.UtcNow;
-            ClaudeCodeSpendLimit spend = lastClaudeCodeQuota == null ? null : lastClaudeCodeQuota.ClaudeSpendLimit;
-            if (spend != null)
-            {
-                decimal? pct = UsageDetailsControl.ResolveSpendPercent(spend);
-                Color accent = !pct.HasValue ? UiColors.Accent
-                    : pct.Value >= 90m ? UiColors.Danger
-                    : pct.Value >= 75m ? UiColors.Warning : UiColors.Accent;
-                ccStatusBanner.SetCustom("网关支出上限",
-                    UsageDetailsControl.FormatClaudeSpendLimit(spend, currentCurrency, nowUtc), accent);
-                return;
-            }
-
-            UsageSnapshot quota = lastClaudeCodeQuota == null ? null : lastClaudeCodeQuota.GetClaudeCodeQuota();
-            if (quota == null || (quota.Primary == null && quota.Secondary == null))
-            {
-                ccStatusBanner.SetCustom("等待 CLI 状态栏同步", "点击下方「复制连接设置」接入额度", UiColors.Muted);
-                return;
-            }
-
-            bool pExpired = quota.Primary != null && quota.Primary.ResetsAtUtc.HasValue && quota.Primary.ResetsAtUtc.Value <= nowUtc;
-            bool sExpired = quota.Secondary != null && quota.Secondary.ResetsAtUtc.HasValue && quota.Secondary.ResetsAtUtc.Value <= nowUtc;
-            if (pExpired || sExpired)
-            {
-                string detail = pExpired && sExpired ? "5 小时与 7 天窗口已到点，等待状态栏同步"
-                    : pExpired ? "5 小时窗口已到点，等待状态栏同步"
-                    : "7 天窗口已到点，等待状态栏同步";
-                ccStatusBanner.SetCustom("待同步", detail, UiColors.Warning);
-                return;
-            }
-
-            int highest = 0;
-            if (quota.Primary != null) highest = Math.Max(highest, quota.Primary.UsedPercent);
-            if (quota.Secondary != null) highest = Math.Max(highest, quota.Secondary.UsedPercent);
-            if (highest >= 100)
-                ccStatusBanner.SetCustom("额度已耗尽", "请查看对应窗口的重置时间", UiColors.Danger);
-            else if (highest >= 90)
-                ccStatusBanner.SetCustom("剩余额度较低", "建议留意最近的额度重置时间", UiColors.Danger);
-            else if (highest >= 75)
-                ccStatusBanner.SetCustom("剩余额度偏紧", "仍可继续使用，注意窗口余量", UiColors.Warning);
-            else if (quota.Primary == null)
-                ccStatusBanner.SetCustom("剩余额度充足", "7 天窗口可用 · 5 小时窗口暂无数据", UiColors.Success);
-            else if (quota.Secondary == null)
-                ccStatusBanner.SetCustom("剩余额度充足", "5 小时窗口可用 · 7 天窗口暂无数据", UiColors.Success);
-            else
-                ccStatusBanner.SetCustom("剩余额度充足", "5 小时与 7 天窗口均可正常使用", UiColors.Success);
         }
 
         private void UpdateAntigravitySyncStatus()
@@ -1739,6 +2516,18 @@ namespace UsagePeek
         private void UpdateQuota(bool force)
         {
             if (IsSelectedSourcePreviewPinned()) return;
+            if (selectedSource == UsageSource.GeminiWeb)
+            {
+                if (!Visible) return;
+                UsageSnapshot cached = LoadGeminiWebQuota();
+                if (cached == null) return;
+                if (!force && lastGeminiWebQuota != null && cached.FetchedAtUtc <= lastGeminiWebQuota.FetchedAtUtc)
+                    return;
+                ApplyGeminiWebQuota(cached);
+                geminiWebHistoryDirty = true;
+                LoadGeminiWebQuotaHistory();
+                return;
+            }
             SourceQuotaSnapshot snapshot = SourceQuotaStatusLine.Load(source);
             if (selectedSource == UsageSource.Antigravity)
             {
@@ -1810,6 +2599,7 @@ namespace UsagePeek
                 if (agGroupChrome != null) agGroupChrome.Dispose();
                 if (ccRangeChrome != null) ccRangeChrome.Dispose();
                 if (ccLiveStyleChrome != null) ccLiveStyleChrome.Dispose();
+                if (gwRangeChrome != null) gwRangeChrome.Dispose();
                 footerToolTip.Dispose();
             }
             base.Dispose(disposing);
@@ -1831,13 +2621,15 @@ namespace UsagePeek
 
         private static Label AddLabel(Control parent, string text, Rectangle bounds, float size, Color color, bool bold = false)
         {
-            Label label = new Label
+            SurfacePanel surface = parent as SurfacePanel;
+            GlassLabel label = new GlassLabel
             {
                 Text = text,
                 Bounds = bounds,
                 Font = UiFonts.Create("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
                 ForeColor = color,
                 BackColor = Color.Transparent,
+                CardSurface = surface != null && surface.ShowSoftCard,
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true,
                 UseMnemonic = false
@@ -1853,9 +2645,9 @@ namespace UsagePeek
         private readonly string accessibleGroupName;
         private readonly bool isGemini;
         private readonly Stopwatch staggerWatch = new Stopwatch();
-        private SpringFloat fiveHourSpring = new SpringFloat(0f, 220f, 25f);
-        private SpringFloat weeklySpring = new SpringFloat(0f, 220f, 25f);
-        private SpringFloat highlightSpring = new SpringFloat(0f, 380f, 34f);
+        private SpringFloat fiveHourSpring = new SpringFloat(0f, 300f, 30f, 0.08f);
+        private SpringFloat weeklySpring = new SpringFloat(0f, 300f, 30f, 0.08f);
+        private SpringFloat highlightSpring = new SpringFloat(0f, 380f, 34f, 0.01f);
         private int fiveHourDelayMs;
         private int weeklyDelayMs;
         private bool hasInitialValues;
@@ -1891,6 +2683,16 @@ namespace UsagePeek
             AccessibleRole = AccessibleRole.Grouping;
             AccessibleName = accessibleGroupName;
             UpdateAccessibility();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                OnClick(EventArgs.Empty);
+                return;
+            }
+            base.OnMouseDown(e);
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -2017,31 +2819,61 @@ namespace UsagePeek
             UiMotionHub.Register(this, this, StepAnimation);
         }
 
+        private Rectangle RingsClipPhysicalRect()
+        {
+            if (Width < 20 || Height < 20) return Rectangle.Empty;
+            DpiAwareForm form = FindForm() as DpiAwareForm;
+            float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+            int x = Math.Max(0, (int)Math.Floor(7f * scale));
+            int y = Math.Max(0, (int)Math.Floor(37f * scale));
+            int right = Math.Min(Width, (int)Math.Ceiling(57f * scale));
+            int bottom = Math.Min(Height, (int)Math.Ceiling(150f * scale));
+            return Rectangle.FromLTRB(x, y, Math.Max(x, right), Math.Max(y, bottom));
+        }
+
+        private bool IsRingsOnlyClip(Rectangle clip)
+        {
+            if (clip.IsEmpty || clip.Width >= Width || clip.Height >= Height) return false;
+            Rectangle ringsRect = RingsClipPhysicalRect();
+            return !ringsRect.IsEmpty && ringsRect.Contains(clip);
+        }
+
         private bool StepAnimation(float dt)
         {
             if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this)) return false;
             double elapsedMs = staggerWatch.Elapsed.TotalMilliseconds;
 
-            bool moving = highlightSpring.Step(dt);
+            bool highlightMoving = highlightSpring.Step(dt);
+            bool ringsMoving = false;
             if (fiveHourDelayMs > 0 && elapsedMs < fiveHourDelayMs)
             {
-                moving = true;
+                ringsMoving = true;
             }
             else
             {
                 fiveHourDelayMs = 0;
-                moving |= fiveHourSpring.Step(dt);
+                ringsMoving |= fiveHourSpring.Step(dt);
             }
             if (weeklyDelayMs > 0 && elapsedMs < weeklyDelayMs)
             {
-                moving = true;
+                ringsMoving = true;
             }
             else
             {
                 weeklyDelayMs = 0;
-                moving |= weeklySpring.Step(dt);
+                ringsMoving |= weeklySpring.Step(dt);
             }
-            Invalidate();
+            bool moving = highlightMoving || ringsMoving;
+            if (!highlightMoving && ringsMoving)
+            {
+                Rectangle ringsRect = RingsClipPhysicalRect();
+                if (!ringsRect.IsEmpty) Invalidate(ringsRect);
+                else Invalidate();
+            }
+            else
+            {
+                Invalidate();
+            }
             return moving;
         }
 
@@ -2056,9 +2888,15 @@ namespace UsagePeek
                 FormatCountdown(weeklyWindow, nowUtc) + (string.IsNullOrEmpty(pace7d) ? "" : "，" + pace7d);
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, IsRingsOnlyClip(e.ClipRectangle));
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            bool ringsOnly = IsRingsOnlyClip(e.ClipRectangle);
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             Graphics graphics = e.Graphics;
@@ -2073,14 +2911,17 @@ namespace UsagePeek
             }
 
             bool animate = UiMotion.ShouldAnimate(this);
-            float highlight = animate ? highlightSpring.Value : (hovered || selected ? 1f : 0f);
-            UiDrawing.DrawAppleCard(graphics, new Rectangle(0, 0, width - 1, height - 2), 15, highlight);
+            if (!ringsOnly)
+            {
+                float highlight = animate ? highlightSpring.Value : (hovered || selected ? 1f : 0f);
+                UiDrawing.DrawAppleCard(graphics, new Rectangle(0, 0, width - 1, height - 2), 15, highlight);
 
-            Color badgeColor = isGemini ? UiColors.Accent : UiColors.WeeklyQuota;
-            using (SolidBrush dot = new SolidBrush(badgeColor))
-                graphics.FillEllipse(dot, 14, 15, 7, 7);
-            using (Pen divider = new Pen(UiDrawing.WithAlpha(UiColors.Border, UiTheme.IsDark ? 95 : 130)))
-                graphics.DrawLine(divider, 14, 31, width - 14, 31);
+                Color badgeColor = isGemini ? UiColors.Accent : UiColors.WeeklyQuota;
+                using (SolidBrush dot = new SolidBrush(badgeColor))
+                    graphics.FillEllipse(dot, 14, 15, 7, 7);
+                using (Pen divider = new Pen(UiDrawing.WithAlpha(UiColors.Border, UiTheme.IsDark ? 95 : 130)))
+                    graphics.DrawLine(divider, 14, 31, width - 14, 31);
+            }
 
             float shown5h = animate ? Math.Max(0f, Math.Min(100f, fiveHourSpring.Value)) : WindowRemainingValue(fiveHourWindow);
             float shown7d = animate ? Math.Max(0f, Math.Min(100f, weeklySpring.Value)) : WindowRemainingValue(weeklyWindow);
@@ -2094,6 +2935,13 @@ namespace UsagePeek
             DrawRemainingRingArc(graphics, new RectangleF(ringX, row1Y, ringSize, ringSize), fiveHourWindow, shown5h, false);
             DrawRemainingRingArc(graphics, new RectangleF(ringX, row2Y, ringSize, ringSize), weeklyWindow, shown7d, true);
             graphics.Restore(state);
+
+            if (ringsOnly)
+            {
+                DrawBucketRingPercent(graphics, ringX, row1Y, ringSize, fiveHourWindow, animating5h ? (float?)shown5h : null);
+                DrawBucketRingPercent(graphics, ringX, row2Y, ringSize, weeklyWindow, animating7d ? (float?)shown7d : null);
+                return;
+            }
 
             TextFormatFlags leftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
@@ -2156,6 +3004,29 @@ namespace UsagePeek
             }
             start = UiColors.AccentCyan;
             end = UiColors.Accent;
+        }
+
+        private void DrawBucketRingPercent(
+            Graphics graphics,
+            int ringX,
+            int ringY,
+            int ringSize,
+            SourceQuotaWindow window,
+            float? animatedPercent)
+        {
+            bool hasPercent = window != null && window.RemainingPercent.HasValue;
+            string percentText = !hasPercent ? "—"
+                : animatedPercent.HasValue
+                    ? Math.Max(0, Math.Min(100, (int)Math.Round(animatedPercent.Value))).ToString("0", CultureInfo.InvariantCulture) + "%"
+                    : FormatPercent(window);
+            Color numberColor = !hasPercent ? UiColors.Muted
+                : window.RemainingPercent.Value <= 10m ? UiColors.Danger
+                : UiColors.Text;
+            float numberSize = percentText.Length >= 4 ? 9.2f : 10.8f;
+            UiDrawing.DrawCrispText(this, graphics, percentText, "Segoe UI", numberSize, FontStyle.Bold,
+                numberColor, new Rectangle(ringX, ringY, ringSize, ringSize),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
         }
 
         private void DrawBucketLabels(

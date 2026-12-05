@@ -98,11 +98,15 @@ namespace UsagePeek
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
+            UseGlassBackdrop = true;
 
-            sidebarPanel = new Panel();
-            sidebarPanel.BackColor = UiColors.Sidebar;
-            sidebarPanel.Location = new Point(0, 0);
-            sidebarPanel.Size = new Size(154, 530);
+            SurfacePanel sidebarSurface = new SurfacePanel();
+            sidebarSurface.ShowTopRule = false;
+            sidebarSurface.ShowSoftCard = false;
+            sidebarSurface.BackColor = UiColors.Sidebar;
+            sidebarSurface.Location = new Point(0, 0);
+            sidebarSurface.Size = new Size(154, 530);
+            sidebarPanel = sidebarSurface;
 
             BrandMarkControl brandMark = new BrandMarkControl();
             brandMark.Location = new Point(16, 18);
@@ -127,24 +131,27 @@ namespace UsagePeek
             sidebarPanel.Controls.Add(settingsNavButton);
             sidebarPanel.Controls.Add(diagnosticsNavButton);
 
-            Panel divider = new Panel();
-            divider.BackColor = UiColors.Border;
+            GlassDivider divider = new GlassDivider();
             divider.Location = new Point(154, 0);
             divider.Size = new Size(1, 530);
 
             GlyphButtonControl closeButton =
                 new GlyphButtonControl("×", false);
-            closeButton.VisualStyle = GlyphButtonStyle.Ghost;
+            closeButton.VisualStyle = GlyphButtonStyle.CircleIcon;
+            closeButton.IconKind = "close";
             closeButton.Size = new Size(28, 28);
             closeButton.Location = new Point(518, 16);
-            closeButton.Font = new Font("Segoe UI", 13f, FontStyle.Regular);
+            closeButton.Font = new Font("Segoe UI", 12.5f, FontStyle.Regular);
             closeButton.ForeColor = UiColors.Muted;
             closeButton.Click += delegate { Dismiss(); };
 
-            settingsPage = new Panel();
-            settingsPage.BackColor = Color.Transparent;
-            settingsPage.Location = new Point(170, 46);
-            settingsPage.Size = new Size(374, 468);
+            SurfacePanel settingsSurface = new SurfacePanel();
+            settingsSurface.ShowTopRule = false;
+            settingsSurface.ShowSoftCard = false;
+            settingsSurface.BackColor = Color.Transparent;
+            settingsSurface.Location = new Point(170, 46);
+            settingsSurface.Size = new Size(374, 468);
+            settingsPage = settingsSurface;
 
             Label settingsTitle = CreateLabel("常规设置",
                 new Point(172, 16), new Size(160, 28), 13.5f,
@@ -250,10 +257,13 @@ namespace UsagePeek
             settingsPage.Controls.Add(systemGroup);
 
             // Diagnostics Page
-            diagnosticsPage = new Panel();
-            diagnosticsPage.BackColor = Color.Transparent;
-            diagnosticsPage.Location = new Point(170, 46);
-            diagnosticsPage.Size = new Size(374, 468);
+            SurfacePanel diagnosticsSurface = new SurfacePanel();
+            diagnosticsSurface.ShowTopRule = false;
+            diagnosticsSurface.ShowSoftCard = false;
+            diagnosticsSurface.BackColor = Color.Transparent;
+            diagnosticsSurface.Location = new Point(170, 46);
+            diagnosticsSurface.Size = new Size(374, 468);
+            diagnosticsPage = diagnosticsSurface;
             Label diagnosticsHint = CreateLabel(
                 "查看连接、价格覆盖和显示环境。",
                 new Point(2, 0), new Size(368, 20), 7.8f,
@@ -589,6 +599,7 @@ namespace UsagePeek
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (IsGlassBackdropActive) return;
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int logicalWidth = UiDrawing.LogicalWidth(this);
@@ -763,9 +774,9 @@ namespace UsagePeek
 
         private static void AddInsetDivider(Control parent, int top)
         {
-            Panel divider = new Panel();
+            GlassDivider divider = new GlassDivider();
+            divider.CardSurface = true;
             divider.Bounds = new Rectangle(14, top, Math.Max(1, parent.Width - 28), 1);
-            divider.BackColor = UiColors.Border;
             parent.Controls.Add(divider);
         }
 
@@ -845,8 +856,12 @@ namespace UsagePeek
 
         private static void StyleNavButton(Button button, bool selected)
         {
+            RoundedButton rounded = button as RoundedButton;
+            if (rounded != null) rounded.ShowActiveIndicator = selected;
             button.BackColor = selected ? UiColors.Selection : UiColors.Sidebar;
-            button.ForeColor = selected ? UiColors.Accent : UiColors.Text;
+            button.ForeColor = selected
+                ? (UiTheme.IsDark && UiDrawing.IsGlassHost(button) ? UiColors.Text : UiColors.Accent)
+                : UiColors.Text;
             button.Invalidate();
         }
 
@@ -870,7 +885,7 @@ namespace UsagePeek
             string text, Point location, Size size, float fontSize,
             FontStyle style, Color color)
         {
-            Label label = new Label();
+            GlassLabel label = new GlassLabel();
             label.AutoSize = false;
             label.BackColor = Color.Transparent;
             label.Font = new Font("Microsoft YaHei UI", fontSize, style);

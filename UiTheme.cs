@@ -23,16 +23,16 @@ namespace UsagePeek
         };
         private static readonly Color[] dark =
         {
-            Color.FromArgb(22, 23, 27), Color.FromArgb(34, 36, 43),
-            Color.FromArgb(245, 245, 247), Color.FromArgb(196, 199, 208),
-            Color.FromArgb(136, 140, 152), Color.FromArgb(52, 55, 66),
-            Color.FromArgb(10, 132, 255), Color.FromArgb(28, 52, 86),
-            Color.FromArgb(48, 209, 88), Color.FromArgb(255, 196, 26),
-            Color.FromArgb(255, 69, 58), Color.FromArgb(48, 51, 61),
-            Color.FromArgb(38, 40, 48), Color.FromArgb(50, 53, 64),
-            Color.FromArgb(10, 131, 254), Color.FromArgb(32, 146, 255),
-            Color.FromArgb(0, 110, 224), Color.FromArgb(72, 75, 88),
-            Color.FromArgb(191, 90, 242)
+            Color.FromArgb(18, 20, 27), Color.FromArgb(22, 24, 32),
+            Color.FromArgb(245, 247, 250), Color.FromArgb(196, 201, 212),
+            Color.FromArgb(138, 144, 158), Color.FromArgb(56, 60, 74),
+            Color.FromArgb(24, 144, 255), Color.FromArgb(28, 52, 86),
+            Color.FromArgb(40, 224, 108), Color.FromArgb(255, 196, 26),
+            Color.FromArgb(255, 76, 66), Color.FromArgb(46, 50, 62),
+            Color.FromArgb(34, 37, 46), Color.FromArgb(48, 52, 64),
+            Color.FromArgb(24, 136, 255), Color.FromArgb(46, 154, 255),
+            Color.FromArgb(12, 114, 228), Color.FromArgb(72, 76, 90),
+            Color.FromArgb(191, 96, 248)
         };
         private static Color Get(int index) { return (UiTheme.IsDark ? dark : light)[index]; }
         public static Color Background { get { return Get(0); } }
@@ -57,7 +57,22 @@ namespace UsagePeek
         public static Color AccentCyan { get { return UiTheme.IsDark ? Color.FromArgb(100, 210, 255) : Color.FromArgb(50, 173, 230); } }
         public static Color WeeklyIndigo { get { return UiTheme.IsDark ? Color.FromArgb(94, 92, 230) : Color.FromArgb(88, 86, 214); } }
         public static Color Sidebar { get { return UiTheme.IsDark ? Color.FromArgb(17, 18, 22) : Color.FromArgb(236, 239, 245); } }
-        public static Color SegmentActive { get { return UiTheme.IsDark ? Color.FromArgb(56, 60, 72) : Color.White; } }
+        public static Color SegmentActive { get { return UiTheme.IsDark ? Color.FromArgb(62, 66, 80) : Color.White; } }
+        internal static Color? GlassShellTintOverrideForTesting { get; set; }
+        public static Color GlassShellTint { get { return GlassShellTintOverrideForTesting ?? (UiTheme.IsDark ? Color.FromArgb(200, 7, 8, 13) : Color.FromArgb(0, 0, 0, 0)); } }
+        public static Color GlassCardFill { get { return UiTheme.IsDark ? Color.FromArgb(145, 9, 11, 17) : Color.FromArgb(92, 255, 255, 255); } }
+        public static Color GlassCardHoverFill { get { return UiTheme.IsDark ? Color.FromArgb(168, 16, 19, 28) : Color.FromArgb(132, 255, 255, 255); } }
+        public static Color GlassCardRimTop { get { return UiTheme.IsDark ? Color.FromArgb(66, 255, 255, 255) : Color.FromArgb(245, 255, 255, 255); } }
+        public static Color GlassCardRimMid { get { return UiTheme.IsDark ? Color.FromArgb(20, 255, 255, 255) : Color.FromArgb(46, 15, 23, 42); } }
+        public static Color GlassCardRimBottom { get { return UiTheme.IsDark ? Color.FromArgb(38, 255, 255, 255) : Color.FromArgb(195, 255, 255, 255); } }
+        public static Color GlassPillFill { get { return UiTheme.IsDark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(118, 255, 255, 255); } }
+        public static Color GlassPillHover { get { return UiTheme.IsDark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(168, 255, 255, 255); } }
+        public static Color GlassPillActive { get { return UiTheme.IsDark ? Color.FromArgb(52, 255, 255, 255) : Color.FromArgb(228, 255, 255, 255); } }
+        public static Color GlassNeonGreenStart { get { return UiTheme.IsDark ? Color.FromArgb(20, 202, 84) : Color.FromArgb(22, 186, 78); } }
+        public static Color GlassNeonGreenEnd { get { return UiTheme.IsDark ? Color.FromArgb(66, 246, 126) : Color.FromArgb(46, 214, 102); } }
+        public static Color GlassNeonGreenGlow { get { return UiTheme.IsDark ? Color.FromArgb(72, 36, 228, 106) : Color.FromArgb(48, 30, 190, 86); } }
+        public static Color GlassHeatEmpty { get { return UiTheme.IsDark ? Color.FromArgb(14, 255, 255, 255) : Color.FromArgb(18, 15, 23, 42); } }
+        public static Color GlassDivider { get { return UiTheme.IsDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(34, 15, 23, 42); } }
 
         internal static Color Map(Color value, bool wasDark)
         {
@@ -160,9 +175,99 @@ namespace UsagePeek
             root.Invalidate();
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DwmMargins
+        {
+            public int Left;
+            public int Right;
+            public int Top;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AccentPolicy
+        {
+            public int AccentState;
+            public int AccentFlags;
+            public uint GradientColor;
+            public int AnimationId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowCompositionAttributeData
+        {
+            public int Attribute;
+            public IntPtr Data;
+            public int SizeOfData;
+        }
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(
             IntPtr window, int attribute, ref int value, int size);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmExtendFrameIntoClientArea(
+            IntPtr window, ref DwmMargins margins);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowCompositionAttribute(
+            IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+        public static bool TryApplyGlassBackdrop(Form form)
+        {
+            if (form == null || !form.IsHandleCreated) return false;
+            try
+            {
+                int round = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(form.Handle, 33, ref round, sizeof(int));
+                if (form.FormBorderStyle == FormBorderStyle.None)
+                {
+                    // Disable slow Windows 11 WS_CAPTION open/close DWM transitions (~250-350ms)
+                    // so borderless glass popovers appear instantaneously while keeping Acrylic + rounded corners.
+                    int disableTransitions = 1;
+                    DwmSetWindowAttribute(form.Handle, 3, ref disableTransitions, sizeof(int));
+                }
+                int darkMode = dark ? 1 : 0;
+                if (DwmSetWindowAttribute(form.Handle, 20, ref darkMode, sizeof(int)) != 0)
+                    DwmSetWindowAttribute(form.Handle, 19, ref darkMode, sizeof(int));
+
+                // Official Windows 11 22H2/24H2/26H2 hardware Acrylic backdrop (requires WS_CAPTION + WM_NCCALCSIZE=0 + DwmExtendFrameIntoClientArea(-1)).
+                // SetWindowCompositionAttribute is deprecated/broken on Win11 24H2+ and used only as a Windows 10 fallback.
+                int acrylic = 3; // DWMSBT_TRANSIENTWINDOW
+                bool appliedBackdrop = DwmSetWindowAttribute(form.Handle, 38, ref acrylic, sizeof(int)) == 0;
+                if (!appliedBackdrop)
+                {
+                    AccentPolicy accent = new AccentPolicy
+                    {
+                        AccentState = 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND (Windows 10 fallback)
+                        AccentFlags = 2,
+                        GradientColor = dark ? 0x401A1410u : 0x36FAF6F2u,
+                        AnimationId = 0
+                    };
+                    int size = Marshal.SizeOf(accent);
+                    IntPtr ptr = Marshal.AllocHGlobal(size);
+                    try
+                    {
+                        Marshal.StructureToPtr(accent, ptr, false);
+                        WindowCompositionAttributeData data = new WindowCompositionAttributeData
+                        {
+                            Attribute = 19, // WCA_ACCENT_POLICY
+                            Data = ptr,
+                            SizeOfData = size
+                        };
+                        appliedBackdrop = SetWindowCompositionAttribute(form.Handle, ref data) != 0;
+                    }
+                    finally { Marshal.FreeHGlobal(ptr); }
+                }
+                if (!appliedBackdrop) return false;
+
+                DwmMargins margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                return DwmExtendFrameIntoClientArea(form.Handle, ref margins) == 0;
+            }
+            catch (DllNotFoundException) { return false; }
+            catch (EntryPointNotFoundException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+        }
 
         public static bool TryApplyRoundedCorners(Form form)
         {

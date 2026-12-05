@@ -173,8 +173,20 @@ namespace UsagePeek
                         string key = AntigravityGenerationKey(conversation, generation.Index);
                         LocalUsageScanner.UsageLedgerEvent previous;
                         if (events.TryGetValue(key, out previous) && (previous.TotalTokens > generation.TotalTokens ||
-                            previous.TotalTokens == generation.TotalTokens && previous.Model != "未知模型")) return;
-                        events[key] = LocalUsageScanner.UsageLedgerEvent.From(key, generation.AtUtc,
+                            previous.TotalTokens == generation.TotalTokens && previous.Model != "未知模型"))
+                        {
+                            if (generation.HasVerifiedTimestamp && !previous.HasVerifiedAntigravityTimestamp)
+                            {
+                                previous.EventUtc = generation.AtUtc;
+                                previous.HasVerifiedAntigravityTimestamp = true;
+                            }
+                            return;
+                        }
+
+                        bool keepPreviousTime = !generation.HasVerifiedTimestamp &&
+                            previous != null && previous.HasVerifiedAntigravityTimestamp;
+                        LocalUsageScanner.UsageLedgerEvent item = LocalUsageScanner.UsageLedgerEvent.From(key,
+                            keepPreviousTime ? previous.EventUtc : generation.AtUtc,
                             generation.Model ?? "未知模型", LocalUsageCategory.Unknown, new LocalUsageScanner.TokenVector
                             {
                                 InputTokens = generation.InputTokens,
@@ -184,6 +196,8 @@ namespace UsagePeek
                                 ReasoningOutputTokens = generation.ReasoningOutputTokens,
                                 TotalTokens = generation.TotalTokens
                             }, conversation, null);
+                        item.HasVerifiedAntigravityTimestamp = generation.HasVerifiedTimestamp || keepPreviousTime;
+                        events[key] = item;
                     });
                     filesScanned++;
                 }

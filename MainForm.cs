@@ -12,27 +12,40 @@ namespace UsagePeek
     internal sealed class MainForm : DpiAwareForm
     {
         internal const string OfficialUsageUrl = "https://chatgpt.com/codex/settings/usage";
-        internal const int DashboardWidth = 448;
-        internal const int DashboardHeight = 636;
+        internal const int DashboardWidth = 560;
+        internal const int DashboardHeight = 696;
+        internal const int DockExpandedWidth = 106;
+        internal const int DockCollapsedWidth = 34;
+        private const int DockGap = 4;
+        private const int DockInset = 0;
+        private const int DockSourceCount = 5;
         private const int ContentInset = 14;
         private const int ContentWidth = DashboardWidth - ContentInset * 2;
         private const int BentoGap = 10;
+        private const int BodyTop = 94;
+        private const int BodyHeight = 590;
         private const int WmNclButtonDown = 0xA1;
         private const int HtCaption = 0x2;
 
+        // Fixed capsule widths for the 5-provider row (sum + 4*4px gaps = 532px = ContentWidth)
+        private static readonly int[] DockPillWidths = { 84, 90, 114, 120, 108 };
+
         private readonly PillLabelControl planPill;
-        private readonly StatusBannerControl statusBanner;
         private readonly UsageDetailsControl totalsPanel;
         private readonly UsageDetailsControl detailsPanel;
-        private readonly Label statusLabel;
+        private readonly GlassLabel statusLabel;
         private readonly GlyphButtonControl refreshButton;
         private readonly GlyphButtonControl currencyButton;
         private readonly GlyphButtonControl repairButton;
         private readonly GlyphButtonControl modelUsageButton;
         private readonly GlyphButtonControl settingsButton;
         private readonly GlyphButtonControl historyButton;
-        private readonly UsageCardControl primaryCard;
-        private readonly UsageCardControl secondaryCard;
+        private readonly GlyphButtonControl pinButton;
+        private readonly GlyphButtonControl closeButton;
+        private readonly GlassQuotaHeroCard quotaHeroCard;
+        private readonly GlassAccountCard accountCard;
+        private readonly GlassCostSparklineCard costSparklineCard;
+        private readonly GlassHeatmapControl heatmapControl;
         private readonly Timer countdownTimer;
         private readonly Panel sidebar;
         private readonly Panel codexPanel;
@@ -40,35 +53,34 @@ namespace UsagePeek
         private readonly Panel trendPage;
         private readonly Panel ledgerPage;
         private readonly SurfacePanel chartCard;
-        private readonly Label chartTitleLabel;
-        private readonly Label sourceTitle;
-        private readonly Label sourceSubtitle;
-        private readonly GlyphButtonControl closeButton;
+        private readonly GlassLabel chartTitleLabel;
+        private readonly GlassLabel sourceTitle;
         private readonly GlyphButtonControl statusButton;
         private readonly GlyphButtonControl dashboardButton;
         private readonly GlyphButtonControl trendTab;
         private readonly GlyphButtonControl ledgerTab;
-        private readonly GlyphButtonControl tokenRange;
+        private readonly GlyphButtonControl heatmapRange;
         private readonly GlyphButtonControl tpsRange;
         private readonly GlyphButtonControl sessionRange;
         private readonly GlyphButtonControl weeklyRange;
         private readonly GlyphButtonControl[] liveStyleTabs = new GlyphButtonControl[3];
-        private readonly SurfacePanel quotaPanel;
         private readonly UsageActivityControl activity;
         private readonly AdditionalUsagePanel additionalUsagePanel;
-        private readonly UsageSourceButton[] sourceButtons = new UsageSourceButton[4];
+        private readonly UsageSourceButton[] sourceButtons = new UsageSourceButton[DockSourceCount];
         private readonly ToolTip sourceToolTip = new ToolTip();
         private readonly QuotaHistory quotaHistory;
         private readonly AnimatedSegmentChrome pageTabChrome;
         private readonly AnimatedSegmentChrome chartRangeChrome;
         private readonly AnimatedSegmentChrome liveStyleChrome;
         private readonly AnimatedSegmentChrome dockThumbChrome;
-        private readonly SpringFloat[] dockWidths = new SpringFloat[4];
         private bool dockAnimating;
+        private bool additionalHandlesWarmed;
+        private int suppressDeactivateUntilTick;
         private UsageSource currentSource;
         private UsageSnapshot currentSnapshot;
         private bool systemRoundedCorners;
         private bool ledgerSelected;
+        private bool heatmapSelected = true;
         private bool quotaChartDirty = true;
         private bool readingQuotaChart;
         private DateTime quotaChartReadAtUtc;
@@ -89,7 +101,7 @@ namespace UsagePeek
             get
             {
                 return Visible && currentSource == UsageSource.Codex && !ledgerSelected &&
-                    activity.Period == UsageChartPeriod.LiveTps;
+                    !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps;
             }
         }
 
@@ -153,9 +165,19 @@ namespace UsagePeek
         private static extern IntPtr SendMessage(
             IntPtr handle, int message, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(
+            IntPtr handle, IntPtr updateRect, IntPtr updateRegion, uint flags);
+
+        private const uint RdwUpdateNow = 0x0100u;
+        private const uint RdwAllChildren = 0x0080u;
+
+        protected override bool DrawGlassOuterRim { get { return false; } }
+
         public MainForm(QuotaHistory quotaHistory = null)
         {
             this.quotaHistory = quotaHistory;
+            UseGlassBackdrop = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw |
@@ -173,28 +195,12 @@ namespace UsagePeek
             AutoScroll = true;
             Padding = new Padding(0);
 
-            sidebar = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
-            sidebar.Paint += PaintProviderDock;
-            Controls.Add(sidebar);
-            dockThumbChrome = new AnimatedSegmentChrome(sidebar, delegate
-            {
-                sidebar.Invalidate();
-                if (!dockAnimating)
-                {
-                    foreach (UsageSourceButton b in sourceButtons) if (b != null) b.Invalidate();
-                }
-            }, 280f, 28f);
-            for (int i = 0; i < dockWidths.Length; i++)
-                dockWidths[i] = new SpringFloat(i == 0 ? 112f : 38f, 280f, 28f);
-            AddSourceButton(sidebar, UsageSource.Codex, "Codex", "ProviderCodex.png", new Rectangle(6, 6, 91, 92));
-            AddSourceButton(sidebar, UsageSource.Antigravity, "Antigravity", "ProviderAntigravity.png", new Rectangle(67, 84, 404, 372));
-            AddSourceButton(sidebar, UsageSource.ClaudeCode, "Claude Code", "ProviderClaude.png", new Rectangle(4, 2, 933, 935));
-            AddSourceButton(sidebar, UsageSource.UstcDeepSeek, "中科大 DeepSeek", "ProviderUstc.jpg", new Rectangle(14, 32, 624, 624));
-            sourceButtons[(int)UsageSource.Codex].Selected = true;
-
+            // --- Row 1: Top Utility Bar ---
             historyButton = new GlyphButtonControl("用量历史", false)
             {
-                VisualStyle = GlyphButtonStyle.Subtle,
+                IconKind = "menu",
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.4f, FontStyle.Regular),
                 AccessibleDescription = "打开每日用量、会话排行与额度趋势"
             };
             historyButton.Click += delegate
@@ -204,18 +210,11 @@ namespace UsagePeek
             };
             Controls.Add(historyButton);
 
-            settingsButton = new GlyphButtonControl("设置", false);
-            settingsButton.VisualStyle = GlyphButtonStyle.Subtle;
-            settingsButton.Click += delegate { RequestSettings(); };
-            Controls.Add(settingsButton);
+            sourceTitle = CreateLabel(this, "Codex", Rectangle.Empty, 11.8f, true);
+            sourceTitle.AccessibleName = "当前用量来源 · Codex";
 
-            closeButton = new GlyphButtonControl("×", false);
-            closeButton.VisualStyle = GlyphButtonStyle.Ghost;
-            closeButton.Font = new Font("Segoe UI", 13f, FontStyle.Regular);
-            closeButton.ForeColor = UiColors.Muted;
-            closeButton.Click += delegate { Hide(); };
-            closeButton.AccessibleName = "关闭用量面板";
-            Controls.Add(closeButton);
+            planPill = new PillLabelControl { Visible = false };
+            Controls.Add(planPill);
 
             pageHeader = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
             pageHeader.Paint += PaintPageHeaderChrome;
@@ -226,15 +225,6 @@ namespace UsagePeek
                 if (trendTab != null) trendTab.Invalidate();
                 if (ledgerTab != null) ledgerTab.Invalidate();
             });
-            sourceTitle = CreateLabel(pageHeader, "Codex", Rectangle.Empty, 17.8f, true, "Segoe UI");
-            sourceTitle.AccessibleName = "当前用量来源 · Codex";
-            sourceSubtitle = CreateLabel(pageHeader, "本机会话统计", Rectangle.Empty, 8.8f, false);
-            sourceSubtitle.ForeColor = UiColors.Muted;
-            sourceSubtitle.TextAlign = ContentAlignment.MiddleRight;
-            sourceSubtitle.Visible = false;
-
-            planPill = new PillLabelControl();
-            pageHeader.Controls.Add(planPill);
 
             trendTab = CreatePageTab("用量走势", delegate { SelectCodexPage(false); });
             ledgerTab = CreatePageTab("累计与估值", delegate { SelectCodexPage(true); });
@@ -242,62 +232,125 @@ namespace UsagePeek
             trendTab.TabIndex = 0;
             ledgerTab.TabIndex = 1;
 
-            codexPanel = new Panel { BackColor = UiColors.Background };
-            codexPanel.Paint += PaintCodexFooterRule;
+            pinButton = new GlyphButtonControl("置顶", false)
+            {
+                VisualStyle = GlyphButtonStyle.CircleIcon,
+                IconKind = "pin",
+                AccessibleName = "窗口置顶",
+                AccessibleDescription = "切换面板是否始终置顶显示"
+            };
+            pinButton.Click += delegate
+            {
+                TopMost = !TopMost;
+                pinButton.Selected = TopMost;
+                sourceToolTip.SetToolTip(pinButton, TopMost ? "已置顶（点击取消）" : "置顶窗口");
+            };
+            sourceToolTip.SetToolTip(pinButton, "置顶窗口");
+            Controls.Add(pinButton);
+
+            closeButton = new GlyphButtonControl("×", false)
+            {
+                VisualStyle = GlyphButtonStyle.CircleIcon,
+                IconKind = "collapse",
+                AccessibleName = "关闭用量面板"
+            };
+            closeButton.Click += delegate { Hide(); };
+            sourceToolTip.SetToolTip(closeButton, "收起面板");
+            Controls.Add(closeButton);
+
+            // --- Row 2: 5-Provider Liquid Glass Capsule Dock ---
+            sidebar = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
+            sidebar.Paint += PaintProviderDock;
+            Controls.Add(sidebar);
+            dockThumbChrome = new AnimatedSegmentChrome(sidebar, delegate
+            {
+                sidebar.Invalidate();
+            }, 380f, 34f);
+
+            AddSourceButton(sidebar, UsageSource.Codex, "Codex", "ProviderCodex.png", new Rectangle(6, 6, 91, 92));
+            AddSourceButton(sidebar, UsageSource.GeminiWeb, "Gemini Web", "GeminiSparkle", new Rectangle(0, 0, 64, 64));
+            AddSourceButton(sidebar, UsageSource.Antigravity, "Antigravity", "ProviderAntigravity.png", new Rectangle(67, 84, 404, 372));
+            AddSourceButton(sidebar, UsageSource.ClaudeCode, "Claude Code", "ProviderClaude.png", new Rectangle(4, 2, 933, 935));
+            AddSourceButton(sidebar, UsageSource.UstcDeepSeek, "中科大 DeepSeek", "ProviderUstc.jpg", new Rectangle(14, 32, 624, 624));
+            sourceButtons[(int)UsageSource.Codex].Selected = true;
+
+            // --- Row 3: Codex 3-Tier Liquid Glass Bento ---
+            codexPanel = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
             Controls.Add(codexPanel);
-            trendPage = new Panel { BackColor = UiColors.Background };
-            ledgerPage = new Panel { BackColor = UiColors.Background, Visible = false };
+            trendPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
+            ledgerPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
             codexPanel.Controls.AddRange(new Control[] { trendPage, ledgerPage });
 
-            quotaPanel = new SurfacePanel { ShowTopRule = false };
-            trendPage.Controls.Add(quotaPanel);
-            primaryCard = new UsageCardControl("5 小时窗口");
-            secondaryCard = new UsageCardControl("7 天窗口");
-            quotaPanel.Controls.Add(primaryCard);
-            quotaPanel.Controls.Add(secondaryCard);
+            // Tier 1: Wide Quota + Token KPI Card (left) & Account + Reset Credit Card (right)
+            quotaHeroCard = new GlassQuotaHeroCard();
+            accountCard = new GlassAccountCard();
+            trendPage.Controls.Add(quotaHeroCard);
+            trendPage.Controls.Add(accountCard);
 
-            chartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 15 };
+            // Tier 2: Full-width Cost Estimate + 18-Bar Monochrome Sparkline
+            costSparklineCard = new GlassCostSparklineCard();
+            costSparklineCard.EstimateAuditRequested += delegate
+            {
+                EventHandler handler = EstimateAuditRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            costSparklineCard.CurrencyToggleRequested += delegate
+            {
+                EventHandler handler = CurrencyToggleRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            sourceToolTip.SetToolTip(costSparklineCard, "点击左侧查看估值对账 · 点击右侧切换 USD / CNY");
+            trendPage.Controls.Add(costSparklineCard);
+
+            // Tier 3: Full-width Token Activity Heatmap / Live TPS / 5h / 7d Glass Card
+            chartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
             chartCard.Paint += PaintChartCardChrome;
             trendPage.Controls.Add(chartCard);
+
             chartRangeChrome = new AnimatedSegmentChrome(chartCard, delegate
             {
-                chartCard.Invalidate();
+                int stripH = ScaleLogical(42);
+                chartCard.Invalidate(new Rectangle(0, 0, chartCard.Width, stripH));
+                if (heatmapRange != null) heatmapRange.Invalidate();
                 if (tpsRange != null) tpsRange.Invalidate();
-                if (tokenRange != null) tokenRange.Invalidate();
                 if (sessionRange != null) sessionRange.Invalidate();
                 if (weeklyRange != null) weeklyRange.Invalidate();
             });
             liveStyleChrome = new AnimatedSegmentChrome(chartCard, delegate
             {
-                chartCard.Invalidate();
+                int stripH = ScaleLogical(42);
+                chartCard.Invalidate(new Rectangle(0, 0, chartCard.Width, stripH));
                 foreach (GlyphButtonControl tab in liveStyleTabs) if (tab != null) tab.Invalidate();
             });
 
-            chartTitleLabel = CreateLabel(chartCard, "实时输出速度 · TPS", Rectangle.Empty, 9.5f, true);
-            chartTitleLabel.ForeColor = UiColors.Secondary;
+            chartTitleLabel = CreateLabel(chartCard, "Token 活动", Rectangle.Empty, 10.8f, true);
+            chartTitleLabel.CardSurface = true;
+            chartTitleLabel.ForeColor = UiColors.Text;
 
+            heatmapRange = CreateHeatmapTab("Token", "热力", "近 28 周每日 Token 活动热力图");
             tpsRange = CreateRangeTab("TPS", "近 " + UsageActivityControl.LiveChartSeconds + " 秒 Codex 实时输出速度（近 5 秒输出均速）", UsageChartPeriod.LiveTps);
-            tokenRange = CreateRangeTab("Token", "近 7 天每日 Token", UsageChartPeriod.Tokens);
             sessionRange = CreateRangeTab("5h", "近 5 小时剩余额度", UsageChartPeriod.SessionQuota);
             weeklyRange = CreateRangeTab("7d", "近 7 天剩余额度", UsageChartPeriod.WeeklyQuota);
+
             liveStyleTabs[0] = CreateLiveStyleTab("K 线", "每秒一根 K 线，展示近 5 秒输出均速的开/高/低/收", LiveChartStyle.Candlesticks);
             liveStyleTabs[1] = CreateLiveStyleTab("柱形", "每秒一根柱形，展示近 5 秒输出均速", LiveChartStyle.Bars);
             liveStyleTabs[2] = CreateLiveStyleTab("折线", "每秒一个采样点，展示近 5 秒输出均速", LiveChartStyle.Line);
             for (int index = 0; index < liveStyleTabs.Length; index++)
                 liveStyleTabs[index].TabIndex = 7 + index;
 
-            activity = new UsageActivityControl { CompactHeader = true };
+            heatmapControl = new GlassHeatmapControl();
+            chartCard.Controls.Add(heatmapControl);
+
+            activity = new UsageActivityControl { CompactHeader = true, Visible = false };
             chartCard.Controls.Add(activity);
 
             SelectLiveStyle(LiveChartStyle.Candlesticks);
-            SelectChartPeriod(UsageChartPeriod.LiveTps);
-
-            statusBanner = new StatusBannerControl();
-            trendPage.Controls.Add(statusBanner);
+            SelectHeatmapMode();
 
             trendPage.TabIndex = ledgerPage.TabIndex = 10;
             historyButton.TabIndex = 6;
 
+            // --- Ledger Page (Cumulative Valuation & Detailed Credits) ---
             totalsPanel = new UsageDetailsControl(true);
             totalsPanel.EstimateAuditRequested += delegate
             {
@@ -308,57 +361,87 @@ namespace UsagePeek
             detailsPanel = new UsageDetailsControl(false);
             ledgerPage.Controls.Add(detailsPanel);
 
-            statusLabel = CreateLabel(codexPanel, "正在准备读取…", Rectangle.Empty, 8.8f, false);
-            statusLabel.ForeColor = UiColors.Muted;
-
-            statusButton = new GlyphButtonControl("系统状态 ↗", false);
-            statusButton.VisualStyle = GlyphButtonStyle.Subtle;
-            statusButton.Click += delegate { OpenUrl("https://status.openai.com/"); };
-
-            dashboardButton = new GlyphButtonControl("官方用量 ↗", false);
-            dashboardButton.VisualStyle = GlyphButtonStyle.Subtle;
-            dashboardButton.Click += delegate { OpenUrl(OfficialUsageUrl); };
-
-            currencyButton = new GlyphButtonControl("$ USD  ·  换算", false);
-            currencyButton.VisualStyle = GlyphButtonStyle.Subtle;
+            currencyButton = new GlyphButtonControl("USD  ·  换算", false)
+            {
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Regular)
+            };
             currencyButton.Click += delegate
             {
                 EventHandler handler = CurrencyToggleRequested;
                 if (handler != null) handler(this, EventArgs.Empty);
             };
+            detailsPanel.Controls.Add(currencyButton);
 
-            refreshButton = new GlyphButtonControl("↻  刷新", true);
-            refreshButton.Click += delegate
+            // --- Codex Footer Bar ---
+            statusLabel = CreateLabel(codexPanel, "正在准备读取…", Rectangle.Empty, 9.2f, false);
+            statusLabel.ForeColor = UiColors.Muted;
+
+            statusButton = new GlyphButtonControl("系统状态 ↗", false)
             {
-                EventHandler handler = RefreshRequested;
-                if (handler != null) handler(this, EventArgs.Empty);
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular)
             };
+            statusButton.Click += delegate { OpenUrl("https://status.openai.com/"); };
 
-            modelUsageButton = new GlyphButtonControl("模型占比", false);
-            modelUsageButton.VisualStyle = GlyphButtonStyle.Subtle;
-            modelUsageButton.Enabled = false;
+            dashboardButton = new GlyphButtonControl("官方用量 ↗", false)
+            {
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular)
+            };
+            dashboardButton.Click += delegate { OpenUrl(OfficialUsageUrl); };
+
+            modelUsageButton = new GlyphButtonControl("模型占比", false)
+            {
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
+                Enabled = false
+            };
             modelUsageButton.Click += delegate
             {
                 EventHandler handler = ModelUsageRequested;
                 if (handler != null) handler(this, EventArgs.Empty);
             };
 
-            repairButton = new GlyphButtonControl("连接帮助", false);
-            repairButton.VisualStyle = GlyphButtonStyle.Subtle;
-            repairButton.Visible = false;
+            repairButton = new GlyphButtonControl("连接帮助", false)
+            {
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
+                Visible = false
+            };
             repairButton.Click += delegate
             {
                 EventHandler handler = RepairRequested;
                 if (handler != null) handler(this, EventArgs.Empty);
             };
 
+            refreshButton = new GlyphButtonControl("↻  刷新", false)
+            {
+                VisualStyle = GlyphButtonStyle.CircleIcon,
+                IconKind = "refresh",
+                AccessibleName = "刷新额度"
+            };
+            refreshButton.Click += delegate
+            {
+                EventHandler handler = RefreshRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            sourceToolTip.SetToolTip(refreshButton, "刷新全部模型用量");
+
             codexPanel.Controls.AddRange(new Control[]
             {
                 statusButton, dashboardButton, modelUsageButton, repairButton, refreshButton
             });
-            detailsPanel.Controls.Add(currencyButton);
+
+            // --- Additional Sources Panel (Gemini Web / Antigravity / Claude Code / USTC) ---
             additionalUsagePanel = new AdditionalUsagePanel();
             additionalUsagePanel.AntigravityPlanChanged += delegate { UpdateHeaderPlanPill(); };
+            additionalUsagePanel.RefreshAllModelsRequested += delegate
+            {
+                EventHandler handler = RefreshRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+                else { Task unused = additionalUsagePanel.RefreshAllModelsAsync(); }
+            };
             additionalUsagePanel.CurrencyToggleRequested += delegate
             {
                 EventHandler handler = CurrencyToggleRequested;
@@ -377,17 +460,28 @@ namespace UsagePeek
             additionalUsagePanel.LiveChartVisibilityChanged += delegate { OnLiveChartVisibilityChanged(); };
             Controls.Add(additionalUsagePanel);
 
+            // Persistent bottom-right circular glass Settings button across all 5 sources
+            settingsButton = new GlyphButtonControl("设置", false)
+            {
+                VisualStyle = GlyphButtonStyle.CircleIcon,
+                IconKind = "settings",
+                AccessibleName = "设置"
+            };
+            settingsButton.Click += delegate { RequestSettings(); };
+            sourceToolTip.SetToolTip(settingsButton, "打开设置");
+            Controls.Add(settingsButton);
+            settingsButton.BringToFront();
+
+            // Drag & keyboard handling
             MouseDown += DragWindow;
             sidebar.MouseDown += HandleSidebarMouseDown;
             codexPanel.MouseDown += DragWindow;
             trendPage.MouseDown += DragWindow;
             ledgerPage.MouseDown += DragWindow;
-            quotaPanel.MouseDown += DragWindow;
             chartCard.MouseDown += DragWindow;
             additionalUsagePanel.MouseDown += DragWindow;
             pageHeader.MouseDown += DragWindow;
             sourceTitle.MouseDown += DragWindow;
-            sourceSubtitle.MouseDown += DragWindow;
             KeyDown += delegate(object sender, KeyEventArgs args)
             {
                 if (args.KeyCode == Keys.Escape)
@@ -402,15 +496,8 @@ namespace UsagePeek
             countdownTimer.Tick += delegate
             {
                 if (!Visible || currentSource != UsageSource.Codex) return;
-                if (!ledgerSelected)
-                {
-                    primaryCard.Invalidate();
-                    secondaryCard.Invalidate();
-                }
-                else
-                {
-                    detailsPanel.Invalidate();
-                }
+                if (!ledgerSelected) quotaHeroCard.Invalidate();
+                else detailsPanel.Invalidate();
             };
             countdownTimer.Start();
 
@@ -424,7 +511,8 @@ namespace UsagePeek
             };
             Deactivate += delegate
             {
-                if (Visible && !refreshButton.Focused) Hide();
+                if (unchecked(Environment.TickCount - suppressDeactivateUntilTick) < 0) return;
+                if (Visible && !TopMost && !refreshButton.Focused) Hide();
             };
             LayoutDashboard();
             UpdateRoundedRegion();
@@ -436,7 +524,7 @@ namespace UsagePeek
             UsageSourceButton button = new UsageSourceButton(title, resource, artwork, source == UsageSource.UstcDeepSeek)
             {
                 DockMode = true,
-                ExternalDockThumb = true,
+                ExternalDockThumb = false,
                 AccessibleDescription = source == UsageSource.UstcDeepSeek ? "中科大 DeepSeek 待接入" : "查看" + title + "用量"
             };
             button.Click += delegate { ShowSource(source); };
@@ -450,9 +538,10 @@ namespace UsagePeek
             if (currentSource == source) return;
             currentSource = source;
             bool showCodex = source == UsageSource.Codex;
+            bool showGeminiWeb = source == UsageSource.GeminiWeb;
             bool showAntigravity = source == UsageSource.Antigravity;
             bool showClaudeCode = source == UsageSource.ClaudeCode;
-            bool showTabs = showCodex || showAntigravity || showClaudeCode;
+            bool showTabs = showCodex || showGeminiWeb || showAntigravity || showClaudeCode;
 
             SuspendLayout();
             try
@@ -461,39 +550,39 @@ namespace UsagePeek
                 foreach (UsageSourceButton button in sourceButtons)
                     button.Selected = button == sourceButtons[(int)source];
                 sourceTitle.Text = sourceButtons[(int)source].Text;
-                sourceTitle.AccessibleName = "当前用量来源 · " + sourceTitle.Text;
+                sourceTitle.AccessibleName = "当前用量来源 · " + sourceButtons[(int)source].Text;
                 codexPanel.Visible = showCodex;
+                pageHeader.Visible = showTabs;
                 trendTab.Visible = showTabs;
                 ledgerTab.Visible = showTabs;
-                sourceSubtitle.Visible = !showTabs;
-                sourceSubtitle.Text = source == UsageSource.UstcDeepSeek ? "待接入" : "本机会话统计";
                 additionalUsagePanel.SetSource(source);
+                if (showGeminiWeb) additionalUsagePanel.SetGeminiWebPage(ledgerSelected);
                 if (showAntigravity) additionalUsagePanel.SetAntigravityPage(ledgerSelected);
                 if (showClaudeCode) additionalUsagePanel.SetClaudeCodePage(ledgerSelected);
                 UpdateHeaderPlanPill();
                 UpdateSourceHeaderAndBody();
                 SyncPageTabThumb(false);
                 pageHeader.Invalidate();
+                settingsButton.BringToFront();
             }
             finally { ResumeLayout(true); }
             AnimateDockToCurrentSource(UiMotion.ShouldAnimate(sidebar));
             if (showCodex)
             {
-                primaryCard.ReplayEntrance(45);
-                secondaryCard.ReplayEntrance(95);
+                quotaHeroCard.ReplayEntrance();
                 LoadQuotaChart();
             }
-            else if (showAntigravity || showClaudeCode)
+            else if (showGeminiWeb || showAntigravity || showClaudeCode)
             {
                 additionalUsagePanel.ReplayRingsEntrance(45);
             }
             OnLiveChartVisibilityChanged();
         }
 
-        private static Label CreateLabel(Control parent, string text, Rectangle bounds, float size, bool bold,
+        private static GlassLabel CreateLabel(Control parent, string text, Rectangle bounds, float size, bool bold,
             string family = "Microsoft YaHei UI")
         {
-            Label label = new Label
+            GlassLabel label = new GlassLabel
             {
                 Bounds = bounds,
                 Text = text,
@@ -514,7 +603,7 @@ namespace UsagePeek
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular),
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab
             };
             tab.Click += select;
@@ -531,10 +620,11 @@ namespace UsagePeek
             ledgerPage.Visible = showLedger;
             trendTab.Selected = !showLedger;
             ledgerTab.Selected = showLedger;
-            ApplyQuotaCardLayout();
+            ApplyChartSwitcherLayout();
             codexPanel.ResumeLayout(false);
             if (additionalUsagePanel != null)
             {
+                additionalUsagePanel.SetGeminiWebPage(showLedger);
                 additionalUsagePanel.SetAntigravityPage(showLedger);
                 additionalUsagePanel.SetClaudeCodePage(showLedger);
             }
@@ -549,18 +639,35 @@ namespace UsagePeek
             OnLiveChartVisibilityChanged();
         }
 
+        private GlyphButtonControl CreateHeatmapTab(string text, string displayText, string description)
+        {
+            GlyphButtonControl tab = new GlyphButtonControl(text, false)
+            {
+                VisualCaption = displayText,
+                VisualStyle = GlyphButtonStyle.Segment,
+                ExternalSegmentThumb = true,
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold),
+                AccessibleRole = AccessibleRole.PageTab,
+                AccessibleDescription = description,
+                TabIndex = 2
+            };
+            tab.Click += delegate { SelectHeatmapMode(); };
+            chartCard.Controls.Add(tab);
+            return tab;
+        }
+
         private GlyphButtonControl CreateRangeTab(string text, string label, UsageChartPeriod period)
         {
             GlyphButtonControl tab = new GlyphButtonControl(text, false)
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Segoe UI", 9.0f, FontStyle.Regular),
+                Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = label
             };
             tab.Click += delegate { SelectChartPeriod(period); };
-            tab.TabIndex = period == UsageChartPeriod.LiveTps ? 2 : (int)period + 3;
+            tab.TabIndex = period == UsageChartPeriod.LiveTps ? 3 : (int)period + 4;
             chartCard.Controls.Add(tab);
             return tab;
         }
@@ -571,7 +678,7 @@ namespace UsagePeek
             {
                 VisualStyle = GlyphButtonStyle.Segment,
                 ExternalSegmentThumb = true,
-                Font = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular),
+                Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold),
                 AccessibleRole = AccessibleRole.PageTab,
                 AccessibleDescription = label
             };
@@ -589,17 +696,41 @@ namespace UsagePeek
             SyncLiveStyleThumb(true);
         }
 
+        private void SelectHeatmapMode()
+        {
+            heatmapSelected = true;
+            activity.SetPeriod(UsageChartPeriod.Tokens);
+            heatmapRange.Selected = true;
+            tpsRange.Selected = false;
+            sessionRange.Selected = false;
+            weeklyRange.Selected = false;
+            heatmapControl.Visible = true;
+            activity.Visible = false;
+            if (chartTitleLabel != null) chartTitleLabel.Text = "Token 活动";
+            UpdateLiveStyleVisibility();
+            SyncChartRangeThumb(true);
+            chartCard.Invalidate();
+            OnLiveChartVisibilityChanged();
+        }
+
         private void SelectChartPeriod(UsageChartPeriod period)
         {
+            if (period == UsageChartPeriod.Tokens)
+            {
+                SelectHeatmapMode();
+                return;
+            }
+            heatmapSelected = false;
             activity.SetPeriod(period);
+            heatmapRange.Selected = false;
             tpsRange.Selected = period == UsageChartPeriod.LiveTps;
-            tokenRange.Selected = period == UsageChartPeriod.Tokens;
             sessionRange.Selected = period == UsageChartPeriod.SessionQuota;
             weeklyRange.Selected = period == UsageChartPeriod.WeeklyQuota;
+            heatmapControl.Visible = false;
+            activity.Visible = true;
             if (chartTitleLabel != null)
             {
-                chartTitleLabel.Text = period == UsageChartPeriod.Tokens ? "近 7 天 Token"
-                    : period == UsageChartPeriod.SessionQuota ? "5 小时额度 · 剩余"
+                chartTitleLabel.Text = period == UsageChartPeriod.SessionQuota ? "5 小时额度 · 剩余"
                     : period == UsageChartPeriod.WeeklyQuota ? "7 天额度 · 剩余"
                     : "实时输出速度 · TPS";
             }
@@ -613,95 +744,99 @@ namespace UsagePeek
         private void SyncPageTabThumb(bool allowAnimate)
         {
             if (pageTabChrome == null || pageHeader == null) return;
-            int w = UiDrawing.LogicalWidth(pageHeader);
-            if (w < 180) w = ContentWidth;
-            float x = ledgerSelected ? w - 91 : w - 174;
-            float width = ledgerSelected ? 89f : 83f;
+            float x = ledgerSelected ? 79f : 2f;
+            float width = ledgerSelected ? 81f : 75f;
             pageTabChrome.SetTarget(x, width, allowAnimate);
+        }
+
+        private void GetChartRangeLayout(int cardWidth, bool weeklyOnly, out int trackX, out int trackW, out int[] xs, out int[] ws)
+        {
+            if (weeklyOnly)
+            {
+                ws = new[] { 50, 50, 44 };
+                trackW = 50 + 50 + 44 + 4;
+            }
+            else
+            {
+                ws = new[] { 48, 48, 42, 42 };
+                trackW = 48 + 48 + 42 + 42 + 4;
+            }
+            trackX = Math.Max(190, cardWidth - 16 - trackW);
+            xs = new int[ws.Length];
+            int cursor = trackX + 2;
+            for (int i = 0; i < ws.Length; i++)
+            {
+                xs[i] = cursor;
+                cursor += ws[i];
+            }
         }
 
         private void SyncChartRangeThumb(bool allowAnimate)
         {
             if (chartRangeChrome == null || chartCard == null) return;
             int cardWidth = UiDrawing.LogicalWidth(chartCard);
-            if (cardWidth < 40) cardWidth = ContentWidth;
+            if (cardWidth < 200) cardWidth = ContentWidth;
             bool weeklyOnly = IsWeeklyOnly();
-            int segInnerWidth = cardWidth - 28;
-            int segCount = weeklyOnly ? 3 : 4;
-            int segW = segInnerWidth / segCount;
-            int index = activity.Period == UsageChartPeriod.LiveTps ? 0
-                : activity.Period == UsageChartPeriod.Tokens ? 1
+            int trackX, trackW;
+            int[] xs, ws;
+            GetChartRangeLayout(cardWidth, weeklyOnly, out trackX, out trackW, out xs, out ws);
+            int index = heatmapSelected ? 0
+                : activity.Period == UsageChartPeriod.LiveTps ? 1
                 : weeklyOnly ? 2
                 : activity.Period == UsageChartPeriod.SessionQuota ? 2 : 3;
-            int x = 14 + segW * index;
-            int width = index == segCount - 1 ? segInnerWidth - segW * (segCount - 1) : segW;
-            chartRangeChrome.SetTarget(x, width, allowAnimate);
+            chartRangeChrome.SetTarget(xs[index], ws[index], allowAnimate);
         }
 
         private void SyncLiveStyleThumb(bool allowAnimate)
         {
             if (liveStyleChrome == null || chartCard == null) return;
             int cardWidth = UiDrawing.LogicalWidth(chartCard);
-            if (cardWidth < 180) cardWidth = ContentWidth;
+            if (cardWidth < 200) cardWidth = ContentWidth;
+            int trackX, trackW;
+            int[] xs, ws;
+            GetChartRangeLayout(cardWidth, IsWeeklyOnly(), out trackX, out trackW, out xs, out ws);
+            int styleTrackX = Math.Max(164, trackX - 8 - 142);
             int index = activity.LiveStyle == LiveChartStyle.Candlesticks ? 0
                 : activity.LiveStyle == LiveChartStyle.Bars ? 1 : 2;
-            liveStyleChrome.SetTarget(cardWidth - 14 - 144 + index * 48, 48f, allowAnimate);
+            liveStyleChrome.SetTarget(styleTrackX + 2 + index * 46, 46f, allowAnimate);
+        }
+
+        private static float DockPillX(int index)
+        {
+            float x = DockInset;
+            for (int i = 0; i < index && i < DockPillWidths.Length; i++)
+                x += DockPillWidths[i] + DockGap;
+            return x;
         }
 
         private void HandleSidebarMouseDown(object sender, MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
-            if (dockAnimating)
+            float scale = Math.Max(1f, DpiScaleFactor);
+            float lx = e.X / scale;
+            for (int i = 0; i < DockPillWidths.Length; i++)
             {
-                float scale = Math.Max(1f, DpiScaleFactor);
-                float lx = e.X / scale;
-                float[] widths = ComputeCurrentDockWidths();
-                float cursorX = 3f;
-                for (int i = 0; i < widths.Length; i++)
+                float px = DockPillX(i);
+                if (lx >= px && lx <= px + DockPillWidths[i])
                 {
-                    if (lx >= cursorX && lx <= cursorX + widths[i])
-                    {
-                        ShowSource((UsageSource)i);
-                        return;
-                    }
-                    cursorX += widths[i] + 2f;
+                    ShowSource((UsageSource)i);
+                    return;
                 }
             }
             DragWindow(sender, e);
         }
 
-        private float[] ComputeCurrentDockWidths()
-        {
-            const float dockTotalButtonsWidth = 226f; // 112 + 38 * 3
-            float[] result = new float[sourceButtons.Length];
-            float sum = 0f;
-            for (int i = 0; i < dockWidths.Length; i++) sum += dockWidths[i].Value;
-            float norm = sum > 1f ? dockTotalButtonsWidth / sum : 1f;
-            float remaining = dockTotalButtonsWidth;
-            for (int i = 0; i < sourceButtons.Length; i++)
-            {
-                float w = i == sourceButtons.Length - 1
-                    ? Math.Max(30f, remaining)
-                    : Math.Max(30f, dockWidths[i].Value * norm);
-                remaining -= w;
-                result[i] = w;
-            }
-            return result;
-        }
-
         private void ApplySettledDockButtonBounds()
         {
-            int active = (int)currentSource;
-            int cursorX = 3;
             sidebar.SuspendLayout();
             try
             {
                 for (int i = 0; i < sourceButtons.Length; i++)
                 {
-                    int w = i == active ? 112 : 38;
-                    Rectangle target = new Rectangle(ScaleLogical(cursorX), ScaleLogical(3), ScaleLogical(w), ScaleLogical(30));
+                    int x = (int)Math.Round(DockPillX(i));
+                    int w = DockPillWidths[i];
+                    Rectangle target = new Rectangle(ScaleLogical(x), ScaleLogical(1), ScaleLogical(w), ScaleLogical(34));
                     if (sourceButtons[i].Bounds != target) sourceButtons[i].Bounds = target;
-                    cursorX += w + 2;
                 }
             }
             finally { sidebar.ResumeLayout(false); }
@@ -710,51 +845,46 @@ namespace UsagePeek
         private void AnimateDockToCurrentSource(bool allowAnimate)
         {
             int active = (int)currentSource;
-            float targetX = 3f;
-            for (int i = 0; i < active; i++) targetX += 38f + 2f;
-            ApplySettledDockButtonBounds();
+            float targetX = DockPillX(active);
+            float targetW = DockPillWidths[active];
             if (!allowAnimate)
             {
                 FinishDockAnimation();
                 return;
             }
-            for (int i = 0; i < dockWidths.Length; i++)
-                dockWidths[i].Target = i == active ? 112f : 38f;
-            dockThumbChrome.SetTargetExternal(targetX, 112f, false);
+            dockThumbChrome.SetTargetExternal(targetX, targetW, false);
             dockAnimating = true;
-            for (int i = 0; i < sourceButtons.Length; i++)
-                if (sourceButtons[i] != null && sourceButtons[i].Visible) sourceButtons[i].Visible = false;
-            UiMotionHub.Register(dockWidths, sidebar, StepDockMorph);
+            sidebar.SuspendLayout();
+            try
+            {
+                for (int i = 0; i < sourceButtons.Length; i++)
+                    if (sourceButtons[i] != null && sourceButtons[i].Visible) sourceButtons[i].Visible = false;
+            }
+            finally { sidebar.ResumeLayout(false); }
+            UiMotionHub.Register(dockThumbChrome, sidebar, StepDockGlide);
             sidebar.Invalidate();
         }
 
         private void FinishDockAnimation()
         {
-            UiMotionHub.Unregister(dockWidths);
+            UiMotionHub.Unregister(dockThumbChrome);
             dockAnimating = false;
             int active = (int)currentSource;
-            float targetX = 3f;
-            for (int i = 0; i < active; i++) targetX += 38f + 2f;
-            for (int i = 0; i < dockWidths.Length; i++)
-                dockWidths[i].Snap(i == active ? 112f : 38f);
-            dockThumbChrome.SetTargetExternal(targetX, 112f, true);
+            dockThumbChrome.SetTargetExternal(DockPillX(active), DockPillWidths[active], true);
             ApplySettledDockButtonBounds();
             for (int i = 0; i < sourceButtons.Length; i++)
                 if (sourceButtons[i] != null && !sourceButtons[i].Visible) sourceButtons[i].Visible = true;
             sidebar.Invalidate();
         }
 
-        private bool StepDockMorph(float dt)
+        private bool StepDockGlide(float dt)
         {
             if (IsDisposed || Disposing || sidebar.IsDisposed || !UiMotion.ShouldAnimate(sidebar))
             {
                 FinishDockAnimation();
                 return false;
             }
-            bool moving = false;
-            for (int i = 0; i < dockWidths.Length; i++)
-                moving |= dockWidths[i].Step(dt);
-            moving |= dockThumbChrome.StepExternal(dt);
+            bool moving = dockThumbChrome.StepExternal(dt);
             if (!moving)
             {
                 FinishDockAnimation();
@@ -764,53 +894,61 @@ namespace UsagePeek
             return true;
         }
 
-        private void SyncDockThumb(bool allowAnimate)
-        {
-            if (dockThumbChrome == null) return;
-            int active = (int)currentSource;
-            float targetX = 3f;
-            for (int i = 0; i < active; i++) targetX += 38f + 2f;
-            dockThumbChrome.SetTargetExternal(targetX, 112f, !allowAnimate);
-        }
-
         private void ReplayCodexEntrance()
         {
             if (!UiMotion.ShouldAnimate(this)) return;
-            primaryCard.ReplayEntrance(0);
-            secondaryCard.ReplayEntrance(55);
-            activity.ReplayReveal();
+            quotaHeroCard.ReplayEntrance();
+            if (!heatmapSelected) activity.ReplayReveal();
         }
 
         private void UpdateLiveStyleVisibility()
         {
-            bool show = !ledgerSelected && activity.Period == UsageChartPeriod.LiveTps;
-            foreach (GlyphButtonControl tab in liveStyleTabs) tab.Visible = show;
+            bool show = !ledgerSelected && !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps;
+            foreach (GlyphButtonControl tab in liveStyleTabs)
+            {
+                tab.Visible = show;
+                if (show) tab.BringToFront();
+            }
             if (chartTitleLabel != null) chartTitleLabel.Visible = true;
             if (chartCard != null) chartCard.Invalidate();
         }
 
         private void PaintProviderDock(object sender, PaintEventArgs e)
         {
+            if (!dockAnimating) return;
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(sidebar, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            int w = UiDrawing.LogicalWidth(sidebar);
             int h = UiDrawing.LogicalHeight(sidebar);
-            dockThumbChrome.Paint(e.Graphics, new Rectangle(0, 0, w - 1, h - 1), 11, 9);
-            if (dockAnimating)
+            int active = (int)currentSource;
+
+            // Compute gliding active capsule first and clip it out of inactive slots so glass alpha never doubles
+            RectangleF thumb = dockThumbChrome.CurrentThumb(1, h - 2);
+            RectangleF thumbPill = new RectangleF(thumb.X + 1f, thumb.Y + 1f, Math.Max(4f, thumb.Width - 2f), Math.Max(4f, thumb.Height - 2f));
+            float thumbRadius = Math.Min(thumbPill.Width, thumbPill.Height) * 0.5f;
+            using (GraphicsPath thumbPath = UiDrawing.RoundedRectangleF(thumbPill, thumbRadius))
             {
-                float[] widths = ComputeCurrentDockWidths();
-                int active = (int)currentSource;
-                float cursorX = 3f;
+                GraphicsState slotState = e.Graphics.Save();
+                e.Graphics.SetClip(thumbPath, CombineMode.Exclude);
                 for (int i = 0; i < sourceButtons.Length; i++)
                 {
-                    if (sourceButtons[i] != null)
-                    {
-                        sourceButtons[i].PaintDockContent(
-                            e.Graphics, sidebar, new RectangleF(cursorX, 3f, widths[i], 30f),
-                            i == active, false, false, false, true);
-                    }
-                    cursorX += widths[i] + 2f;
+                    RectangleF slot = new RectangleF(DockPillX(i) + 1f, 2f, DockPillWidths[i] - 2f, h - 4f);
+                    UiDrawing.DrawGlassCapsule(e.Graphics, slot, false, false, false);
+                }
+                e.Graphics.Restore(slotState);
+            }
+
+            // Paint the gliding luminous active Liquid Glass capsule once over clean backdrop
+            UiDrawing.DrawGlassCapsule(e.Graphics, thumbPill, true, false, false);
+
+            // Paint icons + labels cleanly on top (drawOwnPill=false so capsules are never double-painted)
+            for (int i = 0; i < sourceButtons.Length; i++)
+            {
+                if (sourceButtons[i] != null)
+                {
+                    sourceButtons[i].PaintDockContent(
+                        e.Graphics, sidebar, new RectangleF(DockPillX(i), 1f, DockPillWidths[i], h - 2f),
+                        i == active, false, false, false, true);
                 }
             }
             e.Graphics.Restore(state);
@@ -818,14 +956,13 @@ namespace UsagePeek
 
         private void PaintPageHeaderChrome(object sender, PaintEventArgs e)
         {
-            if (currentSource != UsageSource.Codex &&
-                currentSource != UsageSource.Antigravity &&
-                currentSource != UsageSource.ClaudeCode) return;
+            if (!pageHeader.Visible) return;
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(pageHeader, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int w = UiDrawing.LogicalWidth(pageHeader);
-            pageTabChrome.Paint(e.Graphics, new Rectangle(w - 176, 3, 176, 32), 9, 7);
+            int h = UiDrawing.LogicalHeight(pageHeader);
+            pageTabChrome.Paint(e.Graphics, new Rectangle(0, 1, Math.Max(4, w - 1), Math.Max(4, h - 2)), 13, 11);
             e.Graphics.Restore(state);
         }
 
@@ -835,22 +972,17 @@ namespace UsagePeek
             UiDrawing.BeginLogicalPaint(chartCard, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int w = UiDrawing.LogicalWidth(chartCard);
-            int h = UiDrawing.LogicalHeight(chartCard);
-            if (!ledgerSelected && activity.Period == UsageChartPeriod.LiveTps && w > 180)
-            {
-                liveStyleChrome.Paint(e.Graphics, new Rectangle(w - 14 - 146, 10, 146, 26), 8, 6);
-            }
-            chartRangeChrome.Paint(e.Graphics, new Rectangle(12, h - 40, Math.Max(1, w - 24), 30), 9, 7);
-            e.Graphics.Restore(state);
-        }
+            bool weeklyOnly = IsWeeklyOnly();
+            int trackX, trackW;
+            int[] xs, ws;
+            GetChartRangeLayout(w, weeklyOnly, out trackX, out trackW, out xs, out ws);
+            chartRangeChrome.Paint(e.Graphics, new Rectangle(trackX, 11, trackW, 28), 14, 12);
 
-        private void PaintCodexFooterRule(object sender, PaintEventArgs e)
-        {
-            GraphicsState state = e.Graphics.Save();
-            UiDrawing.BeginLogicalPaint(codexPanel, e.Graphics);
-            int w = UiDrawing.LogicalWidth(codexPanel);
-            using (Pen divider = new Pen(UiDrawing.WithAlpha(UiColors.Border, UiTheme.IsDark ? 110 : 145)))
-                e.Graphics.DrawLine(divider, 0, 452, w, 452);
+            if (!ledgerSelected && !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps && w > 240)
+            {
+                int styleTrackX = Math.Max(164, trackX - 8 - 142);
+                liveStyleChrome.Paint(e.Graphics, new Rectangle(styleTrackX, 11, 142, 28), 14, 12);
+            }
             e.Graphics.Restore(state);
         }
 
@@ -875,13 +1007,100 @@ namespace UsagePeek
             if (currentSource == UsageSource.Antigravity) UpdateHeaderPlanPill();
         }
 
+        public Task RefreshAdditionalSourcesAsync()
+        {
+            return additionalUsagePanel == null
+                ? Task.FromResult(0)
+                : additionalUsagePanel.RefreshAllModelsAsync();
+        }
+
+        internal void WarmForInstantOpen(Screen screen)
+        {
+            if (IsDisposed || Disposing) return;
+            PrepareForScreen(screen ?? Screen.PrimaryScreen);
+            if (!additionalHandlesWarmed)
+            {
+                CreateChildHandles(this);
+                additionalHandlesWarmed = true;
+                for (int i = 0; i < sourceButtons.Length; i++)
+                    if (sourceButtons[i] != null) sourceButtons[i].WarmDockIcon(sidebar);
+                WarmPaintPipeline();
+            }
+        }
+
+        private void WarmPaintPipeline()
+        {
+            try
+            {
+                WarmControlPaint(historyButton);
+                WarmControlPaint(planPill);
+                if (sourceButtons.Length > 0) WarmControlPaint(sourceButtons[0]);
+                WarmControlPaint(quotaHeroCard);
+                WarmControlPaint(accountCard);
+                WarmControlPaint(costSparklineCard);
+                WarmControlPaint(heatmapControl);
+            }
+            catch { }
+        }
+
+        private static void WarmControlPaint(Control control)
+        {
+            if (control == null || control.IsDisposed || !control.IsHandleCreated) return;
+            int w = Math.Max(4, Math.Min(64, control.Width));
+            int h = Math.Max(4, Math.Min(64, control.Height));
+            using (Bitmap scratch = new Bitmap(w, h))
+            using (Graphics g = Graphics.FromImage(scratch))
+            {
+                System.Reflection.MethodInfo onPaint = typeof(Control).GetMethod(
+                    "OnPaint",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                if (onPaint != null)
+                {
+                    using (PaintEventArgs args = new PaintEventArgs(g, new Rectangle(0, 0, w, h)))
+                        onPaint.Invoke(control, new object[] { args });
+                }
+            }
+        }
+
+        private void FlushInitialPaint()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated || !Visible) return;
+            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RdwUpdateNow | RdwAllChildren);
+        }
+
         private void UpdateHeaderPlanPill()
         {
             if (currentSource == UsageSource.Codex)
             {
-                planPill.Visible = true;
-                if (currentSnapshot != null)
-                    planPill.SetValue(currentSnapshot.PlanType, UiDrawing.UsageColor(HighestUsage(currentSnapshot)));
+                if (currentSnapshot != null && !string.IsNullOrWhiteSpace(currentSnapshot.PlanType))
+                {
+                    planPill.Visible = true;
+                    Color accent = currentSnapshot.Primary == null && currentSnapshot.Secondary == null
+                        ? UiColors.Accent : UiDrawing.UsageColor(HighestUsage(currentSnapshot));
+                    planPill.SetValue(currentSnapshot.PlanType, accent);
+                }
+                else
+                {
+                    planPill.Visible = false;
+                }
+                PositionHeaderTitleAndPlanPill();
+                return;
+            }
+            if (currentSource == UsageSource.GeminiWeb)
+            {
+                UsageSnapshot gw = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentGeminiWebQuota;
+                if (gw != null && !string.IsNullOrWhiteSpace(gw.PlanType))
+                {
+                    planPill.Visible = true;
+                    Color accent = gw.Primary == null && gw.Secondary == null
+                        ? UiColors.Accent : UiDrawing.UsageColor(HighestUsage(gw));
+                    planPill.SetValue(gw.PlanType, accent);
+                }
+                else
+                {
+                    planPill.Visible = false;
+                }
+                PositionHeaderTitleAndPlanPill();
                 return;
             }
             if (currentSource == UsageSource.Antigravity)
@@ -896,6 +1115,7 @@ namespace UsagePeek
                 {
                     planPill.Visible = false;
                 }
+                PositionHeaderTitleAndPlanPill();
                 return;
             }
             if (currentSource == UsageSource.ClaudeCode)
@@ -912,10 +1132,35 @@ namespace UsagePeek
                 {
                     planPill.Visible = false;
                 }
-                UpdateSourceHeaderAndBody();
+                PositionHeaderTitleAndPlanPill();
+                return;
+            }
+            if (currentSource == UsageSource.UstcDeepSeek)
+            {
+                planPill.Visible = true;
+                planPill.SetValue("待接入", UiColors.Muted);
+                PositionHeaderTitleAndPlanPill();
                 return;
             }
             planPill.Visible = false;
+            PositionHeaderTitleAndPlanPill();
+        }
+
+        private void PositionHeaderTitleAndPlanPill()
+        {
+            if (sourceTitle == null || planPill == null) return;
+            bool hasTabs = currentSource != UsageSource.UstcDeepSeek;
+            int maxRight = hasTabs ? 308 : (DashboardWidth - ContentInset - 72);
+            int startX = 108;
+            int measuredTitleW = UiDrawing.MeasureCrispText(sourceTitle.Text ?? string.Empty, "Microsoft YaHei UI", 11.8f, FontStyle.Bold).Width + 4;
+            int desiredPillW = planPill.Visible ? Math.Min(122, planPill.MeasureRequiredWidth()) : 0;
+            int minPillRoom = planPill.Visible ? Math.Min(desiredPillW, 88) + 6 : 0;
+            int maxTitleW = Math.Max(60, maxRight - startX - minPillRoom);
+            int titleW = Math.Max(46, Math.Min(maxTitleW, measuredTitleW));
+            int pillW = planPill.Visible ? Math.Max(50, Math.Min(desiredPillW, maxRight - startX - titleW - 6)) : 0;
+            SetBounds(sourceTitle, startX, 12, titleW, 30);
+            if (planPill.Visible)
+                SetBounds(planPill, startX + titleW + 6, 14, pillW, 26);
         }
 
         private static Color ResolveAntigravityPlanAccent(SourceQuotaSnapshot snapshot)
@@ -945,7 +1190,7 @@ namespace UsagePeek
         private async void LoadQuotaChart()
         {
             if (quotaHistory == null || !quotaChartDirty || readingQuotaChart || ledgerSelected ||
-                !Visible || currentSource != UsageSource.Codex ||
+                heatmapSelected || !Visible || currentSource != UsageSource.Codex ||
                 (activity.Period != UsageChartPeriod.SessionQuota && activity.Period != UsageChartPeriod.WeeklyQuota))
                 return;
             readingQuotaChart = true;
@@ -992,6 +1237,37 @@ namespace UsagePeek
             UpdateHeaderPlanPill();
         }
 
+        internal void ConfigureGeminiWebForTesting(
+            Func<UsageSnapshot> loadOverride,
+            Func<System.Threading.CancellationToken, Task<UsageSnapshot>> refreshOverride,
+            Func<DateTime, DateTime, List<QuotaHistorySample>> historyOverride)
+        {
+            additionalUsagePanel.ConfigureGeminiWebForTesting(loadOverride, refreshOverride, historyOverride);
+        }
+
+        internal void SetGeminiWebPreviewForTesting(
+            UsageSnapshot quota,
+            IList<QuotaHistorySample> quotaHistorySamples = null,
+            DateTime? quotaHistoryUntilUtc = null,
+            Func<System.Threading.CancellationToken, Task<UsageSnapshot>> refreshOverride = null,
+            Func<UsageSnapshot> loadOverride = null,
+            Func<DateTime, DateTime, List<QuotaHistorySample>> historyOverride = null)
+        {
+            additionalUsagePanel.SetGeminiWebPreviewForTesting(
+                quota, quotaHistorySamples, quotaHistoryUntilUtc, refreshOverride, loadOverride, historyOverride);
+            UpdateHeaderPlanPill();
+        }
+
+        internal Task TriggerAdditionalRefreshForTestingAsync()
+        {
+            return additionalUsagePanel.TriggerRefreshForTestingAsync();
+        }
+
+        internal void PollGeminiWebCacheForTesting()
+        {
+            additionalUsagePanel.PollGeminiWebCacheForTesting();
+        }
+
         protected override void OnWorkingAreaFitted()
         {
             LayoutDashboard();
@@ -1006,86 +1282,83 @@ namespace UsagePeek
 
         private void UpdateSourceHeaderAndBody()
         {
-            bool isCodex = currentSource == UsageSource.Codex;
-            bool isAntigravity = currentSource == UsageSource.Antigravity;
-            bool isClaudeCode = currentSource == UsageSource.ClaudeCode;
-            int titleW = isCodex ? 92
-                : isAntigravity ? 156
-                : isClaudeCode ? (planPill.Visible ? 176 : 238)
-                : ContentWidth - 140;
-            int pillX = isClaudeCode ? 180 : isAntigravity ? 160 : 94;
-            int pillW = isClaudeCode ? 60 : 80;
-            SetBounds(sourceTitle, 2, 0, titleW, 38);
-            SetBounds(planPill, pillX, 6, pillW, 26);
-            int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 112 : 520;
-            Rectangle targetPanel = new Rectangle(ScaleLogical(ContentInset), ScaleLogical(102),
+            PositionHeaderTitleAndPlanPill();
+            int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 128 : BodyHeight;
+            Rectangle targetPanel = new Rectangle(ScaleLogical(ContentInset), ScaleLogical(BodyTop),
                 ScaleLogical(ContentWidth), ScaleLogical(sourceHeight));
             if (additionalUsagePanel.Bounds != targetPanel)
             {
                 additionalUsagePanel.Bounds = targetPanel;
                 additionalUsagePanel.Arrange(DpiScaleFactor);
             }
+            settingsButton.BringToFront();
         }
 
         private void LayoutDashboard(bool snapDock = true)
         {
             if (additionalUsagePanel == null) return;
-            const int dockWidth = 238;
-            SetBounds(sidebar, ContentInset, 14, dockWidth, 36);
+
+            // Row 1: Top bar
+            SetBounds(historyButton, ContentInset, 12, 88, 30);
+            PositionHeaderTitleAndPlanPill();
+            SetBounds(pageHeader, 312, 12, 162, 30);
+            SetBounds(trendTab, 2, 2, 75, 26);
+            SetBounds(ledgerTab, 79, 2, 81, 26);
+            SetBounds(pinButton, DashboardWidth - ContentInset - 66, 12, 30, 30);
+            SetBounds(closeButton, DashboardWidth - ContentInset - 30, 12, 30, 30);
+
+            // Row 2: 5-provider glass capsule dock
+            SetBounds(sidebar, ContentInset, 50, ContentWidth, 36);
             if (snapDock && !dockAnimating)
             {
                 FinishDockAnimation();
             }
 
-            SetBounds(historyButton, DashboardWidth - ContentInset - 156, 16, 72, 32);
-            SetBounds(settingsButton, DashboardWidth - ContentInset - 80, 16, 48, 32);
-            SetBounds(closeButton, DashboardWidth - ContentInset - 28, 16, 28, 32);
+            // Row 3: Codex 3-tier Liquid Glass Bento
+            SetBounds(codexPanel, ContentInset, BodyTop, ContentWidth, BodyHeight);
+            SetBounds(trendPage, 0, 0, ContentWidth, 544);
+            SetBounds(ledgerPage, 0, 0, ContentWidth, 544);
 
-            SetBounds(pageHeader, ContentInset, 58, ContentWidth, 38);
-            bool isCodex = currentSource == UsageSource.Codex;
-            bool isAntigravity = currentSource == UsageSource.Antigravity;
-            bool isClaudeCode = currentSource == UsageSource.ClaudeCode;
-            int titleW = isCodex ? 92
-                : isAntigravity ? 156
-                : isClaudeCode ? (planPill.Visible ? 176 : 238)
-                : ContentWidth - 140;
-            int pillX = isClaudeCode ? 180 : isAntigravity ? 160 : 94;
-            int pillW = isClaudeCode ? 60 : 80;
-            SetBounds(sourceTitle, 2, 0, titleW, 38);
-            SetBounds(planPill, pillX, 6, pillW, 26);
-            SetBounds(trendTab, ContentWidth - 175, 3, 84, 32);
-            SetBounds(ledgerTab, ContentWidth - 91, 3, 90, 32);
-            SetBounds(sourceSubtitle, ContentWidth - 138, 5, 136, 28);
+            const int heroW = 352;
+            const int heroH = 180;
+            SetBounds(quotaHeroCard, 0, 0, heroW, heroH);
+            SetBounds(accountCard, heroW + BentoGap, 0, ContentWidth - heroW - BentoGap, heroH);
 
-            SetBounds(codexPanel, ContentInset, 102, ContentWidth, 520);
-            SetBounds(trendPage, 0, 0, ContentWidth, 448);
-            SetBounds(ledgerPage, 0, 0, ContentWidth, 448);
+            SetBounds(costSparklineCard, 0, heroH + BentoGap, ContentWidth, 110);
 
-            SetBounds(quotaPanel, 0, 0, ContentWidth, UsageCardControl.RowHeight + 2);
-            SetBounds(chartCard, 0, 132, ContentWidth, 276);
-            SetBounds(chartTitleLabel, 14, 11, 200, 24);
-            SetBounds(activity, 14, 38, ContentWidth - 28, 194);
-            SetBounds(statusBanner, 0, 415, ContentWidth, 32);
+            const int chartTop = heroH + BentoGap + 110 + BentoGap; // 310
+            const int chartH = 232;
+            SetBounds(chartCard, 0, chartTop, ContentWidth, chartH);
+            SetBounds(chartTitleLabel, 16, 12, 166, 26);
+            SetBounds(heatmapControl, 16, 46, ContentWidth - 32, chartH - 56);
+            SetBounds(activity, 16, 44, ContentWidth - 32, chartH - 50);
 
+            // Ledger page
             SetBounds(totalsPanel, 0, 0, ContentWidth, 98);
-            SetBounds(detailsPanel, 0, 108, ContentWidth, 336);
-            SetBounds(currencyButton, ContentWidth - 142, 12, 126, 30);
+            SetBounds(detailsPanel, 0, 108, ContentWidth, 426);
+            SetBounds(currencyButton, ContentWidth - 148, 12, 132, 32);
 
-            SetBounds(statusLabel, 2, 457, ContentWidth - 4, 21);
-            const int actionsY = 483;
-            SetBounds(statusButton, 0, actionsY, 86, 34);
-            SetBounds(dashboardButton, 92, actionsY, 86, 34);
-            SetBounds(modelUsageButton, 184, actionsY, 82, 34);
-            SetBounds(repairButton, 184, actionsY, 82, 34);
-            SetBounds(refreshButton, ContentWidth - 88, actionsY, 88, 34);
+            // Codex footer row (aligned cleanly with persistent settingsButton at bottom-right)
+            const int footerY = 554;
+            SetBounds(statusLabel, 2, footerY, 144, 30);
+            SetBounds(statusButton, 150, footerY, 88, 30);
+            SetBounds(dashboardButton, 244, footerY, 88, 30);
+            SetBounds(modelUsageButton, 338, footerY, 84, 30);
+            SetBounds(repairButton, 338, footerY, 84, 30);
+            SetBounds(refreshButton, ContentWidth - 78, footerY - 2, 34, 34);
 
-            int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 112 : 520;
-            SetBounds(additionalUsagePanel, ContentInset, 102, ContentWidth, sourceHeight);
+            // Persistent circular glass Settings icon button (bottom-right of MainForm)
+            SetBounds(settingsButton, DashboardWidth - ContentInset - 34, BodyTop + footerY - 2, 34, 34);
+
+            int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 128 : BodyHeight;
+            SetBounds(additionalUsagePanel, ContentInset, BodyTop, ContentWidth, sourceHeight);
             additionalUsagePanel.Arrange(DpiScaleFactor);
-            ApplyQuotaCardLayout();
+
+            ApplyChartSwitcherLayout();
             SyncPageTabThumb(false);
             SyncChartRangeThumb(false);
             SyncLiveStyleThumb(false);
+            settingsButton.BringToFront();
         }
 
         private void SetBounds(Control control, int x, int y, int width, int height)
@@ -1104,22 +1377,47 @@ namespace UsagePeek
             if (handler != null) handler(this, EventArgs.Empty);
         }
 
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                const int CsDropShadow = 0x00020000;
-                CreateParams parameters = base.CreateParams;
-                parameters.ClassStyle |= CsDropShadow;
-                return parameters;
-            }
-        }
-
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            systemRoundedCorners = UiTheme.TryApplyRoundedCorners(this);
+            systemRoundedCorners = IsGlassBackdropActive || UiTheme.TryApplyRoundedCorners(this);
             UpdateRoundedRegion();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (!additionalHandlesWarmed && Opacity > 0.01d)
+            {
+                additionalHandlesWarmed = true;
+                for (int i = 0; i < sourceButtons.Length; i++)
+                    if (sourceButtons[i] != null) sourceButtons[i].WarmDockIcon(sidebar);
+            }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (IsGlassBackdropActive)
+            {
+                CompositingMode prev = e.Graphics.CompositingMode;
+                e.Graphics.CompositingMode = CompositingMode.SourceCopy;
+                using (SolidBrush tint = new SolidBrush(UiColors.GlassShellTint))
+                    e.Graphics.FillRectangle(tint, e.ClipRectangle);
+                e.Graphics.CompositingMode = prev;
+                return;
+            }
+            Rectangle rect = ClientRectangle;
+            if (rect.Width > 0 && rect.Height > 0)
+            {
+                using (LinearGradientBrush bg = new LinearGradientBrush(
+                    rect,
+                    UiTheme.IsDark ? Color.FromArgb(14, 17, 26) : Color.FromArgb(234, 239, 248),
+                    UiTheme.IsDark ? Color.FromArgb(22, 27, 40) : Color.FromArgb(245, 247, 252),
+                    130f))
+                {
+                    e.Graphics.FillRectangle(bg, e.ClipRectangle);
+                }
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1129,12 +1427,25 @@ namespace UsagePeek
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int logicalWidth = UiDrawing.LogicalWidth(this);
             int logicalHeight = UiDrawing.LogicalHeight(this);
-            Rectangle borderBounds = new Rectangle(0, 0, logicalWidth - 1, logicalHeight - 1);
-            using (GraphicsPath borderPath = UiDrawing.RoundedRectangle(
-                borderBounds, systemRoundedCorners ? 8 : 22))
-            using (Pen border = new Pen(UiColors.Border))
+            RectangleF borderBounds = new RectangleF(0.5f, 0.5f, logicalWidth - 1.5f, logicalHeight - 1.5f);
+            float radius = systemRoundedCorners ? 9f : 22f;
+            using (GraphicsPath borderPath = UiDrawing.RoundedRectangleF(borderBounds, radius))
+            using (LinearGradientBrush rim = new LinearGradientBrush(
+                new RectangleF(0f, 0f, Math.Max(2f, logicalWidth), Math.Max(2f, logicalHeight)),
+                UiTheme.IsDark ? Color.FromArgb(120, 255, 255, 255) : Color.FromArgb(225, 255, 255, 255),
+                UiTheme.IsDark ? Color.FromArgb(80, 255, 255, 255) : Color.FromArgb(135, 255, 255, 255),
+                48f))
             {
-                e.Graphics.DrawPath(border, borderPath);
+                ColorBlend blend = new ColorBlend
+                {
+                    Colors = UiTheme.IsDark
+                        ? new[] { Color.FromArgb(128, 255, 255, 255), Color.FromArgb(30, 255, 255, 255), Color.FromArgb(84, 255, 255, 255) }
+                        : new[] { Color.FromArgb(235, 255, 255, 255), Color.FromArgb(52, 15, 23, 42), Color.FromArgb(165, 255, 255, 255) },
+                    Positions = new[] { 0f, 0.5f, 1f }
+                };
+                rim.InterpolationColors = blend;
+                using (Pen pen = new Pen(rim, 1.25f))
+                    e.Graphics.DrawPath(pen, borderPath);
             }
         }
 
@@ -1147,15 +1458,20 @@ namespace UsagePeek
                 Math.Max(workArea.Left + 8, workArea.Right - Width - 12),
                 Math.Max(workArea.Top + 8, workArea.Bottom - Height - 12));
 
+            suppressDeactivateUntilTick = Environment.TickCount + 260;
             bool wasVisible = Visible;
             if (!wasVisible) ShowWithPopoverEntrance(8);
-            WindowState = FormWindowState.Normal;
+            if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
             BringToFront();
             Activate();
+            DpiNative.ActivateWindow(Handle);
             if (!wasVisible)
             {
+                FlushInitialPaint();
                 if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
-                else if (currentSource == UsageSource.Antigravity || currentSource == UsageSource.ClaudeCode)
+                else if (currentSource == UsageSource.GeminiWeb ||
+                    currentSource == UsageSource.Antigravity ||
+                    currentSource == UsageSource.ClaudeCode)
                     additionalUsagePanel.ReplayEntrance();
             }
         }
@@ -1171,15 +1487,20 @@ namespace UsagePeek
             int top = Math.Max(workArea.Top + 8, Math.Min(anchor.Bottom - Height, workArea.Bottom - Height - 8));
             Location = new Point(left, top);
 
+            suppressDeactivateUntilTick = Environment.TickCount + 260;
             bool wasVisible = Visible;
             if (!wasVisible) ShowWithPopoverEntrance(8);
-            WindowState = FormWindowState.Normal;
+            if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
             BringToFront();
             Activate();
+            DpiNative.ActivateWindow(Handle);
             if (!wasVisible)
             {
+                FlushInitialPaint();
                 if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
-                else if (currentSource == UsageSource.Antigravity || currentSource == UsageSource.ClaudeCode)
+                else if (currentSource == UsageSource.GeminiWeb ||
+                    currentSource == UsageSource.Antigravity ||
+                    currentSource == UsageSource.ClaudeCode)
                     additionalUsagePanel.ReplayEntrance();
             }
         }
@@ -1197,9 +1518,8 @@ namespace UsagePeek
             refreshButton.DisplayText = loading ? "同步中…" : "↻  刷新";
             if (loading && currentSnapshot == null)
             {
-                statusBanner.SetLoading();
                 statusLabel.ForeColor = UiColors.Muted;
-                statusLabel.Text = "正在通过 Codex 本地接口读取额度…";
+                statusLabel.Text = "正在读取 Codex 额度…";
             }
         }
 
@@ -1221,19 +1541,22 @@ namespace UsagePeek
         public void SetCurrencyState(CurrencyDisplayState state)
         {
             CurrencyDisplayState safe = state ?? new CurrencyDisplayState();
+            accountCard.SetCurrency(safe);
+            costSparklineCard.SetCurrency(safe);
             totalsPanel.SetCurrency(safe);
             detailsPanel.SetCurrency(safe);
             currencyButton.Enabled = true;
             currencyButton.DisplayText = safe.ShowCny && safe.UsdToCnyRate.HasValue
-                ? "¥ CNY  ·  " + safe.UsdToCnyRate.Value.ToString("0.00")
-                : "$ USD  ·  换算";
+                ? "CNY  ·  " + safe.UsdToCnyRate.Value.ToString("0.00")
+                : "USD  ·  换算";
             if (additionalUsagePanel != null) additionalUsagePanel.SetCurrencyState(safe);
         }
 
         public void ShowTransientStatus(string message, bool isError)
         {
             statusLabel.ForeColor = isError ? UiColors.Warning : UiColors.Success;
-            statusLabel.Text = Shorten(message, 64);
+            statusLabel.Text = Shorten(message, 42);
+            sourceToolTip.SetToolTip(statusLabel, message ?? string.Empty);
         }
 
         public void ShowSnapshot(UsageSnapshot snapshot, string refreshError)
@@ -1246,10 +1569,12 @@ namespace UsagePeek
 
             snapshot.NormalizeQuotaWindows();
             currentSnapshot = snapshot;
-            ApplyQuotaCardLayout();
-            primaryCard.SetWindow(snapshot.Primary);
-            secondaryCard.SetWindow(snapshot.Secondary);
             if (currentSource == UsageSource.Codex) UpdateHeaderPlanPill();
+            ApplyChartSwitcherLayout();
+            quotaHeroCard.SetSnapshot(snapshot);
+            accountCard.SetSnapshot(snapshot);
+            costSparklineCard.SetSnapshot(snapshot);
+            heatmapControl.SetSnapshot(snapshot);
             totalsPanel.SetSnapshot(snapshot);
             detailsPanel.SetSnapshot(snapshot);
             activity.SetSnapshot(snapshot);
@@ -1262,37 +1587,42 @@ namespace UsagePeek
                 LoadQuotaChart();
             }
             SetRepairVisibility(NeedsRepair(refreshError));
-            statusBanner.SetSnapshot(snapshot, stale);
             bool hasFetched = snapshot.FetchedAtUtc != default(DateTime);
             if (stale)
             {
                 statusLabel.ForeColor = UiColors.Warning;
-                statusLabel.Text = string.IsNullOrWhiteSpace(refreshError)
+                string txt = string.IsNullOrWhiteSpace(refreshError)
                     ? (hasFetched ? DisplayFormatting.FormatFetched(snapshot.FetchedAtUtc) : "等待连接到 Codex 桌面版")
-                    : "刷新失败 · " + Shorten(refreshError, 46);
+                    : "刷新失败 · " + Shorten(refreshError, 32);
+                statusLabel.Text = txt;
+                sourceToolTip.SetToolTip(statusLabel, refreshError ?? txt);
             }
             else
             {
                 statusLabel.ForeColor = UiColors.Muted;
-                statusLabel.Text = hasFetched
+                string txt = hasFetched
                     ? DisplayFormatting.FormatFetched(snapshot.FetchedAtUtc)
                     : "等待连接到 Codex 桌面版";
+                statusLabel.Text = txt;
+                sourceToolTip.SetToolTip(statusLabel, txt);
             }
         }
 
         public void ShowError(string message)
         {
-            statusBanner.SetError(message);
             statusLabel.ForeColor = UiColors.Danger;
-            statusLabel.Text = string.IsNullOrWhiteSpace(message)
+            string txt = string.IsNullOrWhiteSpace(message)
                 ? "暂时无法读取用量。"
-                : Shorten(message, 64);
-            if (currentSource == UsageSource.Codex) planPill.SetValue("--", Color.FromArgb(100, 116, 139));
+                : Shorten(message, 42);
+            statusLabel.Text = txt;
+            sourceToolTip.SetToolTip(statusLabel, message ?? txt);
             SetRepairVisibility(NeedsRepair(message));
             if (currentSnapshot == null)
             {
-                primaryCard.SetWindow(null);
-                secondaryCard.SetWindow(null);
+                quotaHeroCard.SetSnapshot(null);
+                accountCard.SetSnapshot(null);
+                costSparklineCard.SetSnapshot(null);
+                heatmapControl.SetSnapshot(null);
                 totalsPanel.SetSnapshot(null);
                 detailsPanel.SetSnapshot(null);
                 activity.SetSnapshot(null);
@@ -1305,7 +1635,7 @@ namespace UsagePeek
             if (disposing)
             {
                 if (countdownTimer != null) countdownTimer.Dispose();
-                UiMotionHub.Unregister(dockWidths);
+                UiMotionHub.Unregister(dockThumbChrome);
                 if (dockThumbChrome != null) dockThumbChrome.Dispose();
                 if (pageTabChrome != null) pageTabChrome.Dispose();
                 if (chartRangeChrome != null) chartRangeChrome.Dispose();
@@ -1315,49 +1645,44 @@ namespace UsagePeek
             base.Dispose(disposing);
         }
 
-        private void ApplyQuotaCardLayout()
+        private void ApplyChartSwitcherLayout()
         {
-            if (primaryCard == null || secondaryCard == null) return;
+            if (chartCard == null || heatmapRange == null) return;
             bool weeklyOnly = IsWeeklyOnly();
-            primaryCard.Visible = !weeklyOnly;
-            tpsRange.Visible = tokenRange.Visible = weeklyRange.Visible = !ledgerSelected;
+            heatmapRange.Visible = tpsRange.Visible = weeklyRange.Visible = !ledgerSelected;
             sessionRange.Visible = !ledgerSelected && !weeklyOnly;
             UpdateLiveStyleVisibility();
-            if (weeklyOnly && activity.Period == UsageChartPeriod.SessionQuota)
+            if (weeklyOnly && !heatmapSelected && activity.Period == UsageChartPeriod.SessionQuota)
             {
                 SelectChartPeriod(UsageChartPeriod.WeeklyQuota);
             }
 
-            int width = UiDrawing.LogicalWidth(quotaPanel);
-            int half = (width - BentoGap) / 2;
-            SetBounds(primaryCard, 0, 0, half, UsageCardControl.RowHeight);
-            SetBounds(secondaryCard, weeklyOnly ? 0 : half + BentoGap, 0,
-                weeklyOnly ? width : width - half - BentoGap, UsageCardControl.RowHeight);
-
             int cardWidth = UiDrawing.LogicalWidth(chartCard);
-            int cardHeight = UiDrawing.LogicalHeight(chartCard);
-            int segY = cardHeight - 39;
-            int segInnerWidth = cardWidth - 28;
-            int segCount = weeklyOnly ? 3 : 4;
-            int segW = segInnerWidth / segCount;
-            SetBounds(tpsRange, 14, segY, segW, 28);
-            SetBounds(tokenRange, 14 + segW, segY, segW, 28);
+            if (cardWidth < 200) cardWidth = ContentWidth;
+            int trackX, trackW;
+            int[] xs, ws;
+            GetChartRangeLayout(cardWidth, weeklyOnly, out trackX, out trackW, out xs, out ws);
+            SetBounds(heatmapRange, xs[0], 12, ws[0], 26);
+            SetBounds(tpsRange, xs[1], 12, ws[1], 26);
             if (weeklyOnly)
             {
-                SetBounds(weeklyRange, 14 + segW * 2, segY, segInnerWidth - segW * 2, 28);
+                SetBounds(weeklyRange, xs[2], 12, ws[2], 26);
             }
             else
             {
-                SetBounds(sessionRange, 14 + segW * 2, segY, segW, 28);
-                SetBounds(weeklyRange, 14 + segW * 3, segY, segInnerWidth - segW * 3, 28);
+                SetBounds(sessionRange, xs[2], 12, ws[2], 26);
+                SetBounds(weeklyRange, xs[3], 12, ws[3], 26);
             }
 
+            int styleTrackX = Math.Max(164, trackX - 8 - 142);
             for (int index = 0; index < liveStyleTabs.Length; index++)
             {
                 liveStyleTabs[index].VisualStyle = GlyphButtonStyle.Segment;
-                SetBounds(liveStyleTabs[index], cardWidth - 14 - 144 + index * 48, 11, 48, 24);
+                SetBounds(liveStyleTabs[index], styleTrackX + 2 + index * 46, 12, 46, 26);
             }
 
+            SyncChartRangeThumb(false);
+            SyncLiveStyleThumb(false);
             chartCard.Invalidate();
         }
 
@@ -1415,7 +1740,7 @@ namespace UsagePeek
         {
             if (TryOpenUrl(url)) return;
             statusLabel.ForeColor = UiColors.Warning;
-            statusLabel.Text = "无法打开链接，请检查默认浏览器设置。";
+            statusLabel.Text = "无法打开链接";
         }
 
         internal static bool TryOpenUrl(string url)

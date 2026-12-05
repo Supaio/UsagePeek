@@ -108,6 +108,7 @@ namespace UsagePeek
         private bool autoMoveEnabled = true;
         private bool facingLeft;
         private double animationSeconds;
+        private double otherFormFrameAccumulator;
         // Negative while waiting, nonnegative while playing the glance.
         private double frogGlanceTime = -FrogGlanceFirstDelay;
         private float walkingBlend;
@@ -231,6 +232,13 @@ namespace UsagePeek
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(
             IntPtr window, StringBuilder className, int maximumLength);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetQueueStatus(uint flags);
+
+        private const uint QsKey = 0x0001u;
+        private const uint QsMouseButton = 0x0004u;
+        private const uint QsPaint = 0x0020u;
 
         public PetForm()
         {
@@ -1242,12 +1250,34 @@ namespace UsagePeek
             bool paused = dragging || pettingActive || mood == PetMood.Happy ||
                 Bounds.Contains(cursor) ||
                 (ContextMenuStrip != null && ContextMenuStrip.Visible);
+            bool anotherFormVisible = false;
             foreach (Form openForm in Application.OpenForms)
             {
                 if (openForm != this && openForm.Visible)
                 {
+                    anotherFormVisible = true;
                     paused = true;
                     break;
+                }
+            }
+
+            if (anotherFormVisible)
+            {
+                otherFormFrameAccumulator += elapsed;
+                if (otherFormFrameAccumulator < 1d / 30d ||
+                    (GetQueueStatus(QsKey | QsMouseButton | QsPaint) & 0xFFFFu) != 0)
+                {
+                    return;
+                }
+                elapsed = otherFormFrameAccumulator;
+                otherFormFrameAccumulator = 0d;
+            }
+            else
+            {
+                otherFormFrameAccumulator = 0d;
+                if ((GetQueueStatus(QsKey | QsMouseButton) & 0xFFFFu) != 0)
+                {
+                    return;
                 }
             }
 
@@ -3036,9 +3066,9 @@ namespace UsagePeek
             quotaCirclePressed = false;
             Capture = false;
             Cursor = quotaRefreshInProgress ? Cursors.AppStarting : Cursors.Hand;
-            ApplyLayeredImage();
             if (moved)
             {
+                ApplyLayeredImage();
                 RaiseLocationCommitted();
                 return;
             }

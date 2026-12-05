@@ -23,7 +23,7 @@ namespace UsagePeek
         {
             if (owner == null) throw new ArgumentNullException("owner");
             if (frameCallback == null) throw new ArgumentNullException("frameCallback");
-            if (framesPerSecond < 1 || framesPerSecond > 120)
+            if (framesPerSecond < 1)
                 throw new ArgumentOutOfRangeException("framesPerSecond");
             this.owner = owner;
             this.frameCallback = frameCallback;
@@ -40,7 +40,7 @@ namespace UsagePeek
         internal void SetFramesPerSecond(int value)
         {
             if (disposed) throw new ObjectDisposedException("AnimationFrameClock");
-            if (value < 1 || value > 120)
+            if (value < 1)
                 throw new ArgumentOutOfRangeException("value");
             if (value == framesPerSecond) return;
             StopRun();
@@ -55,7 +55,7 @@ namespace UsagePeek
             mode.Size = (ushort)Marshal.SizeOf(typeof(NativeDisplayMode));
             if (!EnumDisplaySettings(screen.DeviceName, -1, ref mode) ||
                 mode.DisplayFrequency <= 1) return 60;
-            return (int)Math.Max(60u, Math.Min(120u, mode.DisplayFrequency));
+            return (int)Math.Max(60u, mode.DisplayFrequency);
         }
 
         // Start, Stop and Dispose are called on the owner's UI thread.

@@ -2,7 +2,7 @@
 
 如果您喜欢，请点个star！
 
-一个轻量的 Windows 系统托盘用量查看器，支持 Codex、Claude Code 和 Antigravity。
+一个轻量的 Windows 系统托盘用量查看器，支持 Codex、Gemini 网页版、Claude Code 和 Antigravity。
 Codex 通过本机只读接口和会话元数据获取用量，Claude Code 和 Antigravity 的 Token
 统计算自各自的本机会话记录。
 
@@ -32,8 +32,8 @@ Codex 通过本机只读接口和会话元数据获取用量，Claude Code 和 A
 可从 [GitHub Releases](https://github.com/Supaio/UsagePeek/releases) 或
 [GitLab Releases](https://gitlab.com/Supaio/usagepeek/-/releases) 下载同版本单文件版，
 也可以[直接下载最新版 UsagePeek.exe](https://gitlab.com/Supaio/usagepeek/-/releases/permalink/latest/downloads/UsagePeek.exe)。
-也可直接下载 [3.2.1 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v3.2.1/dist/UsagePeek.exe)。
-无需安装 UsagePeek；放在个人目录后直接运行。同步 Codex 或 Antigravity 时，请打开并登录对应的 Windows 桌面版。
+也可直接下载 [4.0.0 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v4.0.0/dist/UsagePeek.exe)。
+无需安装 UsagePeek，放在个人目录后直接运行。用量同步支持已登录的 Windows 桌面版，Antigravity 也可选用官方 CLI。
 Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈希，诊断技术详情可查看完整值。
 
 ## 当前功能
@@ -52,7 +52,9 @@ Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈�
 Codex 的图表优先采用官方每日记录，也可显示本机记录。Claude Code 和 Antigravity 的图表使用
 各自的本机记录。
 
-Antigravity 从正在运行的 Windows 桌面版读取会员等级、AI Credits，以及 Gemini 和 Claude／GPT 各自的 5 小时和每周额度。
+Antigravity 优先从正在运行的 Windows 桌面版读取会员等级、AI Credits，以及 Gemini 和 Claude／GPT 各自的 5 小时和每周额度。
+桌面额度连接不可用时，已安装且用同一 Google 账号登录的官方 Antigravity CLI 可在后台继续采集订阅额度。
+启动 UsagePeek、打开 Antigravity 页或手动刷新时会查询 Antigravity 额度，离线时使用已有记录。
 [Antigravity 登录说明](https://antigravity.google/docs/install/)
 
 Codex 使用 Windows 桌面版自带的本地后端读取账户额度。
@@ -170,6 +172,14 @@ UsagePeek 从状态栏保存额度、同步时间和可用的网关支出上限�
 - “关于 UsagePeek”可一键复制当前 EXE 的完整 SHA-256；脱敏
   诊断报告也包含完整 SHA-256，方便与 Release 附件核对。
 
+### Gemini 网页版
+
+Gemini 网页版单独显示 5 小时和每周额度、重置时间，以及官方页面显示的会员等级。
+同步时，在 Windows Gemini 客户端、Chrome 或 Edge 打开已登录的
+[Gemini 官方用量页](https://gemini.google.com/usage)，再点击 UsagePeek 的「刷新」。
+读不到新数据时会保留上次记录。
+Gemini 官方用量页提供额度百分比和重置时间，Token 与成本估算字段暂时留空。
+
 ## 数据口径
 
 ### 官方账号数据
@@ -218,7 +228,7 @@ Sol 的公开等价价格估算。若记录混有未知价格的模型，已识�
 - “复制诊断”只包含版本、组件探测来源、刷新状态和价格覆盖情况；用户目录会被
   替换为环境变量占位符，其他绝对路径只保留盘符与文件名，原始异常也不会复制。
 - 重置卡通知只在本地保存可用数量、发放/观察时间与各到期批次已提醒的数量，用于去重。
-- Antigravity 会员等级、额度与 Credits 通过桌面版自身的本地接口读取。
+- Antigravity 会员等级、额度与 Credits 优先通过桌面版自身的本地接口读取，CLI 后备只执行官方额度查询。
 - `%LOCALAPPDATA%\UsagePeek\cache.json` 只保存聚合后的套餐、百分比、时间、
   模型名、Token 和估算金额；`usage-ledger.json` 及其 `.bak` 备份只保存去重
   指纹、事件时间、模型名、各类 Token 数和当次估值。它们都不包含账号 ID、
@@ -232,7 +242,7 @@ Sol 的公开等价价格估算。若记录混有未知价格的模型，已识�
 
 - Windows 10 或 Windows 11
 - .NET Framework 4.x
-- 已登录的 Windows 桌面版，用于读取对应的 Codex 或 Antigravity 账户数据
+- 已登录的 Codex Windows 桌面版组件，或已登录的 Antigravity 桌面版／官方 CLI，用于对应账号的额度同步
 
 新版 Codex 可提供官方累计 Token 和重置额度详情；旧版仍可显示额度窗口，
 并自动使用本机会话记录补足 Token 统计。
@@ -241,7 +251,7 @@ Sol 的公开等价价格估算。若记录混有未知价格的模型，已识�
 
 UsagePeek 首先读取 Codex 桌面版准备的本地后端，再检查应用包内的组件。Windows 可能限制其他程序访问受保护的应用包。遇到这种情况，先打开或更新 Codex 桌面版，完成 ChatGPT 登录后回到 UsagePeek 刷新。
 
-Antigravity 的订阅额度和 Credits 由运行中的桌面版提供。之前已保存的本机用量和历史仍可查看。
+Antigravity 的 Credits 由运行中的桌面版提供。CLI 未安装或未登录时，订阅额度依赖运行中的桌面版。之前已保存的本机用量和历史仍可查看。
 
 ## 构建与运行
 
@@ -273,7 +283,7 @@ cd usagepeek
 
 ```json
 {
-  "version": "3.2.1",
+  "version": "4.0.0",
   "url": "https://example.com/releases/UsagePeek.exe",
   "sha256": "64 位十六进制 SHA-256",
   "notes": "更新说明"

@@ -11,14 +11,15 @@ namespace UsagePeek
         internal const int RowHeight = 120;
         private readonly string windowTitle;
         private readonly Stopwatch staggerWatch = new Stopwatch();
-        private SpringFloat ringPercent = new SpringFloat(0f, 220f, 25f);
-        private SpringFloat hoverBlend = new SpringFloat(0f, 380f, 34f);
+        private SpringFloat ringPercent = new SpringFloat(0f, 300f, 30f, 0.08f);
+        private SpringFloat hoverBlend = new SpringFloat(0f, 380f, 34f, 0.01f);
         private int staggerDelayMs;
         private bool hovered;
         private bool hasDisplayedInitial;
         private UsageWindowSnapshot window;
 
         public bool ShowPendingSyncOnExpiry { get; set; }
+        public string ExpiredSyncHint { get; set; }
 
         public UsageCardControl(string title)
         {
@@ -158,20 +159,56 @@ namespace UsagePeek
             UiMotionHub.Register(this, this, StepAnimation);
         }
 
+        private Rectangle RingClipPhysicalRect()
+        {
+            int width = UiDrawing.LogicalWidth(this);
+            int height = UiDrawing.LogicalHeight(this);
+            if (width < 20 || height < 20) return Rectangle.Empty;
+            bool wide = width >= 300;
+            int ringSize = wide ? 86 : 62;
+            int ringX = wide ? 20 : 7;
+            int ringY = (height - 2 - ringSize) / 2;
+            DpiAwareForm form = FindForm() as DpiAwareForm;
+            float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+            int x = Math.Max(0, (int)Math.Floor((ringX - 2) * scale));
+            int y = Math.Max(0, (int)Math.Floor((ringY - 2) * scale));
+            int right = Math.Min(Width, (int)Math.Ceiling((ringX + ringSize + 2) * scale));
+            int bottom = Math.Min(Height, (int)Math.Ceiling((ringY + ringSize + 2) * scale));
+            return Rectangle.FromLTRB(x, y, Math.Max(x, right), Math.Max(y, bottom));
+        }
+
+        private bool IsRingOnlyClip(Rectangle clip)
+        {
+            if (clip.IsEmpty || clip.Width >= Width || clip.Height >= Height) return false;
+            Rectangle ringRect = RingClipPhysicalRect();
+            return !ringRect.IsEmpty && ringRect.Contains(clip);
+        }
+
         private bool StepAnimation(float dt)
         {
             if (IsDisposed || Disposing || !UiMotion.ShouldAnimate(this)) return false;
-            bool moving = hoverBlend.Step(dt);
+            bool hoverMoving = hoverBlend.Step(dt);
+            bool ringMoving = false;
             if (staggerDelayMs > 0 && staggerWatch.Elapsed.TotalMilliseconds < staggerDelayMs)
             {
-                moving = true;
+                ringMoving = true;
             }
             else
             {
                 staggerDelayMs = 0;
-                moving |= ringPercent.Step(dt);
+                ringMoving = ringPercent.Step(dt);
             }
-            Invalidate();
+            bool moving = hoverMoving || ringMoving;
+            if (!hoverMoving && ringMoving)
+            {
+                Rectangle ringRect = RingClipPhysicalRect();
+                if (!ringRect.IsEmpty) Invalidate(ringRect);
+                else Invalidate();
+            }
+            else
+            {
+                Invalidate();
+            }
             return moving;
         }
 
@@ -218,7 +255,7 @@ namespace UsagePeek
         {
             if (value == null) return string.Empty;
             decimal remaining = ResolveRemainingExact(value);
-            if (remaining <= 0m || value.UsedPercent >= 100) return "额度已耗尽";
+            if (remaining <= 0m) return "额度已耗尽";
             if (value.UsedPercent <= 0 && remaining >= 100m) return "尚未产生用量";
             UsageProjectionSnapshot projection = DisplayFormatting.ProjectUsage(value, DateTime.UtcNow);
             if (!projection.CanProject) return "正在积累节奏";
@@ -247,9 +284,15 @@ namespace UsagePeek
             AccessibleDescription = "剩余 " + percentText + "，" + resetText;
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, IsRingOnlyClip(e.ClipRectangle));
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            bool ringOnly = IsRingOnlyClip(e.ClipRectangle);
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             Graphics graphics = e.Graphics;
@@ -271,7 +314,8 @@ namespace UsagePeek
                 : (float)exactRemaining;
             bool animatingRing = animate && (!ringPercent.IsSettled || staggerDelayMs > 0);
 
-            UiDrawing.DrawAppleCard(graphics, new Rectangle(0, 0, width - 1, height - 2), 15, cardHighlight);
+            if (!ringOnly)
+                UiDrawing.DrawAppleCard(graphics, new Rectangle(0, 0, width - 1, height - 2), 15, cardHighlight);
 
             UsageProjectionSnapshot projection = window == null
                 ? null
@@ -289,7 +333,8 @@ namespace UsagePeek
             graphics.Restore(state);
 
             DrawRingLabels(graphics, new Rectangle(ringX, ringY, ringSize, ringSize), animatingRing ? (float?)displayedPercent : null);
-            DrawTelemetry(graphics, ringX + ringSize + (wide ? 20 : 7), width - 4, height - 2, wide);
+            if (!ringOnly)
+                DrawTelemetry(graphics, ringX + ringSize + (wide ? 20 : 7), width - 4, height - 2, wide);
         }
 
         private static void ResolveGradient(UsageWindowSnapshot value, out Color start, out Color end)
@@ -415,7 +460,8 @@ namespace UsagePeek
             bool expiredSync = IsExpiredReset(nowUtc);
             decimal remainingExact = ResolveRemainingExact(window);
             string resetText = FormatResetText(nowUtc);
-            string paceText = expiredSync ? "等待状态栏下次同步" : FormatPaceSummary(window);
+            string expiredHint = string.IsNullOrEmpty(ExpiredSyncHint) ? "等待状态栏下次同步" : ExpiredSyncHint;
+            string paceText = expiredSync ? expiredHint : FormatPaceSummary(window);
 
             bool exhausting = !expiredSync && (remainingExact <= 0m || paceText.IndexOf("耗尽", StringComparison.Ordinal) >= 0);
             bool faster = !expiredSync && paceText.IndexOf("快", StringComparison.Ordinal) >= 0;

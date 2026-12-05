@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -10,21 +11,36 @@ internal static class AdditionalUsageQa
 {
     private static readonly DateTime Day = new DateTime(2026, 11, 14);
 
-    private static int Main()
+    private static int Main(string[] arguments)
     {
         string root = Path.Combine(Path.GetTempPath(), "UsagePeek-sources-" + Guid.NewGuid().ToString("N"));
         try
         {
+            if (arguments.Length == 1 && arguments[0] == "--gemini-client-live")
+            {
+                var provider = new GeminiWebQuota(root, GeminiWebUsagePage.Read);
+                UsageSnapshot quota = provider.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+                Check(quota != null && quota.Primary != null && quota.Secondary != null,
+                    "Gemini client: collected both quota windows from the visible official page");
+                Check(quota.Primary.ResetsAtUtc.HasValue && quota.Secondary.ResetsAtUtc.HasValue,
+                    "Gemini client: collected both reset times");
+                return 0;
+            }
             VerifyClaudeLogs(Path.Combine(root, "projects"));
             VerifyClaudeTps(Path.Combine(root, "claude-tps"));
             VerifyAntigravityDatabases(Path.Combine(root, "gemini"));
-            VerifyAntigravityPublishedPrices();
+            VerifyAntigravityGenerationDates(Path.Combine(root, "antigravity-generation-dates"));
+            VerifyAntigravityPublishedPrices(Path.Combine(root, "pricing"));
             VerifyStatusLinePayloads();
             VerifyClaudeCodeQuotaHistory(Path.Combine(root, "claude-quota-history"));
             VerifyAntigravityQuotaWindows();
+            VerifyAntigravityCliQuota();
+            VerifyAntigravityQuotaSourceSelection();
+            VerifyAntigravityRefreshRecovery();
             VerifyAntigravityPlan();
             VerifyAntigravityDesktopStatus();
             VerifyAntigravityQuotaHistory(Path.Combine(root, "quota-history"));
+            VerifyGeminiWebQuota(Path.Combine(root, "gemini-web"));
             VerifyAntigravityTps(Path.Combine(root, "tps"));
             Console.WriteLine("Additional usage QA passed.");
             return 0;
@@ -168,6 +184,49 @@ internal static class AdditionalUsageQa
             "Antigravity: committed totals and reconciliation survive source removal and repeated scans");
     }
 
+    private static void VerifyAntigravityGenerationDates(string gemini)
+    {
+        string store = Path.Combine(gemini, "antigravity", "conversations");
+        Directory.CreateDirectory(store);
+        string database = Path.Combine(store, "synthetic.db");
+        byte[][] counters = { Value(1, 1532), Value(2, 8), Value(3, 4), Value(5, 1) };
+        byte[] usage = Message(4, counters);
+        byte[] oldTime = Timestamp(Day.AddDays(-1), 1);
+        MakeDatabase(database, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);" +
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);" +
+            "INSERT INTO gen_metadata VALUES(5," + SqlBlob(Message(1, usage)) + ");" +
+            "INSERT INTO steps VALUES(5," + SqlBlob(oldTime) + ");");
+
+        AdditionalUsageTotals original = Read(AdditionalUsageSource.Antigravity, gemini);
+        Check(!original.Partial && original.Today == 0 && original.Yesterday == 13,
+            "Antigravity dates: a legacy ledger already contains the generation under the old date");
+
+        byte[] verifiedStep = Timestamp(Day, 1).Concat(Message(9, counters)).ToArray();
+        byte[] largeRecord = Message(1, usage, Message(2, new byte[1024 * 1024]));
+        byte[] ambiguousUsage = Value(3, 25);
+        byte[] ambiguousStep = Timestamp(Day, 1).Concat(Message(9, ambiguousUsage)).ToArray();
+        IntPtr connection = Open(database, "ALTER TABLE steps ADD COLUMN step_type INTEGER DEFAULT 132;" +
+            "UPDATE gen_metadata SET data=" + SqlBlob(largeRecord) + " WHERE idx=5;" +
+            "INSERT INTO steps VALUES(42," + SqlBlob(verifiedStep) + ",15);" +
+            "INSERT INTO gen_metadata VALUES(6," + SqlBlob(Message(1, Message(4, ambiguousUsage))) + ");" +
+            "INSERT INTO steps VALUES(6," + SqlBlob(oldTime) + ",132);" +
+            "INSERT INTO steps VALUES(43," + SqlBlob(ambiguousStep) + ",15);" +
+            "INSERT INTO steps VALUES(44," + SqlBlob(ambiguousStep) + ",15);");
+        Close(connection);
+
+        AdditionalUsageTotals corrected = Read(AdditionalUsageSource.Antigravity, gemini);
+        Check(corrected.Partial && corrected.Today == 13 && corrected.Yesterday == 0 &&
+            corrected.LocalUsage.DailyHistory[Day].TotalTokens == 13,
+            "Antigravity dates: match usage on a different step index and skip ambiguous timestamps");
+        Check(corrected.LocalTotal == original.LocalTotal &&
+            corrected.LocalUsage.EstimateTotals.AddedTokens == original.LocalUsage.EstimateTotals.AddedTokens,
+            "Antigravity dates: correcting an existing large generation does not post its tokens twice");
+        File.Delete(database);
+        AdditionalUsageTotals retained = Read(AdditionalUsageSource.Antigravity, gemini);
+        Check(retained.Today == 13 && retained.Yesterday == 0 && retained.LocalTotal == 13,
+            "Antigravity dates: the corrected date survives reloading the persistent ledger");
+    }
+
     private static void VerifyStatusLinePayloads()
     {
         DateTime now = LocalNoonUtc(Day);
@@ -234,7 +293,7 @@ internal static class AdditionalUsageQa
             "Claude quota history: both windows are recorded independently with reset times");
     }
 
-    private static void VerifyAntigravityPublishedPrices()
+    private static void VerifyAntigravityPublishedPrices(string directory)
     {
         const string gemini = "## Gemini Fixture {% id=\"gemini-test\" %}\n" +
             "{% tab title=\"Standard\" %}\n* Feature\n* Free Tier\n* Paid Tier, per 1M tokens in USD\n---\n" +
@@ -246,6 +305,23 @@ internal static class AdditionalUsageQa
         Check(google.Count == 1 && google["gemini-test"].Input == 3m && google["gemini-test"].Output == 15m &&
             google["gemini-test"].Cached == 0.15m, "Antigravity auto-pricing: select published Standard paid rates and skip ambiguous tiers");
 
+        Directory.CreateDirectory(directory);
+        string cache = Path.Combine(directory, "gemini-pricing.md");
+        string hydrogen = gemini.Replace("gemini-test", "gemini-4-hydrogen");
+        File.WriteAllText(cache, hydrogen);
+        var cached = new AntigravityModelPrices(directory).GetCached();
+        ModelTokenPrice tiered;
+        Check(cached.TryGetValue("gemini-4-hydrogen-tiered", out tiered) &&
+            object.ReferenceEquals(tiered, cached["gemini-4-hydrogen"]),
+            "Antigravity auto-pricing: existing Hydrogen tiered records use the published Hydrogen rates");
+
+        File.WriteAllText(cache, hydrogen + hydrogen.Replace("gemini-4-hydrogen", "gemini-4-hydrogen-tiered")
+            .Replace("* $3.00", "* $4.00"));
+        cached = new AntigravityModelPrices(directory).GetCached();
+        Check(cached["gemini-4-hydrogen-tiered"].Input == 4m,
+            "Antigravity auto-pricing: a separately published tiered rate takes precedence");
+        VerifyAntigravityAutomaticBackfill(Path.Combine(directory, "backfill"), hydrogen);
+
         const string claude = "## Model pricing\n" +
             "| Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |\n" +
             "| --- | --- | --- | --- | --- | --- |\n" +
@@ -255,6 +331,40 @@ internal static class AdditionalUsageQa
         Check(anthropic.Count == 1 && anthropic["claude-example-5-5"].CacheWrite == 5m &&
             anthropic["claude-example-5-5"].Cached == 0.2m && anthropic["claude-example-5-5"].LongOutput == 20m,
             "Antigravity auto-pricing: select Claude text rates and keep prompt-length tiers pending");
+    }
+
+    private static void VerifyAntigravityAutomaticBackfill(string directory, string pricingDocument)
+    {
+        string ledger = Path.Combine(directory, "usage-ledger.json");
+        var events = new[] { new LocalUsageScanner.UsageLedgerEvent
+        {
+            Fingerprint = "hydrogen-fixture:1",
+            EventUtc = LocalNoonUtc(Day),
+            Model = "gemini-4-hydrogen-tiered",
+            InputTokens = 1000000,
+            CachedInputTokens = 250000,
+            OutputTokens = 100000,
+            TotalTokens = 1100000
+        } };
+        LocalTokenUsageSnapshot unpriced = LocalUsageScanner.ReconcileAntigravity(ledger, events,
+            1, Day, CancellationToken.None, false);
+        Check(unpriced.Lifetime.TotalTokens == 1100000 && unpriced.Lifetime.PricedTokens == 0,
+            "Antigravity auto-pricing: preserve the original unpriced entry");
+
+        int downloads = 0;
+        var prices = new AntigravityModelPrices(directory, delegate { downloads++; return pricingDocument; });
+        LocalTokenUsageSnapshot updated = LocalUsageScanner.ReconcileAntigravity(ledger,
+            new LocalUsageScanner.UsageLedgerEvent[0], 0, Day, CancellationToken.None, false, prices);
+        Check(downloads == 1 && updated.Lifetime.TotalTokens == 1100000 &&
+            updated.Lifetime.PricedTokens == 1100000 && updated.Lifetime.EstimatedCostUsd == 3.7875m &&
+            updated.EstimateTotals.BackfilledTokens == 1100000,
+            "Antigravity auto-pricing: download and backfill missing historical rates in the same read");
+
+        LocalTokenUsageSnapshot repeated = LocalUsageScanner.ReconcileAntigravity(ledger, events,
+            1, Day, CancellationToken.None, false, prices);
+        Check(downloads == 1 && repeated.Lifetime.TotalTokens == 1100000 &&
+            repeated.Lifetime.EstimatedCostUsd == 3.7875m && repeated.EstimateTotals.BackfilledTokens == 1100000,
+            "Antigravity auto-pricing: a repeated read preserves exactly-once usage and backfill totals");
     }
 
     private static void VerifyAntigravityQuotaWindows()
@@ -290,6 +400,102 @@ internal static class AdditionalUsageQa
             partial.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours) == null &&
             partial.FindWindow(AntigravityQuotaBuckets.ClaudeGptFiveHours) == null,
             "Antigravity desktop: prefer the absolute UTC reset and keep true zero distinct from missing windows");
+    }
+
+    private static void VerifyAntigravityCliQuota()
+    {
+        DateTime at = LocalNoonUtc(Day);
+        const string report = "{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"data\":{\"groups\":[" +
+            "{\"buckets\":[{\"id\":\"gemini-5h\",\"remaining_fraction\":0.743125,\"reset_time\":\"2026-11-14T10:30:00Z\"}," +
+            "{\"id\":\"gemini-weekly\",\"remaining_fraction\":1,\"reset_time\":\"1970-01-01T00:00:00Z\"}]}," +
+            "{\"buckets\":[{\"id\":\"3p-5h\",\"remaining_fraction\":0,\"reset_time\":\"2026-11-14T10:24:00Z\"}," +
+            "{\"id\":\"3p-weekly\",\"remaining_fraction\":0.231,\"reset_time\":\"2026-11-19T12:00:00Z\"}," +
+            "{\"id\":\"unrelated\",\"remaining_fraction\":0.8}]}]}}}";
+        SourceQuotaSnapshot quota = SourceQuotaStatusLine.ParseAntigravityCli(report, at);
+        Check(quota != null && quota.ObservedAtUtc == at && quota.Windows.Count == 4 &&
+            quota.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours).RemainingPercent == 74.3125m &&
+            quota.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours).ResetsAtUtc ==
+                new DateTime(2026, 11, 14, 10, 30, 0, DateTimeKind.Utc) &&
+            !quota.FindWindow(AntigravityQuotaBuckets.GeminiWeekly).ResetsAtUtc.HasValue &&
+            quota.FindWindow(AntigravityQuotaBuckets.ClaudeGptFiveHours).RemainingPercent == 0m &&
+            quota.FindWindow(AntigravityQuotaBuckets.ClaudeGptWeekly).RemainingPercent == 23.1m,
+            "Antigravity CLI: four quota buckets, exact fractions, and inactive reset timestamps");
+        Check(SourceQuotaStatusLine.ParseAntigravityCli(report.Replace("\"SUCCESS\"", "\"ERROR\""), at) == null &&
+            SourceQuotaStatusLine.ParseAntigravityCli(report.Replace("\"num_turns\":0", "\"num_turns\":1"), at) == null &&
+            SourceQuotaStatusLine.ParseAntigravityCli("{\"status\":\"SUCCESS\",\"num_turns\":0,\"response\":\"Please sign in\"}", at) == null,
+            "Antigravity CLI: failed, non-quota, and signed-out replies never become samples");
+        Check(AntigravityCliQuota.SupportsQuotaQuery("agy 1.5.17") &&
+            AntigravityCliQuota.SupportsQuotaQuery("1.1.11\r\n") &&
+            !AntigravityCliQuota.SupportsQuotaQuery("1.1.10") &&
+            !AntigravityCliQuota.SupportsQuotaQuery(null),
+            "Antigravity CLI: only versions with a documented read-only quota query are used");
+    }
+
+    private static void VerifyAntigravityQuotaSourceSelection()
+    {
+        var fetched = new SourceQuotaSnapshot { ObservedAtUtc = LocalNoonUtc(Day) };
+        var planOnly = new SourceQuotaSnapshot { PlanType = "Pro" };
+        Func<SourceQuotaSnapshot> unexpected = delegate
+        {
+            throw new InvalidOperationException("The quota provider must not be called.");
+        };
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => false, unexpected, unexpected) == null,
+            "Antigravity refresh: offline skips desktop and CLI quota queries");
+        bool online = true;
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => online, delegate
+        {
+            online = false;
+            return null;
+        }, unexpected) == null,
+            "Antigravity refresh: losing connectivity during the desktop read also skips CLI");
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => fetched, unexpected) == fetched,
+            "Antigravity refresh: a usable desktop result takes precedence");
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => null, () => fetched) == fetched &&
+            SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => planOnly, () => null) == planOnly,
+            "Antigravity refresh: CLI can supply a missing quota and remains optional");
+    }
+
+    private static void VerifyAntigravityRefreshRecovery()
+    {
+        DateTime now = LocalNoonUtc(Day);
+        const string desktop = "{\"response\":{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.68}]}]}}";
+        const string cli = "{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"data\":{\"groups\":[{\"buckets\":[" +
+            "{\"id\":\"gemini-5h\",\"remaining_fraction\":0.5205}]}]}}}";
+        SourceQuotaSnapshot saved = SourceQuotaStatusLine.ParseAntigravityDesktop(null, desktop, now);
+        SourceQuotaSnapshot cached = saved;
+        SourceQuotaSnapshot cliResult = null;
+        bool online = false;
+        int desktopCalls = 0;
+        int cliCalls = 0;
+        int saves = 0;
+        Func<SourceQuotaSnapshot> read = () => SourceQuotaStatusLine.ReadAntigravityQuota(() => online, delegate
+        {
+            desktopCalls++;
+            return null;
+        }, delegate
+        {
+            cliCalls++;
+            return cliResult;
+        });
+        Action<SourceQuotaSnapshot> save = delegate(SourceQuotaSnapshot snapshot)
+        {
+            saved = SourceQuotaStatusLine.MergeAntigravitySnapshot(saved, snapshot);
+            saves++;
+        };
+        Func<SourceQuotaSnapshot> refresh = () => SourceQuotaStatusLine.RefreshAntigravityAsync(
+            CancellationToken.None, read, () => saved, save).GetAwaiter().GetResult();
+
+        Check(refresh() == null && refresh() == null && desktopCalls == 0 && cliCalls == 0 && saves == 0 && saved == cached,
+            "Antigravity refresh: repeated offline requests never query providers or replace the snapshot");
+        online = true;
+        Check(refresh() == null && refresh() == null && desktopCalls == 2 && cliCalls == 2 && saves == 0 && saved == cached,
+            "Antigravity refresh: repeated provider failures leave the snapshot and history untouched");
+        cliResult = SourceQuotaStatusLine.ParseAntigravityCli(cli, now.AddMinutes(1));
+        SourceQuotaSnapshot refreshed = refresh();
+        Check(refreshed != null && refreshed == saved && refreshed.ObservedAtUtc == now.AddMinutes(1) &&
+            refreshed.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours).RemainingPercent == 52.05m &&
+            desktopCalls == 3 && cliCalls == 3 && saves == 1,
+            "Antigravity refresh: a manual request immediately saves a new sample after recovery");
     }
 
     private static void VerifyAntigravityPlan()
@@ -376,6 +582,84 @@ internal static class AdditionalUsageQa
             !weeklySample.SessionUsedPercent.HasValue && weeklySample.WeeklyUsedPercent == 58 &&
             shortSample.SessionResetsAtUtc == now.AddHours(1) && weeklySample.WeeklyResetsAtUtc == now.AddDays(2),
             "Antigravity: history separates groups and avoids rounding a nonempty balance to exhausted");
+    }
+
+    private static void VerifyGeminiWebQuota(string directory)
+    {
+        Check(GeminiWebQuota.IsUsagePage(GeminiWebQuota.UsagePageUrl) &&
+            GeminiWebQuota.IsUsagePage("https://gemini.google.com/u/2/usage?hl=zh-TW") &&
+            !GeminiWebQuota.IsUsagePage("https://gemini.google.com/app") &&
+            !GeminiWebQuota.IsUsagePage("https://gemini.google.com.example.test/usage") &&
+            !GeminiWebQuota.IsUsagePage("http://gemini.google.com/usage"),
+            "Gemini web: only official HTTPS quota pages are eligible");
+
+        var timeZone = TimeZoneInfo.CreateCustomTimeZone("Gemini QA UTC+09", TimeSpan.FromHours(9), "UTC+09", "UTC+09");
+        var now = new DateTime(2026, 12, 31, 14, 50, 0, DateTimeKind.Utc);
+        const string page = "Usage limits\r\nPRO\r\nCurrent usage\r\n43.25% used\r\nResets at 12:05 AM\r\n" +
+            "Weekly limit\r\n24% used\r\nResets on January 4 at 11:30 AM";
+        UsageSnapshot quota = GeminiWebQuota.ParsePage(page, now, timeZone);
+        Check(quota != null && quota.ProviderId == "gemini-web" && quota.FetchedAtUtc == now &&
+            quota.Primary.RemainingPercentExact == 56.75m && quota.Secondary.RemainingPercentExact == 76m &&
+            quota.Primary.ResetsAtUtc == new DateTime(2026, 12, 31, 15, 5, 0, DateTimeKind.Utc) &&
+            quota.Secondary.ResetsAtUtc == new DateTime(2027, 1, 4, 2, 30, 0, DateTimeKind.Utc),
+            "Gemini web: two quotas preserve decimal precision and reset times across midnight and year end");
+
+        UsageSnapshot localized = GeminiWebQuota.ParsePage(
+            "目前用量\n100% 已使用\n每週上限\n剩餘 0.4%\n重設時間：2027年1月4日 11:30", now, timeZone);
+        Check(localized != null && localized.Primary.RemainingPercentExact == 0m &&
+            localized.Primary.ResetsAtUtc == null && localized.Secondary.RemainingPercentExact == 0.4m &&
+            localized.Secondary.UsedPercent == 99 && localized.Secondary.ResetsAtUtc == quota.Secondary.ResetsAtUtc,
+            "Gemini web: Chinese labels distinguish remaining, exhausted and unreported reset");
+        UsageSnapshot japanese = GeminiWebQuota.ParsePage(
+            "使用量上限\n現在の使用量\n4:30にリセット\n0% 使用中\n" +
+            "1週間の上限\n12月11日の12:30にリセットされます\n28% 使用中",
+            new DateTime(2026, 12, 4, 16, 51, 0, DateTimeKind.Utc), timeZone);
+        Check(japanese != null && japanese.Primary.RemainingPercentExact == 100m &&
+            japanese.Secondary.RemainingPercentExact == 72m &&
+            japanese.Primary.ResetsAtUtc == new DateTime(2026, 12, 4, 19, 30, 0, DateTimeKind.Utc) &&
+            japanese.Secondary.ResetsAtUtc == new DateTime(2026, 12, 11, 3, 30, 0, DateTimeKind.Utc),
+            "Gemini web: Japanese usage and reset labels match the Windows client");
+        Check(GeminiWebQuota.ParsePage(page.Replace("24% used", "—"), now, timeZone) == null &&
+            GeminiWebQuota.ParsePage(page.Replace("24% used", "103% used"), now, timeZone) == null &&
+            GeminiWebQuota.ParsePage("Sign in to Gemini", now, timeZone) == null,
+            "Gemini web: signed-out, incomplete and invalid pages never replace quota data");
+        var plans = new[]
+        {
+            new[] { "Usage limits\r\nPRO", "Google AI Pro" },
+            new[] { "使用量上限 ULTRA", "Google AI Ultra" },
+            new[] { "用量上限\n免費版", "Free" },
+            new[] { "Usage limits Google AI Plus", "Google AI Plus" },
+            new[] { "Usage limits\nUpgrade to Pro", null }
+        };
+        foreach (string[] plan in plans)
+        {
+            UsageSnapshot parsed = GeminiWebQuota.ParsePage(page.Replace("Usage limits\r\nPRO", plan[0]), now, timeZone);
+            Check(parsed != null && parsed.PlanType == plan[1] && parsed.LocalTokenUsage == null,
+                "Gemini web: only explicit plan badges are recognized and quotas never imply Token or cost");
+        }
+
+        UsageSnapshot visible = quota;
+        var provider = new GeminiWebQuota(directory, cancellation => visible);
+        Func<UsageSnapshot> refresh = () => provider.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check(provider.Load() == null && refresh() == quota && provider.Load().IsStale &&
+            provider.ReadHistory(now, now.AddHours(1)).Count == 1,
+            "Gemini web: reading an open usage page saves a separate quota snapshot and history");
+        UsageSnapshot cached = provider.Load();
+        Check(cached.PlanType == "Google AI Pro" && cached.Primary.RemainingPercentExact == 56.75m &&
+            cached.Secondary.RemainingPercentExact == 76m && cached.LocalTokenUsage == null,
+            "Gemini web: the plan and both quota windows survive cache reload");
+        visible = GeminiWebQuota.ParsePage(page, now.AddMinutes(2), timeZone);
+        Check(refresh() == visible && provider.Load().FetchedAtUtc == visible.FetchedAtUtc &&
+            provider.ReadHistory(now, now.AddHours(1)).Count == 1,
+            "Gemini web: rereading an unchanged page updates capture time without duplicating history");
+        visible = null;
+        Check(refresh() == null && refresh() == null && provider.Load().FetchedAtUtc == now.AddMinutes(2) &&
+            provider.ReadHistory(now, now.AddHours(1)).Count == 1,
+            "Gemini web: a closed or unreadable page preserves the snapshot and history");
+        visible = GeminiWebQuota.ParsePage(page.Replace("43.25% used", "50% used"), now.AddMinutes(3), timeZone);
+        Check(refresh() == visible && provider.Load().Primary.RemainingPercentExact == 50m &&
+            provider.ReadHistory(now, now.AddHours(1)).Count == 2,
+            "Gemini web: reopening the official page accepts the next quota reading");
     }
 
     private static void VerifyAntigravityTps(string root)

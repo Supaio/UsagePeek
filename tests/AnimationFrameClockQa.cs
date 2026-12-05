@@ -42,8 +42,8 @@ internal static class AnimationFrameClockQa
             foreach (Screen screen in Screen.AllScreens)
             {
                 int preferred = AnimationFrameClock.GetPreferredFrameRate(screen);
-                check(preferred >= 60 && preferred <= 120,
-                    "display mode selects a bounded frame target: " + preferred);
+                check(preferred >= 60,
+                    "display mode selects an uncapped native frame target: " + preferred);
             }
             using (AnimationFrameClock clock = new AnimationFrameClock(form, delegate
             {
@@ -61,6 +61,9 @@ internal static class AnimationFrameClockQa
                         clock.Stop();
                         stoppedAt = frames;
                         check(!clock.Enabled, "Stop disables the frame clock");
+                        clock.SetFramesPerSecond(300);
+                        check(!clock.Enabled && clock.FramesPerSecond == 300,
+                            "high-refresh uncapped rate (300 fps) is accepted cleanly");
                         clock.SetFramesPerSecond(90);
                         check(!clock.Enabled && clock.FramesPerSecond == 90,
                             "changing a stopped clock's rate does not start it");

@@ -39,6 +39,8 @@ namespace UsagePeek
         private readonly Timer tpsTimer;
         private readonly Timer initialRefreshTimer;
         private readonly Timer activationTimer;
+        private readonly Timer secondaryWarmTimer;
+        private int secondaryWarmStage;
         private readonly System.Threading.EventWaitHandle activationEvent;
         private readonly Icon icon;
         private SettingsForm settingsDialog;
@@ -80,7 +82,7 @@ namespace UsagePeek
                 displayPreference.GetPetAlwaysOnTop());
             petForm.SetAutoMoveEnabled(
                 displayPreference.GetPetAutoMoveEnabled());
-            form.RefreshRequested += async delegate { await RefreshAsync(); };
+            form.RefreshRequested += async delegate { await RefreshAllSourcesAsync(); };
             form.CurrencyToggleRequested += async delegate { await ToggleCurrencyAsync(); };
             form.RepairRequested += delegate { ShowCodexConnectionHelp(); };
             form.ModelUsageRequested += delegate { ShowModelUsage(); };
@@ -90,7 +92,7 @@ namespace UsagePeek
             form.SetCurrencyState(currencyState);
             form.FormClosed += delegate { ExitApplication(); };
             petForm.DetailsRequested += delegate { ShowDetails(); };
-            petForm.RefreshRequested += async delegate { await RefreshAsync(); };
+            petForm.RefreshRequested += async delegate { await RefreshAllSourcesAsync(); };
             petForm.AntigravityRefreshRequested += async delegate { await RefreshAntigravityQuotaAsync(true); };
             petForm.LocationCommitted += delegate
             {
@@ -108,7 +110,7 @@ namespace UsagePeek
             ToolStripMenuItem openItem = new ToolStripMenuItem("打开用量详情");
             openItem.Click += delegate { ShowDetails(); };
             ToolStripMenuItem refreshItem = new ToolStripMenuItem("立即刷新");
-            refreshItem.Click += async delegate { await RefreshAsync(); };
+            refreshItem.Click += async delegate { await RefreshAllSourcesAsync(); };
             ToolStripMenuItem modelUsageItem =
                 new ToolStripMenuItem("查看模型用量占比");
             modelUsageItem.Click += delegate { ShowModelUsage(); };
@@ -189,7 +191,7 @@ namespace UsagePeek
 
             refreshTimer = new Timer();
             refreshTimer.Interval = RefreshIntervalMilliseconds;
-            refreshTimer.Tick += async delegate { await Task.WhenAll(RefreshAsync(), RefreshAntigravityQuotaAsync(false)); };
+            refreshTimer.Tick += async delegate { await RefreshAsync(); };
             refreshTimer.Start();
 
             tpsTimer = new Timer { Interval = 1000 };
@@ -202,7 +204,7 @@ namespace UsagePeek
             initialRefreshTimer.Tick += async delegate
             {
                 initialRefreshTimer.Stop();
-                await Task.WhenAll(RefreshAsync(), RefreshAntigravityQuotaAsync(false));
+                await RefreshAllSourcesAsync();
                 if (updateService.IsConfigured)
                 {
                     await CheckForUpdatesAsync(true);
@@ -252,28 +254,20 @@ namespace UsagePeek
                     ToolTipIcon.Warning);
             }
 
-            EventHandler warmSettingsDialog = null;
-            warmSettingsDialog = delegate
-            {
-                Application.Idle -= warmSettingsDialog;
-                if (!exiting)
-                {
-                    try
-                    {
-                        EnsureSettingsDialog();
-                    }
-                    catch
-                    {
-                        if (settingsDialog != null)
-                        {
-                            settingsDialog.Dispose();
-                            settingsDialog = null;
-                        }
-                    }
-                }
-            };
-            Application.Idle += warmSettingsDialog;
-            Application.Idle += WarmHistoryWindow;
+            secondaryWarmTimer = new Timer();
+            secondaryWarmTimer.Interval = 1800;
+            secondaryWarmTimer.Tick += OnSecondaryWarmTick;
+
+            Application.Idle += WarmMainWindowOnIdle;
+        }
+
+        private async Task RefreshAllSourcesAsync()
+        {
+            if (exiting) return;
+            await Task.WhenAll(
+                RefreshAsync(),
+                RefreshAntigravityQuotaAsync(false),
+                form.RefreshAdditionalSourcesAsync());
         }
 
         private async Task RefreshAsync()
@@ -700,14 +694,16 @@ namespace UsagePeek
             }
         }
 
-        private void ShowDetails()
+        private bool returningFromHistory;
+
+        private void ShowDetails(bool allowWhileHistoryVisible = false)
         {
             if (estimateDialog != null)
             {
                 if (estimateDialog.Visible) estimateDialog.BringToForeground();
                 return;
             }
-            if (historyDialog != null && historyDialog.Visible)
+            if (!allowWhileHistoryVisible && historyDialog != null && historyDialog.Visible)
             {
                 historyDialog.BringToForeground();
                 return;
@@ -724,12 +720,12 @@ namespace UsagePeek
                 {
                     petForm.EnsureVisibleOnAvailableScreen();
                 }
-                petForm.WindowState = FormWindowState.Normal;
-                form.ShowNearAnchor(petForm.Bounds);
-                // Keep the panel focused so its Deactivate handler does not hide it.
+                if (petForm.WindowState != FormWindowState.Normal)
+                    petForm.WindowState = FormWindowState.Normal;
+                // Raise the pet without activation BEFORE showing MainForm so MainForm lands
+                // cleanly on top with foreground focus in a single activation pass.
                 petForm.BringToFrontWithoutActivation();
-                form.BringToFront();
-                form.Activate();
+                form.ShowNearAnchor(petForm.Bounds);
                 return;
             }
 
@@ -765,23 +761,79 @@ namespace UsagePeek
             await dialog.LoadHistoryAsync();
         }
 
-        private async void WarmHistoryWindow(object sender, EventArgs e)
+        private void WarmMainWindowOnIdle(object sender, EventArgs e)
         {
-            Application.Idle -= WarmHistoryWindow;
-            if (exiting || historyDialog != null) return;
+            Application.Idle -= WarmMainWindowOnIdle;
+            if (exiting) return;
             try
             {
-                Screen screen = form.Visible ? Screen.FromControl(form) : Screen.FromPoint(Cursor.Position);
-                UsageHistoryForm dialog = EnsureHistoryWindow(screen);
-                dialog.SetUsage(lastSnapshot);
-                await dialog.LoadHistoryAsync();
+                Screen screen = petForm != null && petForm.Visible
+                    ? Screen.FromControl(petForm)
+                    : form.Visible ? Screen.FromControl(form) : Screen.FromPoint(Cursor.Position);
+                form.WarmForInstantOpen(screen);
             }
-            catch
+            catch { }
+            if (!exiting && secondaryWarmTimer != null)
             {
-                if (historyDialog != null && !historyDialog.Visible)
+                secondaryWarmStage = 0;
+                secondaryWarmTimer.Interval = 1800;
+                secondaryWarmTimer.Start();
+            }
+        }
+
+        private async void OnSecondaryWarmTick(object sender, EventArgs e)
+        {
+            secondaryWarmTimer.Stop();
+            if (exiting) return;
+            if (form != null && !form.IsDisposed && form.Visible)
+            {
+                // Never stall the UI thread while the user is actively viewing the main panel.
+                secondaryWarmTimer.Interval = 2500;
+                secondaryWarmTimer.Start();
+                return;
+            }
+            if (secondaryWarmStage == 0)
+            {
+                secondaryWarmStage = 1;
+                try
                 {
-                    historyDialog.Dispose();
-                    historyDialog = null;
+                    if (settingsDialog == null) EnsureSettingsDialog();
+                }
+                catch
+                {
+                    if (settingsDialog != null)
+                    {
+                        settingsDialog.Dispose();
+                        settingsDialog = null;
+                    }
+                }
+                if (!exiting)
+                {
+                    secondaryWarmTimer.Interval = 1600;
+                    secondaryWarmTimer.Start();
+                }
+                return;
+            }
+            if (secondaryWarmStage == 1)
+            {
+                secondaryWarmStage = 2;
+                try
+                {
+                    if (historyDialog != null) return;
+                    Screen screen = petForm != null && petForm.Visible
+                        ? Screen.FromControl(petForm)
+                        : form.Visible ? Screen.FromControl(form) : Screen.FromPoint(Cursor.Position);
+                    UsageHistoryForm dialog = EnsureHistoryWindow(screen);
+                    dialog.SetUsage(lastSnapshot);
+                    await dialog.LoadHistoryAsync();
+                }
+                catch
+                {
+                    if (historyDialog != null && !historyDialog.Visible)
+                    {
+                        historyDialog.Dispose();
+                        historyDialog = null;
+                    }
                 }
             }
         }
@@ -791,11 +843,38 @@ namespace UsagePeek
             if (historyDialog == null || historyDialog.IsDisposed)
             {
                 historyDialog = new UsageHistoryForm(quotaHistory, currencyState);
+                historyDialog.ReturnToDetailsRequested += delegate
+                {
+                    if (exiting) return;
+                    returningFromHistory = true;
+                    try
+                    {
+                        // Activate MainForm while this process still owns Windows foreground focus,
+                        // then hide UsageHistoryForm so OS focus never falls to a background app.
+                        ShowDetails(true);
+                        if (historyDialog != null && !historyDialog.IsDisposed && historyDialog.Visible)
+                            historyDialog.Hide();
+                    }
+                    finally { returningFromHistory = false; }
+                };
                 historyDialog.VisibleChanged += delegate(object sender, EventArgs args)
                 {
                     UsageHistoryForm window = (UsageHistoryForm)sender;
-                    if (!exiting && !window.Visible && !window.IsDisposed && !window.Disposing)
-                        ShowDetails();
+                    if (!exiting && !returningFromHistory && !window.Visible && !window.IsDisposed && !window.Disposing)
+                    {
+                        if (form != null && !form.IsDisposed && form.IsHandleCreated)
+                        {
+                            form.BeginInvoke(new MethodInvoker(delegate
+                            {
+                                if (!exiting && !returningFromHistory && (historyDialog == null || !historyDialog.Visible))
+                                    ShowDetails();
+                            }));
+                        }
+                        else
+                        {
+                            ShowDetails();
+                        }
+                    }
                 };
             }
             historyDialog.PrepareForDisplay(screen);
@@ -1372,7 +1451,7 @@ namespace UsagePeek
             }
 
             exiting = true;
-            Application.Idle -= WarmHistoryWindow;
+            Application.Idle -= WarmMainWindowOnIdle;
             UiTheme.Changed -= HandleThemeChanged;
             refreshTimer.Stop();
             tpsTimer.Stop();
@@ -1380,6 +1459,8 @@ namespace UsagePeek
             if (!refreshingAntigravity) antigravityLifetime.Dispose();
             initialRefreshTimer.Stop();
             initialRefreshTimer.Dispose();
+            secondaryWarmTimer.Stop();
+            secondaryWarmTimer.Dispose();
             activationTimer.Stop();
             activationTimer.Dispose();
             taskbarCreatedListener.Dispose();

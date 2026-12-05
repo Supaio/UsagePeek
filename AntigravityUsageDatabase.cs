@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -12,6 +13,7 @@ namespace UsagePeek
     {
         public long Index { get; set; }
         public DateTime AtUtc { get; set; }
+        public bool HasVerifiedTimestamp { get; set; }
         public string Model { get; set; }
         public long InputTokens { get; set; }
         public long CachedInputTokens { get; set; }
@@ -26,8 +28,8 @@ namespace UsagePeek
         private const int SqliteReadOnly = 1;
         private const int SqliteRow = 100;
         private const int SqliteDone = 101;
-        private const int MaximumGenerationSize = 1024 * 1024;
-        private const int MaximumLiveGenerationSize = 8 * 1024 * 1024;
+        private const int MaximumGenerationSize = 8 * 1024 * 1024;
+        private const int MaximumStepMetadataSize = 64 * 1024;
 
         private static readonly Regex ModelId = new Regex(
             @"^(?:gemini|claude|gpt|chatgpt|o[0-9])[a-z0-9. _()\-]{0,76}$",
@@ -61,8 +63,7 @@ namespace UsagePeek
                 if (code != 0) return false;
                 SqliteBusyTimeout(connection, 250);
 
-                int maximumSize = recentOutput ? MaximumLiveGenerationSize : MaximumGenerationSize;
-                string limit = maximumSize.ToString(CultureInfo.InvariantCulture);
+                string limit = MaximumGenerationSize.ToString(CultureInfo.InvariantCulture);
                 string generation = "SELECT g.idx, CASE WHEN length(g.data) <= " + limit + " THEN g.data END, ";
                 string from = " FROM gen_metadata AS g WHERE length(g.data) > 0";
                 if (recentLimit > 0)
@@ -74,23 +75,40 @@ namespace UsagePeek
                     (recentOutput || !Prepare(connection, generation + "NULL" + from, out statement))) return false;
 
                 bool complete = true;
+                bool hasTypedSteps = false;
+                Dictionary<string, DateTime?> stepUsageTimes = null;
                 while ((code = SqliteStep(statement)) == SqliteRow)
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    byte[] generationBlob = ReadBlob(statement, 1, maximumSize);
-                    if (generationBlob == null)
+                    ProtoFields record = new ProtoFields(ReadBlob(statement, 1)).Message(1);
+                    if (record.IsEmpty)
                     {
                         complete = false;
                         continue;
                     }
-                    ProtoFields record = new ProtoFields(generationBlob).Message(1);
-                    AntigravityGeneration item = ReadUsage(record);
+                    ProtoFields usage = record.Message(4);
+                    AntigravityGeneration item = ReadUsage(record, usage);
                     if (item == null) continue;
 
-                    DateTime? timestamp = ReadTimestamp(record.Message(9).Message(4));
+                    ProtoFields trace = record.Message(9);
+                    DateTime? timestamp = ReadTimestamp(trace.Message(4));
+                    item.HasVerifiedTimestamp = timestamp.HasValue;
                     if (!timestamp.HasValue && !recentOutput)
                     {
-                        timestamp = ReadTimestamp(new ProtoFields(ReadBlob(statement, 2)).Message(1));
+                        if (stepUsageTimes == null)
+                            stepUsageTimes = ReadStepUsageTimes(connection, cancellation, out hasTypedSteps);
+
+                        string key = usage.ToBase64();
+                        if (stepUsageTimes.TryGetValue(key, out timestamp) && timestamp.HasValue)
+                        {
+                            stepUsageTimes.Remove(key);
+                            item.HasVerifiedTimestamp = true;
+                        }
+                        else if (!hasTypedSteps && trace.IsEmpty)
+                        {
+                            timestamp = ReadTimestamp(new ProtoFields(
+                                ReadBlob(statement, 2, MaximumStepMetadataSize)).Message(1));
+                        }
                         if (!timestamp.HasValue) { complete = false; continue; }
                     }
                     item.Index = SqliteColumnInt64(statement, 0);
@@ -107,10 +125,38 @@ namespace UsagePeek
             }
         }
 
-        private static AntigravityGeneration ReadUsage(ProtoFields generation)
+        private static Dictionary<string, DateTime?> ReadStepUsageTimes(IntPtr connection,
+            CancellationToken cancellation, out bool hasTypedSteps)
+        {
+            var times = new Dictionary<string, DateTime?>(StringComparer.Ordinal);
+            IntPtr statement;
+            // Current databases put the same serialized usage counters on each model step.
+            hasTypedSteps = Prepare(connection, "SELECT metadata FROM steps WHERE step_type = 15 " +
+                "AND length(metadata) BETWEEN 1 AND 65536", out statement);
+            if (!hasTypedSteps) return times;
+            try
+            {
+                int code;
+                while ((code = SqliteStep(statement)) == SqliteRow)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    var step = new ProtoFields(ReadBlob(statement, 0, MaximumStepMetadataSize));
+                    ProtoFields usage = step.Message(9);
+                    DateTime? timestamp = ReadTimestamp(step.Message(1));
+                    if (usage.IsEmpty || !timestamp.HasValue) continue;
+
+                    string key = usage.ToBase64();
+                    times[key] = times.ContainsKey(key) ? null : timestamp;
+                }
+                if (code != SqliteDone) times.Clear();
+                return times;
+            }
+            finally { SqliteFinalize(statement); }
+        }
+
+        private static AntigravityGeneration ReadUsage(ProtoFields generation, ProtoFields usage)
         {
             // Field 1 identifies the model. Field 3 already includes thinking tokens.
-            ProtoFields usage = generation.Message(4);
             decimal input = usage.Varint(2);
             decimal output = usage.Varint(3);
             decimal cacheWrite = usage.Varint(4);
@@ -206,6 +252,11 @@ namespace UsagePeek
                 ProtoFields value = Message(field);
                 int length = value.end - value.start;
                 return length > 0 && length <= 80 ? Encoding.UTF8.GetString(value.data, value.start, length) : null;
+            }
+
+            public string ToBase64()
+            {
+                return Convert.ToBase64String(data, start, end - start);
             }
 
             private bool Find(int field, int wireType, out ulong number, out ProtoFields message)

@@ -27,11 +27,53 @@ namespace UsagePeek
         private int entranceTargetTop;
         private int entranceStartTop;
         private bool modalEntrancePending;
+        private Rectangle lastFittedWorkingArea;
+        private int lastFittedDpi;
+        private Size lastFittedClientSize;
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmFlush();
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWaitableTimerEx(
+            IntPtr attributes, string name, uint flags, uint desiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetWaitableTimer(Microsoft.Win32.SafeHandles.SafeWaitHandle timer,
+            ref long dueTime, int period, IntPtr callback, IntPtr state, bool resume);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, uint milliseconds);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool EnumDisplaySettings(string deviceName, int modeNumber, ref NativeDisplayMode mode);
+
+        [StructLayout(LayoutKind.Explicit, Size = 220)]
+        private struct NativeDisplayMode
+        {
+            [FieldOffset(68)] internal ushort Size;
+            [FieldOffset(184)] internal uint DisplayFrequency;
+        }
+
+        private static int QueryMonitorHz(Screen screen)
+        {
+            try
+            {
+                Screen target = screen ?? Screen.PrimaryScreen;
+                if (target == null) return 60;
+                NativeDisplayMode mode = new NativeDisplayMode();
+                mode.Size = (ushort)Marshal.SizeOf(typeof(NativeDisplayMode));
+                if (EnumDisplaySettings(target.DeviceName, -1, ref mode) && mode.DisplayFrequency > 1)
+                    return (int)Math.Max(60u, mode.DisplayFrequency);
+            }
+            catch { }
+            return 60;
+        }
+
         protected bool EnableModalEntrance { get; set; }
+        protected bool UseGlassBackdrop { get; set; }
+        protected virtual bool DrawGlassOuterRim { get { return true; } }
+        internal bool IsGlassBackdropActive { get; private set; }
 
         public DpiAwareForm()
         {
@@ -46,6 +88,7 @@ namespace UsagePeek
             {
                 UiTheme.Apply(this, args.WasDark);
                 UiTheme.ApplyTitleBar(this);
+                if (UseGlassBackdrop) IsGlassBackdropActive = UiTheme.TryApplyGlassBackdrop(this);
             }
             finally { ResumeLayout(true); }
             Invalidate(true);
@@ -93,6 +136,15 @@ namespace UsagePeek
                 if (!Visible) Show();
                 return;
             }
+            if (UseGlassBackdrop)
+            {
+                // Keep Windows 11 Acrylic window stationary on open to avoid DWM re-blur stutter from
+                // high-frequency SetWindowPos moves; internal Bento card/bar springs handle entrance motion.
+                entranceActive = false;
+                modalEntrancePending = false;
+                if (!Visible) Show();
+                return;
+            }
             entranceTargetTop = Top;
             int offset = ScaleLogical(logicalSlideOffset);
             Rectangle workArea = Screen.FromPoint(Location).WorkingArea;
@@ -111,36 +163,79 @@ namespace UsagePeek
             entranceWatch.Restart();
             Interlocked.Exchange(ref entrancePending, 0);
             int token = Interlocked.Increment(ref entranceToken);
+            int primaryHz = QueryMonitorHz(Screen.PrimaryScreen);
+            int targetHz = IsHandleCreated ? QueryMonitorHz(Screen.FromHandle(Handle)) : primaryHz;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                while (entranceActive && Volatile.Read(ref entranceToken) == token && !IsDisposed && !Disposing)
+                IntPtr rawTimer = IntPtr.Zero;
+                try { rawTimer = CreateWaitableTimerEx(IntPtr.Zero, null, 2, 0x00100002); }
+                catch { rawTimer = IntPtr.Zero; }
+                using (Microsoft.Win32.SafeHandles.SafeWaitHandle timer = rawTimer != IntPtr.Zero
+                    ? new Microsoft.Win32.SafeHandles.SafeWaitHandle(rawTimer, true) : null)
                 {
-                    long before = Stopwatch.GetTimestamp();
-                    int hr = -1;
-                    try { hr = DwmFlush(); }
-                    catch { hr = -1; }
-                    double ms = (Stopwatch.GetTimestamp() - before) * 1000d / Stopwatch.Frequency;
-                    if (hr != 0 || ms < 3.2d) Thread.Sleep(7);
-                    if (!entranceActive || Volatile.Read(ref entranceToken) != token || IsDisposed || Disposing || !IsHandleCreated) break;
-                    if (Interlocked.CompareExchange(ref entrancePending, 1, 0) != 0) continue;
-                    try
+                    long lastWake = 0;
+                    while (entranceActive && Volatile.Read(ref entranceToken) == token && !IsDisposed && !Disposing)
                     {
-                        BeginInvoke((MethodInvoker)delegate
+                        if (targetHz > primaryHz && targetHz > 1)
                         {
-                            try
+                            double intervalMs = 1000.0d / targetHz;
+                            double elapsedMs = lastWake == 0 ? intervalMs : (Stopwatch.GetTimestamp() - lastWake) * 1000d / Stopwatch.Frequency;
+                            double waitMs = intervalMs - elapsedMs;
+                            if (waitMs > 0.15d) SleepTimerMs(timer, waitMs);
+                            lastWake = Stopwatch.GetTimestamp();
+                        }
+                        else
+                        {
+                            long before = Stopwatch.GetTimestamp();
+                            int hr = -1;
+                            try { hr = DwmFlush(); }
+                            catch { hr = -1; }
+                            long after = Stopwatch.GetTimestamp();
+                            double blockMs = (after - before) * 1000d / Stopwatch.Frequency;
+                            double sinceLast = lastWake == 0 ? 1000.0d / Math.Max(60, targetHz) : (after - lastWake) * 1000d / Stopwatch.Frequency;
+                            if (hr != 0 || (blockMs < 0.2d && sinceLast < 0.5d))
                             {
-                                if (Volatile.Read(ref entranceToken) == token) StepPopoverEntrance();
+                                double intervalMs = 1000.0d / Math.Max(60, targetHz);
+                                SleepTimerMs(timer, Math.Max(0.5d, intervalMs - sinceLast));
+                                after = Stopwatch.GetTimestamp();
                             }
-                            finally { Interlocked.Exchange(ref entrancePending, 0); }
-                        });
-                    }
-                    catch
-                    {
-                        Interlocked.Exchange(ref entrancePending, 0);
-                        break;
+                            lastWake = after;
+                        }
+                        if (!entranceActive || Volatile.Read(ref entranceToken) != token || IsDisposed || Disposing || !IsHandleCreated) break;
+                        if (Interlocked.CompareExchange(ref entrancePending, 1, 0) != 0) continue;
+                        try
+                        {
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                try
+                                {
+                                    if (Volatile.Read(ref entranceToken) == token) StepPopoverEntrance();
+                                }
+                                finally { Interlocked.Exchange(ref entrancePending, 0); }
+                            });
+                        }
+                        catch
+                        {
+                            Interlocked.Exchange(ref entrancePending, 0);
+                            break;
+                        }
                     }
                 }
             });
+        }
+
+        private static void SleepTimerMs(Microsoft.Win32.SafeHandles.SafeWaitHandle timer, double ms)
+        {
+            if (timer != null && !timer.IsInvalid)
+            {
+                long due = -(long)Math.Ceiling(ms * 10000d);
+                if (SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+                {
+                    WaitForSingleObject(timer, 50u);
+                    return;
+                }
+            }
+            Thread.Sleep(Math.Max(1, (int)Math.Round(ms)));
         }
 
         private void StepPopoverEntrance()
@@ -155,7 +250,7 @@ namespace UsagePeek
             if (raw >= 1f)
             {
                 Top = entranceTargetTop;
-                Opacity = 1d;
+                if (!UseGlassBackdrop) Opacity = 1d;
                 StopPopoverEntrance(false);
                 return;
             }
@@ -163,7 +258,7 @@ namespace UsagePeek
             float inv = 1f - clamped;
             float eased = 1f - inv * inv * inv * inv;
             Top = (int)Math.Round(entranceStartTop + (entranceTargetTop - entranceStartTop) * eased);
-            Opacity = 0.06d + 0.94d * eased;
+            if (!UseGlassBackdrop) Opacity = 0.06d + 0.94d * eased;
         }
 
         protected void StopPopoverEntrance(bool snap = true)
@@ -204,6 +299,16 @@ namespace UsagePeek
             }
 
             Rectangle area = screen.WorkingArea;
+            if (IsHandleCreated && layoutInitialized &&
+                lastFittedDpi == currentDpi &&
+                lastFittedWorkingArea == area &&
+                ClientSize == lastFittedClientSize &&
+                string.Equals(Screen.FromHandle(Handle).DeviceName, screen.DeviceName, StringComparison.OrdinalIgnoreCase))
+            {
+                SynchronizeDpiWithWindow();
+                if (lastFittedDpi == currentDpi) return;
+            }
+
             Point probe = new Point(
                 area.Left + Math.Max(1, (area.Width - Width) / 2),
                 area.Top + Math.Max(1, (area.Height - Height) / 2));
@@ -262,12 +367,13 @@ namespace UsagePeek
                 initialScaleApplied = true;
             }
             UiTheme.ApplyTitleBar(this);
+            if (UseGlassBackdrop) IsGlassBackdropActive = UiTheme.TryApplyGlassBackdrop(this);
         }
 
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            if (EnableModalEntrance && !entranceActive && Opacity > 0.01d &&
+            if (!UseGlassBackdrop && EnableModalEntrance && !entranceActive && Opacity > 0.01d &&
                 SystemInformation.UIEffectsEnabled &&
                 SystemInformation.VirtualScreen.IntersectsWith(Bounds))
             {
@@ -285,7 +391,9 @@ namespace UsagePeek
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            FitToWorkingArea(Screen.FromControl(this).WorkingArea);
+            Rectangle currentArea = Screen.FromControl(this).WorkingArea;
+            if (lastFittedDpi != currentDpi || lastFittedWorkingArea != currentArea || ClientSize != lastFittedClientSize)
+                FitToWorkingArea(currentArea);
             if (modalEntrancePending)
             {
                 modalEntrancePending = false;
@@ -294,8 +402,120 @@ namespace UsagePeek
             }
         }
 
+        protected override Size SizeFromClientSize(Size clientSize)
+        {
+            if (UseGlassBackdrop && FormBorderStyle == FormBorderStyle.None)
+                return clientSize;
+            return base.SizeFromClientSize(clientSize);
+        }
+
+        protected override void SetClientSizeCore(int x, int y)
+        {
+            if (UseGlassBackdrop && FormBorderStyle == FormBorderStyle.None)
+            {
+                if (IsHandleCreated)
+                {
+                    SetBoundsCore(Left, Top, x, y, BoundsSpecified.Size);
+                }
+                else
+                {
+                    Size = new Size(x, y);
+                }
+                UpdateBounds(Left, Top, x, y, x, y);
+                return;
+            }
+            base.SetClientSizeCore(x, y);
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                const int WsCaption = 0x00C00000;
+                CreateParams parameters = base.CreateParams;
+                if (UseGlassBackdrop && FormBorderStyle == FormBorderStyle.None)
+                {
+                    parameters.Style |= WsCaption;
+                }
+                return parameters;
+            }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (IsGlassBackdropActive)
+            {
+                System.Drawing.Drawing2D.CompositingMode prev = e.Graphics.CompositingMode;
+                e.Graphics.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                using (SolidBrush tint = new SolidBrush(UiColors.GlassShellTint))
+                    e.Graphics.FillRectangle(tint, e.ClipRectangle);
+                e.Graphics.CompositingMode = prev;
+                return;
+            }
+            base.OnPaintBackground(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (!IsGlassBackdropActive || !DrawGlassOuterRim || FormBorderStyle != FormBorderStyle.None) return;
+            Rectangle rect = ClientRectangle;
+            if (rect.Width < 12 || rect.Height < 12) return;
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            int radius = Math.Max(6, (int)Math.Round(10 * DpiScaleFactor));
+            int d = radius * 2;
+            RectangleF b = new RectangleF(0.6f, 0.6f, rect.Width - 1.4f, rect.Height - 1.4f);
+            using (System.Drawing.Drawing2D.GraphicsPath path = new System.Drawing.Drawing2D.GraphicsPath())
+            {
+                path.AddArc(b.X, b.Y, d, d, 180, 90);
+                path.AddArc(b.Right - d, b.Y, d, d, 270, 90);
+                path.AddArc(b.Right - d, b.Bottom - d, d, d, 0, 90);
+                path.AddArc(b.X, b.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                using (System.Drawing.Drawing2D.LinearGradientBrush rim = new System.Drawing.Drawing2D.LinearGradientBrush(
+                    rect, UiColors.GlassCardRimTop, UiColors.GlassCardRimBottom, 45f))
+                {
+                    System.Drawing.Drawing2D.ColorBlend blend = new System.Drawing.Drawing2D.ColorBlend
+                    {
+                        Colors = new[] { UiColors.GlassCardRimTop, UiColors.GlassCardRimMid, UiColors.GlassCardRimBottom },
+                        Positions = new[] { 0f, 0.5f, 1f }
+                    };
+                    rim.InterpolationColors = blend;
+                    using (Pen pen = new Pen(rim, 1.25f))
+                        e.Graphics.DrawPath(pen, path);
+                }
+            }
+        }
+
         protected override void WndProc(ref Message message)
         {
+            const int WmNcCalcSize = 0x0083;
+            const int WmNcPaint = 0x0085;
+            const int WmNcActivate = 0x0086;
+            const int WmPrint = 0x0317;
+            const long PrfNonClient = 0x00000002L;
+            if (UseGlassBackdrop && FormBorderStyle == FormBorderStyle.None)
+            {
+                if (message.Msg == WmNcCalcSize)
+                {
+                    message.Result = IntPtr.Zero;
+                    return;
+                }
+                if (message.Msg == WmNcPaint)
+                {
+                    message.Result = IntPtr.Zero;
+                    return;
+                }
+                if (message.Msg == WmNcActivate)
+                {
+                    message.Result = new IntPtr(1);
+                    return;
+                }
+                if (message.Msg == WmPrint)
+                {
+                    message.LParam = new IntPtr(message.LParam.ToInt64() & ~PrfNonClient);
+                }
+            }
             if (message.Msg == 0x001A || message.Msg == 0x031A)
             {
                 UiTheme.RefreshSystemTheme();
@@ -427,6 +647,9 @@ namespace UsagePeek
                 OnWorkingAreaFitted();
                 AutoScrollMinSize = new Size(viewport.Width < content.Width ? content.Width : 0,
                     viewport.Height < content.Height ? content.Height : 0);
+                lastFittedWorkingArea = area;
+                lastFittedDpi = currentDpi;
+                lastFittedClientSize = ClientSize;
             }
             finally
             {

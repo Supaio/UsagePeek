@@ -74,15 +74,33 @@ namespace UsagePeek
         private static Thread pacerThread;
         private static int framePending;
         private static long lastTick;
+        private static volatile int targetRefreshHz = 60;
+        private static volatile int primaryRefreshHz = 60;
+        private static long lastRefreshProbeTicks;
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmFlush();
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool EnumDisplaySettings(string deviceName, int modeNumber, ref NativeDisplayMode mode);
+
+        [StructLayout(LayoutKind.Explicit, Size = 220)]
+        private struct NativeDisplayMode
+        {
+            [FieldOffset(68)] internal ushort Size;
+            [FieldOffset(184)] internal uint DisplayFrequency;
+        }
+
         [DllImport("user32.dll")]
         private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
+        [DllImport("user32.dll")]
+        private static extern uint GetQueueStatus(uint flags);
+
         private const uint RdwUpdateNow = 0x0100;
         private const uint RdwAllChildren = 0x0080;
+        private const uint QsKey = 0x0001;
+        private const uint QsMouseButton = 0x0004;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateWaitableTimerEx(
@@ -140,8 +158,43 @@ namespace UsagePeek
             }
         }
 
+        internal static int QueryDisplayRefreshHz(Screen screen)
+        {
+            try
+            {
+                Screen target = screen ?? Screen.PrimaryScreen;
+                if (target == null) return 60;
+                NativeDisplayMode mode = new NativeDisplayMode();
+                mode.Size = (ushort)Marshal.SizeOf(typeof(NativeDisplayMode));
+                if (EnumDisplaySettings(target.DeviceName, -1, ref mode) && mode.DisplayFrequency > 1)
+                    return (int)Math.Max(60u, mode.DisplayFrequency);
+            }
+            catch { }
+            return 60;
+        }
+
+        private static void UpdateTargetRefreshRate(Control owner, bool force)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (!force && lastRefreshProbeTicks != 0 &&
+                (now - lastRefreshProbeTicks) * 1000d / Stopwatch.Frequency < 1500d)
+                return;
+            lastRefreshProbeTicks = now;
+            int pHz = QueryDisplayRefreshHz(Screen.PrimaryScreen);
+            int wHz = pHz;
+            try
+            {
+                if (owner != null && !owner.IsDisposed && owner.IsHandleCreated)
+                    wHz = QueryDisplayRefreshHz(Screen.FromHandle(owner.Handle));
+            }
+            catch { wHz = pHz; }
+            primaryRefreshHz = pHz;
+            targetRefreshHz = wHz;
+        }
+
         private static void EnsurePacer(Control owner)
         {
+            UpdateTargetRefreshRate(owner, true);
             lock (Sync)
             {
                 if (owner != null && !owner.IsDisposed && owner.IsHandleCreated)
@@ -168,22 +221,50 @@ namespace UsagePeek
             SafeWaitHandle fallbackTimer = rawTimer != IntPtr.Zero ? new SafeWaitHandle(rawTimer, true) : null;
             try
             {
+                long lastWakeTicks = 0;
                 while (true)
                 {
                     WakeEvent.Wait();
-                    long before = Stopwatch.GetTimestamp();
-                    int hr = -1;
-                    try { hr = DwmFlush(); }
-                    catch { hr = -1; }
-                    double elapsedMs = (Stopwatch.GetTimestamp() - before) * 1000d / Stopwatch.Frequency;
-                    if (hr != 0 || elapsedMs < 3.2d)
+                    int targetHz = targetRefreshHz;
+                    int primaryHz = primaryRefreshHz;
+                    if (targetHz > primaryHz && targetHz > 1)
                     {
-                        // Guard against headless/DWM-off/360Hz busy spin: pace cleanly at ~120-165Hz.
-                        double padMs = hr != 0 ? 8.0d : Math.Max(1.0d, 6.0d - elapsedMs);
-                        SleepHighRes(fallbackTimer, padMs);
+                        // Window sits on a higher-refresh secondary monitor (e.g., 300Hz secondary + 165Hz primary).
+                        // Windows DwmFlush() only follows the primary monitor, so pace at the monitor's exact uncapped rate.
+                        double intervalMs = 1000.0d / targetHz;
+                        long nowTicks = Stopwatch.GetTimestamp();
+                        double elapsedMs = lastWakeTicks == 0
+                            ? intervalMs
+                            : (nowTicks - lastWakeTicks) * 1000d / Stopwatch.Frequency;
+                        double waitMs = intervalMs - elapsedMs;
+                        if (waitMs > 0.15d) SleepHighRes(fallbackTimer, waitMs);
+                        lastWakeTicks = Stopwatch.GetTimestamp();
+                    }
+                    else
+                    {
+                        long before = Stopwatch.GetTimestamp();
+                        int hr = -1;
+                        try { hr = DwmFlush(); }
+                        catch { hr = -1; }
+                        long after = Stopwatch.GetTimestamp();
+                        double blockMs = (after - before) * 1000d / Stopwatch.Frequency;
+                        double sinceLastMs = lastWakeTicks == 0
+                            ? 1000.0d / Math.Max(60, targetHz)
+                            : (after - lastWakeTicks) * 1000d / Stopwatch.Frequency;
+                        if (hr != 0 || (blockMs < 0.2d && sinceLastMs < 0.5d))
+                        {
+                            // Guard ONLY against failed/headless DwmFlush (>2000Hz busy spin); zero FPS cap on real monitors.
+                            double intervalMs = 1000.0d / Math.Max(60, targetHz);
+                            double padMs = Math.Max(0.5d, intervalMs - sinceLastMs);
+                            SleepHighRes(fallbackTimer, padMs);
+                            after = Stopwatch.GetTimestamp();
+                        }
+                        lastWakeTicks = after;
                     }
                     if (!WakeEvent.IsSet) continue;
-                    QueueFrame();
+                    // If the previous frame is still painting, skip this beat cleanly instead of piling up BeginInvoke.
+                    if (Volatile.Read(ref framePending) == 0)
+                        QueueFrame();
                 }
             }
             finally
@@ -239,11 +320,12 @@ namespace UsagePeek
                     return;
                 }
                 long now = Clock.ElapsedTicks;
+                float defaultDt = 1f / Math.Max(60, targetRefreshHz);
                 float dt = lastTick == 0
-                    ? 1f / 120f
+                    ? defaultDt
                     : (float)((now - lastTick) / (double)Stopwatch.Frequency);
                 lastTick = now;
-                if (dt < 0.001f) dt = 1f / 120f;
+                if (dt < 0.0001f) dt = defaultDt;
                 if (dt > 0.05f) dt = 0.05f;
 
                 Entry[] snapshot = Entries.ToArray();
@@ -267,16 +349,20 @@ namespace UsagePeek
                     if (!keep) Unregister(entry.Key);
                 }
 
-                if (toFlush != null)
+                if (toFlush != null && (GetQueueStatus(QsKey | QsMouseButton) & 0xFFFFu) == 0)
                 {
                     for (int i = 0; i < toFlush.Count; i++)
                     {
                         Control c = toFlush[i];
                         if (!c.IsDisposed && !c.Disposing && c.IsHandleCreated && c.Visible)
-                            RedrawWindow(c.Handle, IntPtr.Zero, IntPtr.Zero, RdwUpdateNow | RdwAllChildren);
+                        {
+                            uint flags = c.HasChildren ? (RdwUpdateNow | RdwAllChildren) : RdwUpdateNow;
+                            RedrawWindow(c.Handle, IntPtr.Zero, IntPtr.Zero, flags);
+                        }
                     }
                 }
 
+                if (nextMarshal != null) UpdateTargetRefreshRate(nextMarshal, false);
                 lock (Sync)
                 {
                     if (nextMarshal != null) marshalControl = nextMarshal;
@@ -297,19 +383,25 @@ namespace UsagePeek
         public float Velocity;
         public float Stiffness;
         public float Damping;
+        public float SettleEpsilon;
 
-        public SpringFloat(float initial, float stiffness = 320f, float damping = 30f)
+        public SpringFloat(float initial, float stiffness = 320f, float damping = 30f, float settleEpsilon = 0.004f)
         {
             Value = initial;
             Target = initial;
             Velocity = 0f;
             Stiffness = stiffness;
             Damping = damping;
+            SettleEpsilon = settleEpsilon > 0f ? settleEpsilon : 0.004f;
         }
 
         public bool IsSettled
         {
-            get { return Math.Abs(Target - Value) < 0.004f && Math.Abs(Velocity) < 0.02f; }
+            get
+            {
+                float eps = SettleEpsilon > 0f ? SettleEpsilon : 0.004f;
+                return Math.Abs(Target - Value) < eps && Math.Abs(Velocity) < eps * 5f;
+            }
         }
 
         public void Snap(float value)
@@ -349,12 +441,12 @@ namespace UsagePeek
         private bool initialized;
         private bool disposed;
 
-        public AnimatedSegmentChrome(Control owner, Action invalidateRegion, float stiffness = 280f, float damping = 28f)
+        public AnimatedSegmentChrome(Control owner, Action invalidateRegion, float stiffness = 340f, float damping = 32f)
         {
             this.owner = owner;
             invalidate = invalidateRegion;
-            thumbX = new SpringFloat(0f, stiffness, damping);
-            thumbW = new SpringFloat(0f, stiffness, damping);
+            thumbX = new SpringFloat(0f, stiffness, damping, 0.12f);
+            thumbW = new SpringFloat(0f, stiffness, damping, 0.12f);
         }
 
         public bool HasThumb { get { return initialized && thumbW.Value > 1f; } }
@@ -413,11 +505,21 @@ namespace UsagePeek
         public void Paint(Graphics graphics, Rectangle trackBounds, int trackRadius, int pillRadius)
         {
             if (trackBounds.Width < 4 || trackBounds.Height < 4) return;
+            bool glass = UiDrawing.IsGlassHost(owner);
             PixelOffsetMode prevOffset = graphics.PixelOffsetMode;
             graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             using (GraphicsPath track = UiDrawing.RoundedRectangle(trackBounds, trackRadius))
-            using (SolidBrush trackFill = new SolidBrush(UiColors.Field))
+            using (SolidBrush trackFill = new SolidBrush(glass
+                ? (UiTheme.IsDark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(120, 255, 255, 255))
+                : UiColors.Field))
+            {
                 graphics.FillPath(trackFill, track);
+                if (glass)
+                using (Pen trackBorder = new Pen(UiTheme.IsDark
+                    ? Color.FromArgb(44, 255, 255, 255)
+                    : Color.FromArgb(32, 15, 23, 42), 1f))
+                    graphics.DrawPath(trackBorder, track);
+            }
 
             if (!HasThumb)
             {
@@ -438,10 +540,10 @@ namespace UsagePeek
                     graphics.FillPath(sb, shadow);
             }
             using (GraphicsPath pillPath = UiDrawing.RoundedRectangleF(pill, radius))
-            using (SolidBrush fill = new SolidBrush(UiColors.SegmentActive))
-            using (Pen border = new Pen(UiTheme.IsDark
-                ? Color.FromArgb(34, 255, 255, 255)
-                : Color.FromArgb(18, 15, 23, 42)))
+            using (SolidBrush fill = new SolidBrush(glass ? UiColors.GlassPillActive : UiColors.SegmentActive))
+            using (Pen border = new Pen(glass
+                ? (UiTheme.IsDark ? Color.FromArgb(110, 255, 255, 255) : Color.FromArgb(220, 255, 255, 255))
+                : (UiTheme.IsDark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(18, 15, 23, 42))))
             {
                 graphics.FillPath(fill, pillPath);
                 graphics.DrawPath(border, pillPath);
@@ -450,8 +552,8 @@ namespace UsagePeek
             if (pill.Width > sheenInset * 2f + 2f)
             {
                 using (Pen sheen = new Pen(UiTheme.IsDark
-                    ? Color.FromArgb(26, 255, 255, 255)
-                    : Color.FromArgb(190, 255, 255, 255), 1f))
+                    ? Color.FromArgb(glass ? 64 : 26, 255, 255, 255)
+                    : Color.FromArgb(210, 255, 255, 255), 1f))
                     graphics.DrawLine(sheen, pill.Left + sheenInset, pill.Top + 1f, pill.Right - sheenInset, pill.Top + 1f);
             }
             graphics.PixelOffsetMode = prevOffset;
@@ -478,10 +580,11 @@ namespace UsagePeek
     {
         public static float BeginLogicalPaint(Control control, Graphics graphics)
         {
-            // These controls paint onto an opaque window background. Request
-            // font smoothing explicitly instead of inheriting a system default
-            // that can rasterize custom DrawString text with hard pixel edges.
-            graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            // On DWM Acrylic glass surfaces, ClearType can zero alpha or leave
+            // dark fringes; AntiAliasGridFit preserves clean premultiplied alpha.
+            graphics.TextRenderingHint = IsGlassHost(control)
+                ? TextRenderingHint.AntiAliasGridFit
+                : TextRenderingHint.ClearTypeGridFit;
             float scale = GetScale(control);
             using (Matrix transform = graphics.Transform)
             {
@@ -550,10 +653,21 @@ namespace UsagePeek
 
         public static GraphicsPath RoundedRectangle(Rectangle bounds, int radius)
         {
-            int safeRadius = Math.Max(1, Math.Min(radius,
-                Math.Min(bounds.Width, bounds.Height) / 2));
-            int diameter = safeRadius * 2;
             GraphicsPath path = new GraphicsPath();
+            if (bounds.Width <= 0 || bounds.Height <= 0) return path;
+            if (bounds.Width < 2 || bounds.Height < 2 || radius <= 0)
+            {
+                path.AddRectangle(bounds);
+                return path;
+            }
+            int safeRadius = Math.Min(radius,
+                Math.Min(bounds.Width, bounds.Height) / 2);
+            if (safeRadius < 1)
+            {
+                path.AddRectangle(bounds);
+                return path;
+            }
+            int diameter = safeRadius * 2;
             path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
             path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
             path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter,
@@ -566,10 +680,22 @@ namespace UsagePeek
 
         public static GraphicsPath RoundedRectangleF(RectangleF bounds, float radius)
         {
-            float safeRadius = Math.Max(0.5f, Math.Min(radius,
-                Math.Min(bounds.Width, bounds.Height) / 2f));
-            float diameter = safeRadius * 2f;
             GraphicsPath path = new GraphicsPath();
+            if (float.IsNaN(bounds.X) || float.IsInfinity(bounds.X) ||
+                float.IsNaN(bounds.Y) || float.IsInfinity(bounds.Y) ||
+                float.IsNaN(bounds.Width) || float.IsInfinity(bounds.Width) ||
+                float.IsNaN(bounds.Height) || float.IsInfinity(bounds.Height) ||
+                bounds.Width <= 0f || bounds.Height <= 0f)
+                return path;
+            float maxRadius = Math.Min(bounds.Width, bounds.Height) * 0.5f;
+            float safeRadius = float.IsNaN(radius) || float.IsInfinity(radius)
+                ? 0f : Math.Min(radius, maxRadius);
+            if (safeRadius < 0.25f || bounds.Width < 1f || bounds.Height < 1f)
+            {
+                path.AddRectangle(bounds);
+                return path;
+            }
+            float diameter = safeRadius * 2f;
             path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180f, 90f);
             path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270f, 90f);
             path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter,
@@ -600,6 +726,196 @@ namespace UsagePeek
             return Color.FromArgb(alpha, color.R, color.G, color.B);
         }
 
+        public static bool IsGlassHost(Control control)
+        {
+            if (control == null) return false;
+            DpiAwareForm form = control as DpiAwareForm ?? control.FindForm() as DpiAwareForm;
+            return form != null && form.IsGlassBackdropActive;
+        }
+
+        private static bool IsInsideSoftCard(Control control)
+        {
+            if (control == null) return false;
+            for (Control parent = control.Parent; parent != null; parent = parent.Parent)
+            {
+                SurfacePanel surface = parent as SurfacePanel;
+                if (surface != null && surface.ShowSoftCard) return true;
+            }
+            return false;
+        }
+
+        internal static Color CompositeGlassCardFill()
+        {
+            return BlendOver(UiColors.GlassShellTint, UiColors.GlassCardFill);
+        }
+
+        private static Color BlendOver(Color dst, Color src)
+        {
+            float sa = src.A / 255f;
+            float da = dst.A / 255f;
+            float outA = sa + da * (1f - sa);
+            if (outA <= 0.0001f) return Color.FromArgb(0, 0, 0, 0);
+            int r = (int)Math.Round((src.R * sa + dst.R * da * (1f - sa)) / outA);
+            int g = (int)Math.Round((src.G * sa + dst.G * da * (1f - sa)) / outA);
+            int b = (int)Math.Round((src.B * sa + dst.B * da * (1f - sa)) / outA);
+            int a = (int)Math.Round(outA * 255f);
+            return Color.FromArgb(
+                Math.Max(0, Math.Min(255, a)),
+                Math.Max(0, Math.Min(255, r)),
+                Math.Max(0, Math.Min(255, g)),
+                Math.Max(0, Math.Min(255, b)));
+        }
+
+        public static void FillControlBackdrop(Control control, Graphics graphics, Rectangle clip, bool forceCardSurface = false)
+        {
+            if (graphics == null || clip.Width <= 0 || clip.Height <= 0) return;
+            if (IsGlassHost(control))
+            {
+                Color fill = forceCardSurface || IsInsideSoftCard(control)
+                    ? CompositeGlassCardFill()
+                    : UiColors.GlassShellTint;
+                CompositingMode prev = graphics.CompositingMode;
+                graphics.CompositingMode = CompositingMode.SourceCopy;
+                using (SolidBrush brush = new SolidBrush(fill))
+                    graphics.FillRectangle(brush, clip);
+                graphics.CompositingMode = prev;
+                return;
+            }
+            using (SolidBrush bg = new SolidBrush(forceCardSurface ? UiColors.Surface : BackdropColor(control)))
+                graphics.FillRectangle(bg, clip);
+        }
+
+        public static void DrawGlassCard(Graphics graphics, RectangleF bounds, float radius, float highlightBlend = 0f)
+        {
+            if (bounds.Width < 4f || bounds.Height < 4f) return;
+            bool dark = UiTheme.IsDark;
+            float blend = UiMotion.Clamp01(highlightBlend);
+            Color fillColor = blend <= 0.001f ? UiColors.GlassCardFill
+                : UiMotion.LerpColor(UiColors.GlassCardFill, UiColors.GlassCardHoverFill, blend);
+            using (GraphicsPath path = RoundedRectangleF(bounds, radius))
+            {
+                if (!dark)
+                {
+                    GraphicsState shadowState = graphics.Save();
+                    graphics.SetClip(path, CombineMode.Exclude);
+                    RectangleF shadow = new RectangleF(bounds.X, bounds.Y + 1.5f, bounds.Width, bounds.Height);
+                    using (GraphicsPath shadowPath = RoundedRectangleF(shadow, radius))
+                    using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(18, 15, 23, 42)))
+                        graphics.FillPath(shadowBrush, shadowPath);
+                    graphics.Restore(shadowState);
+                }
+
+                using (SolidBrush fill = new SolidBrush(fillColor))
+                    graphics.FillPath(fill, path);
+
+                // Subtle 1px top inner glass edge highlight (keeps card interior uniform for child controls)
+                float sheenInset = Math.Min(radius, bounds.Width * 0.45f);
+                if (bounds.Width > sheenInset * 2f + 4f)
+                {
+                    using (Pen topSheen = new Pen(Color.FromArgb(dark ? (int)Math.Round(34 + 20 * blend) : 210, 255, 255, 255), 1f))
+                        graphics.DrawLine(topSheen, bounds.Left + sheenInset, bounds.Top + 1f, bounds.Right - sheenInset, bounds.Top + 1f);
+                }
+
+                // 3-stop diagonal Liquid Glass specular refraction rim
+                using (LinearGradientBrush rimBrush = new LinearGradientBrush(
+                    new RectangleF(bounds.X - 1f, bounds.Y - 1f, bounds.Width + 2f, bounds.Height + 2f),
+                    UiColors.GlassCardRimTop,
+                    UiColors.GlassCardRimBottom,
+                    48f))
+                {
+                    Color rimTop = blend > 0.01f
+                        ? UiMotion.LerpColor(UiColors.GlassCardRimTop, WithAlpha(UiColors.Accent, dark ? 190 : 140), blend * 0.65f)
+                        : UiColors.GlassCardRimTop;
+                    Color rimBottom = blend > 0.01f
+                        ? UiMotion.LerpColor(UiColors.GlassCardRimBottom, WithAlpha(UiColors.Accent, dark ? 130 : 95), blend * 0.55f)
+                        : UiColors.GlassCardRimBottom;
+                    ColorBlend colorBlend = new ColorBlend
+                    {
+                        Colors = new[] { rimTop, UiColors.GlassCardRimMid, rimBottom },
+                        Positions = new[] { 0f, 0.52f, 1f }
+                    };
+                    rimBrush.InterpolationColors = colorBlend;
+                    using (Pen rimPen = new Pen(rimBrush, 1.05f))
+                        graphics.DrawPath(rimPen, path);
+                }
+            }
+        }
+
+        public static void DrawGlassCapsule(Graphics graphics, RectangleF bounds, bool active, bool hovered, bool pressed)
+        {
+            if (bounds.Width < 4f || bounds.Height < 4f) return;
+            bool dark = UiTheme.IsDark;
+            float radius = Math.Min(bounds.Width, bounds.Height) * 0.5f;
+            Color fill = active ? UiColors.GlassPillActive
+                : pressed ? UiColors.GlassPillActive
+                : hovered ? UiColors.GlassPillHover
+                : UiColors.GlassPillFill;
+            using (GraphicsPath path = RoundedRectangleF(bounds, radius))
+            {
+                using (SolidBrush brush = new SolidBrush(fill))
+                    graphics.FillPath(brush, path);
+                using (LinearGradientBrush rim = new LinearGradientBrush(
+                    new RectangleF(bounds.X - 1f, bounds.Y - 1f, bounds.Width + 2f, bounds.Height + 2f),
+                    active
+                        ? (dark ? Color.FromArgb(88, 255, 255, 255) : Color.FromArgb(245, 255, 255, 255))
+                        : (dark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(190, 255, 255, 255)),
+                    active
+                        ? (dark ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(46, 15, 23, 42))
+                        : (dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(32, 15, 23, 42)),
+                    52f))
+                using (Pen pen = new Pen(rim, active ? 1.15f : 1.0f))
+                    graphics.DrawPath(pen, path);
+            }
+        }
+
+        public static void DrawGlowingProgressBar(
+            Graphics graphics,
+            RectangleF bounds,
+            float fraction,
+            Color startColor,
+            Color endColor,
+            Color glowColor)
+        {
+            if (bounds.Width < 6f || bounds.Height < 3f) return;
+            float clamped = UiMotion.Clamp01(fraction);
+            float radius = bounds.Height * 0.5f;
+            using (GraphicsPath trackPath = RoundedRectangleF(bounds, radius))
+            using (SolidBrush trackBrush = new SolidBrush(UiTheme.IsDark
+                ? Color.FromArgb(40, 255, 255, 255)
+                : Color.FromArgb(30, 15, 23, 42)))
+                graphics.FillPath(trackBrush, trackPath);
+
+            if (clamped <= 0.001f) return;
+            float fillW = Math.Max(bounds.Height, bounds.Width * clamped);
+            RectangleF fillRect = new RectangleF(bounds.X, bounds.Y, Math.Min(bounds.Width, fillW), bounds.Height);
+
+            if (glowColor.A > 0)
+            {
+                RectangleF outerGlow = RectangleF.Inflate(fillRect, 2.5f, 3.2f);
+                using (GraphicsPath gp = RoundedRectangleF(outerGlow, outerGlow.Height * 0.5f))
+                using (SolidBrush gb = new SolidBrush(WithAlpha(glowColor, glowColor.A / 2)))
+                    graphics.FillPath(gb, gp);
+                RectangleF innerGlow = RectangleF.Inflate(fillRect, 1.2f, 1.6f);
+                using (GraphicsPath gp2 = RoundedRectangleF(innerGlow, innerGlow.Height * 0.5f))
+                using (SolidBrush gb2 = new SolidBrush(glowColor))
+                    graphics.FillPath(gb2, gp2);
+            }
+
+            using (GraphicsPath fillPath = RoundedRectangleF(fillRect, radius))
+            using (LinearGradientBrush grad = new LinearGradientBrush(
+                new RectangleF(fillRect.X - 1f, fillRect.Y, fillRect.Width + 2f, fillRect.Height),
+                startColor, endColor, 0f))
+            {
+                graphics.FillPath(grad, fillPath);
+                if (fillRect.Height >= 6f && fillRect.Width > radius * 2f)
+                {
+                    using (Pen highlight = new Pen(Color.FromArgb(90, 255, 255, 255), 1f))
+                        graphics.DrawLine(highlight, fillRect.Left + radius, fillRect.Top + 1f,
+                            fillRect.Right - radius, fillRect.Top + 1f);
+                }
+            }
+        }
+
         public static void DrawAppleCard(Graphics graphics, Rectangle bounds, int radius, bool hovered = false)
         {
             DrawAppleCard(graphics, bounds, radius, hovered ? 1f : 0f);
@@ -608,36 +924,7 @@ namespace UsagePeek
         public static void DrawAppleCard(Graphics graphics, Rectangle bounds, int radius, float highlightBlend)
         {
             if (bounds.Width < 4 || bounds.Height < 4) return;
-            bool dark = UiTheme.IsDark;
-            float blend = UiMotion.Clamp01(highlightBlend);
-            if (!dark)
-            {
-                Rectangle shadow = new Rectangle(bounds.X, bounds.Y + 1, bounds.Width, bounds.Height);
-                using (GraphicsPath shadowPath = RoundedRectangle(shadow, radius))
-                using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(13, 15, 23, 42)))
-                    graphics.FillPath(shadowBrush, shadowPath);
-            }
-            Color restBorder = dark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(18, 15, 23, 42);
-            Color activeBorder = WithAlpha(UiColors.Accent, dark ? 150 : 120);
-            Color borderColor = blend <= 0.001f ? restBorder
-                : blend >= 0.999f ? activeBorder
-                : UiMotion.LerpColor(restBorder, activeBorder, blend);
-            using (GraphicsPath path = RoundedRectangle(bounds, radius))
-            using (SolidBrush fill = new SolidBrush(UiColors.Surface))
-            using (Pen border = new Pen(borderColor))
-            {
-                graphics.FillPath(fill, path);
-                graphics.DrawPath(border, path);
-            }
-            int inset = Math.Min(radius, bounds.Width / 2);
-            if (bounds.Width > inset * 2 + 2)
-            {
-                int sheenAlpha = dark
-                    ? (int)Math.Round(24 + 16 * blend)
-                    : (int)Math.Round(215 + 30 * blend);
-                using (Pen sheen = new Pen(Color.FromArgb(sheenAlpha, 255, 255, 255), 1f))
-                    graphics.DrawLine(sheen, bounds.Left + inset, bounds.Top + 1, bounds.Right - inset, bounds.Top + 1);
-            }
+            DrawGlassCard(graphics, new RectangleF(bounds.X, bounds.Y, bounds.Width, bounds.Height), radius, highlightBlend);
         }
 
         public static Color BackdropColor(Control control)
@@ -659,20 +946,26 @@ namespace UsagePeek
             return GetCachedCrispFont(family, pointSize, 1f, style);
         }
 
+        internal static Font CachedCrispFont(string family, float logicalPointSize, float scale, FontStyle style)
+        {
+            return GetCachedCrispFont(family, logicalPointSize, scale, style);
+        }
+
         private static Font GetCachedCrispFont(string family, float logicalPointSize, float scale, FontStyle style)
         {
             FontStyle resolvedStyle = style;
             float adjustedPointSize;
             string resolvedFamily = UiFonts.Resolve(family, logicalPointSize, ref resolvedStyle, out adjustedPointSize);
-            float clamped = Math.Max(1f, adjustedPointSize * 96f / 72f * Math.Max(1f, scale));
-            int keySize = (int)Math.Round(clamped * 10f);
-            string key = resolvedFamily + "|" + keySize + "|" + (int)resolvedStyle;
+            float rawPixels = Math.Max(1f, adjustedPointSize * 96f / 72f * Math.Max(1f, scale));
+            int quarterPx = Math.Max(4, (int)Math.Round(rawPixels * 4f));
+            float quantized = quarterPx / 4f;
+            string key = resolvedFamily + "|" + quarterPx + "|" + (int)resolvedStyle;
             lock (CrispFontCache)
             {
                 Font cached;
                 if (CrispFontCache.TryGetValue(key, out cached)) return cached;
-                Font created = new Font(resolvedFamily, clamped, resolvedStyle, GraphicsUnit.Pixel);
-                if (CrispFontCache.Count < 128) CrispFontCache[key] = created;
+                Font created = new Font(resolvedFamily, quantized, resolvedStyle, GraphicsUnit.Pixel);
+                if (CrispFontCache.Count < 512) CrispFontCache[key] = created;
                 return created;
             }
         }
@@ -696,6 +989,33 @@ namespace UsagePeek
                 Math.Max(1, (int)Math.Round(logicalBounds.Width * scale, MidpointRounding.AwayFromZero)),
                 Math.Max(1, (int)Math.Round(logicalBounds.Height * scale, MidpointRounding.AwayFromZero)));
             Font font = GetCachedCrispFont(family, pointSize, scale, style);
+            if (IsGlassHost(control))
+            {
+                // On DWM Acrylic / ExtendFrame surfaces, GDI TextRenderer zeroes the alpha byte.
+                // Use GDI+ AntiAliasGridFit with explicit alpha so text stays 100% crisp and opaque.
+                GraphicsState saved = graphics.Save();
+                graphics.ResetTransform();
+                graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                using (StringFormat fmt = new StringFormat(StringFormat.GenericTypographic))
+                {
+                    fmt.FormatFlags = (fmt.FormatFlags & ~StringFormatFlags.LineLimit) |
+                        StringFormatFlags.NoWrap | StringFormatFlags.NoClip | StringFormatFlags.MeasureTrailingSpaces;
+                    if ((flags & TextFormatFlags.HorizontalCenter) != 0) fmt.Alignment = StringAlignment.Center;
+                    else if ((flags & TextFormatFlags.Right) != 0) fmt.Alignment = StringAlignment.Far;
+                    else fmt.Alignment = StringAlignment.Near;
+                    if ((flags & TextFormatFlags.VerticalCenter) != 0) fmt.LineAlignment = StringAlignment.Center;
+                    else if ((flags & TextFormatFlags.Bottom) != 0) fmt.LineAlignment = StringAlignment.Far;
+                    else fmt.LineAlignment = StringAlignment.Near;
+                    fmt.Trimming = (flags & TextFormatFlags.EndEllipsis) != 0
+                        ? StringTrimming.EllipsisCharacter : StringTrimming.None;
+                    Color opaqueColor = color.A == 0 ? Color.Transparent : color;
+                    using (SolidBrush brush = new SolidBrush(opaqueColor))
+                        graphics.DrawString(text, font, brush,
+                            new RectangleF(physical.X, physical.Y, physical.Width, physical.Height), fmt);
+                }
+                graphics.Restore(saved);
+                return;
+            }
             TextRenderer.DrawText(graphics, text, font, physical, color, flags | TextFormatFlags.NoPrefix);
         }
 
@@ -797,7 +1117,204 @@ namespace UsagePeek
         Subtle,
         Segment,
         PillTab,
-        Ghost
+        Ghost,
+        GlassPill,
+        CircleIcon
+    }
+
+    internal sealed class GlassLabel : Label
+    {
+        public bool CardSurface { get; set; }
+        public bool Multiline { get; set; }
+
+        public GlassLabel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.UserPaint, true);
+            AutoSize = false;
+            UseMnemonic = false;
+            AutoEllipsis = true;
+            TextAlign = ContentAlignment.MiddleLeft;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, CardSurface);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            int lw = UiDrawing.LogicalWidth(this);
+            int lh = UiDrawing.LogicalHeight(this);
+            if (lw < 1 || lh < 1 || string.IsNullOrEmpty(Text)) return;
+            DpiAwareForm form = FindForm() as DpiAwareForm;
+            float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+            float logicalPt = Font.SizeInPoints / scale;
+            if (logicalPt < 6f) logicalPt = Font.SizeInPoints;
+
+            if (Multiline)
+            {
+                e.Graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                Font font = UiDrawing.CachedCrispFont(Font.FontFamily.Name, logicalPt, scale, Font.Style);
+                using (StringFormat fmt = new StringFormat())
+                using (SolidBrush brush = new SolidBrush(ForeColor))
+                {
+                    fmt.Trimming = StringTrimming.EllipsisWord;
+                    if (TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.BottomCenter)
+                        fmt.Alignment = StringAlignment.Center;
+                    else if (TextAlign == ContentAlignment.MiddleRight || TextAlign == ContentAlignment.TopRight || TextAlign == ContentAlignment.BottomRight)
+                        fmt.Alignment = StringAlignment.Far;
+                    else
+                        fmt.Alignment = StringAlignment.Near;
+                    if (TextAlign == ContentAlignment.TopLeft || TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.TopRight)
+                        fmt.LineAlignment = StringAlignment.Near;
+                    else if (TextAlign == ContentAlignment.BottomLeft || TextAlign == ContentAlignment.BottomCenter || TextAlign == ContentAlignment.BottomRight)
+                        fmt.LineAlignment = StringAlignment.Far;
+                    else
+                        fmt.LineAlignment = StringAlignment.Center;
+                    e.Graphics.DrawString(Text, font, brush, new RectangleF(0, 0, Width, Height), fmt);
+                }
+                return;
+            }
+
+            TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+            if (AutoEllipsis) flags |= TextFormatFlags.EndEllipsis;
+            if (TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.BottomCenter)
+                flags |= TextFormatFlags.HorizontalCenter;
+            else if (TextAlign == ContentAlignment.MiddleRight || TextAlign == ContentAlignment.TopRight || TextAlign == ContentAlignment.BottomRight)
+                flags |= TextFormatFlags.Right;
+            else
+                flags |= TextFormatFlags.Left;
+            if (TextAlign == ContentAlignment.TopLeft || TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.TopRight)
+                flags |= TextFormatFlags.Top;
+            else if (TextAlign == ContentAlignment.BottomLeft || TextAlign == ContentAlignment.BottomCenter || TextAlign == ContentAlignment.BottomRight)
+                flags |= TextFormatFlags.Bottom;
+            else
+                flags |= TextFormatFlags.VerticalCenter;
+
+            UiDrawing.DrawCrispText(this, e.Graphics, Text, Font.FontFamily.Name, logicalPt, Font.Style,
+                ForeColor, new Rectangle(0, 0, lw, lh), flags);
+        }
+    }
+
+    internal sealed class GlassLinkLabel : LinkLabel
+    {
+        private bool hovered;
+
+        public GlassLinkLabel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.UserPaint, true);
+            AutoSize = false;
+            UseMnemonic = false;
+            AutoEllipsis = true;
+            TextAlign = ContentAlignment.MiddleLeft;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            base.OnMouseEnter(e);
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            base.OnMouseLeave(e);
+            Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            int lw = UiDrawing.LogicalWidth(this);
+            int lh = UiDrawing.LogicalHeight(this);
+            if (lw < 1 || lh < 1 || string.IsNullOrEmpty(Text)) return;
+            TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+            if (AutoEllipsis) flags |= TextFormatFlags.EndEllipsis;
+            if (TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.BottomCenter)
+                flags |= TextFormatFlags.HorizontalCenter;
+            else if (TextAlign == ContentAlignment.MiddleRight || TextAlign == ContentAlignment.TopRight || TextAlign == ContentAlignment.BottomRight)
+                flags |= TextFormatFlags.Right;
+            else
+                flags |= TextFormatFlags.Left;
+            if (TextAlign == ContentAlignment.TopLeft || TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.TopRight)
+                flags |= TextFormatFlags.Top;
+            else if (TextAlign == ContentAlignment.BottomLeft || TextAlign == ContentAlignment.BottomCenter || TextAlign == ContentAlignment.BottomRight)
+                flags |= TextFormatFlags.Bottom;
+            else
+                flags |= TextFormatFlags.VerticalCenter;
+
+            DpiAwareForm form = FindForm() as DpiAwareForm;
+            float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+            float logicalPt = Font.SizeInPoints / scale;
+            if (logicalPt < 6f) logicalPt = Font.SizeInPoints;
+            bool isLink = Enabled && LinkArea.Length > 0;
+            Cursor = isLink ? Cursors.Hand : Cursors.Default;
+            FontStyle style = isLink && hovered ? (Font.Style | FontStyle.Underline) : Font.Style;
+            Color ink = !isLink ? ForeColor
+                : hovered ? UiColors.Accent : (LinkColor.IsEmpty ? UiColors.Accent : LinkColor);
+            UiDrawing.DrawCrispText(this, e.Graphics, Text, Font.FontFamily.Name, logicalPt, style,
+                ink, new Rectangle(0, 0, lw, lh), flags);
+        }
+    }
+
+    internal sealed class GlassDivider : Control
+    {
+        public bool CardSurface { get; set; }
+
+        public GlassDivider()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.UserPaint, true);
+            TabStop = false;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, CardSurface);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Color lineColor = UiDrawing.IsGlassHost(this) ? UiColors.GlassDivider : UiColors.Border;
+            using (SolidBrush brush = new SolidBrush(lineColor))
+                e.Graphics.FillRectangle(brush, ClientRectangle);
+        }
+    }
+
+    internal sealed class GlassFlowLayoutPanel : FlowLayoutPanel
+    {
+        public GlassFlowLayoutPanel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.UserPaint, true);
+            DoubleBuffered = true;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (UiDrawing.IsGlassHost(this))
+            {
+                UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+                return;
+            }
+            base.OnPaintBackground(e);
+        }
     }
 
     internal sealed class RoundedButton : Button
@@ -821,8 +1338,7 @@ namespace UsagePeek
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            using (SolidBrush background = new SolidBrush(UiDrawing.BackdropColor(this)))
-                e.Graphics.FillRectangle(background, ClientRectangle);
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -879,16 +1395,70 @@ namespace UsagePeek
             System.Drawing.Drawing2D.GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            int lw = UiDrawing.LogicalWidth(this);
+            int lh = UiDrawing.LogicalHeight(this);
+            bool glassCapsule = UiDrawing.IsGlassHost(this) && NavBadgeColor.IsEmpty;
+            if (glassCapsule)
+            {
+                bool isPrimary = Tag is bool && (bool)Tag;
+                bool isActive = (isPrimary || ShowActiveIndicator || BackColor == UiColors.Selection) && Enabled;
+                bool flatInline = !ShowBorder && !isPrimary && TextAlign == ContentAlignment.MiddleLeft;
+                RectangleF pill = new RectangleF(0.5f, 0.5f, Math.Max(4f, lw - 1.5f), Math.Max(4f, lh - 1.5f));
+                if (!flatInline || isActive || hovered || pressed)
+                {
+                    if (flatInline)
+                    {
+                        Color fillFlat = isActive ? UiColors.GlassPillActive : UiColors.GlassPillHover;
+                        using (GraphicsPath fpFlat = UiDrawing.RoundedRectangleF(pill, 6f))
+                        using (SolidBrush brFlat = new SolidBrush(fillFlat))
+                            e.Graphics.FillPath(brFlat, fpFlat);
+                    }
+                    else
+                    {
+                        UiDrawing.DrawGlassCapsule(e.Graphics, pill, isActive, hovered && Enabled, pressed && Enabled);
+                    }
+                }
+                if (Focused && ShowFocusCues)
+                using (GraphicsPath fp = UiDrawing.RoundedRectangleF(pill, flatInline ? 6f : Math.Min(pill.Width, pill.Height) * 0.5f))
+                using (Pen focus = new Pen(UiColors.Accent, 1.2f))
+                    e.Graphics.DrawPath(focus, fp);
+                e.Graphics.Restore(state);
+                DpiAwareForm form = FindForm() as DpiAwareForm;
+                float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+                float pt = Math.Max(7.5f, Font.SizeInPoints / scale);
+                int padLeft = Math.Max(4, (int)Math.Round(Padding.Left / scale));
+                int padRight = Math.Max(4, (int)Math.Round(Padding.Right / scale));
+                TextFormatFlags gFlags = TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+                gFlags |= TextAlign == ContentAlignment.MiddleLeft
+                    ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter;
+                Color textCol = !Enabled ? UiColors.Muted
+                    : flatInline ? ForeColor
+                    : isActive ? UiColors.Text
+                    : hovered ? UiColors.Text : UiColors.Secondary;
+                UiDrawing.DrawCrispText(this, e.Graphics, Text, Font.FontFamily.Name, pt,
+                    isPrimary ? FontStyle.Bold : Font.Style,
+                    textCol, new Rectangle(padLeft, 0, Math.Max(1, lw - padLeft - padRight), lh), gFlags);
+                return;
+            }
             Rectangle bounds = new Rectangle(1, 1,
-                UiDrawing.LogicalWidth(this) - 2, UiDrawing.LogicalHeight(this) - 2);
-            Color fill = !Enabled ? UiColors.Border : pressed
-                ? FlatAppearance.MouseDownBackColor : hovered
-                    ? FlatAppearance.MouseOverBackColor : BackColor;
-            using (GraphicsPath path = UiDrawing.RoundedRectangle(bounds, 9))
+                lw - 2, lh - 2);
+            bool glassNav = UiDrawing.IsGlassHost(this) && !NavBadgeColor.IsEmpty;
+            Color fill = glassNav
+                ? (ShowActiveIndicator ? UiColors.GlassPillActive : hovered ? UiColors.GlassPillHover : Color.Transparent)
+                : (!Enabled ? UiColors.Border : pressed
+                    ? FlatAppearance.MouseDownBackColor : hovered
+                        ? FlatAppearance.MouseOverBackColor : BackColor);
+            using (GraphicsPath path = UiDrawing.RoundedRectangle(bounds, glassNav ? 10 : 9))
             using (SolidBrush background = new SolidBrush(fill))
             {
-                e.Graphics.FillPath(background, path);
-                if (ShowBorder && Enabled && !(Tag is bool && (bool)Tag))
+                if (fill.A > 0) e.Graphics.FillPath(background, path);
+                if (glassNav && ShowActiveIndicator)
+                {
+                    using (Pen rim = new Pen(UiTheme.IsDark ? Color.FromArgb(95, 255, 255, 255) : Color.FromArgb(180, 255, 255, 255), 1f))
+                        e.Graphics.DrawPath(rim, path);
+                }
+                else if (ShowBorder && Enabled && !(Tag is bool && (bool)Tag))
                 {
                     using (Pen outline = new Pen(UiTheme.IsDark
                         ? Color.FromArgb(26, 255, 255, 255)
@@ -927,6 +1497,27 @@ namespace UsagePeek
                 }
             }
             e.Graphics.Restore(state);
+            if (UiDrawing.IsGlassHost(this))
+            {
+                DpiAwareForm form = FindForm() as DpiAwareForm;
+                float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
+                float pt = Math.Max(7.5f, Font.SizeInPoints / scale);
+                int padLeft = Math.Max(2, (int)Math.Round(Padding.Left / scale));
+                int padRight = Math.Max(2, (int)Math.Round(Padding.Right / scale));
+                TextFormatFlags gFlags = TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+                gFlags |= TextAlign == ContentAlignment.MiddleLeft
+                    ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter;
+                Color navInk = !Enabled ? UiColors.Muted
+                    : (glassNav && ShowActiveIndicator)
+                        ? (UiTheme.IsDark ? UiColors.Text : UiColors.Accent)
+                        : ForeColor;
+                FontStyle navStyle = (glassNav && ShowActiveIndicator) ? FontStyle.Bold : Font.Style;
+                UiDrawing.DrawCrispText(this, e.Graphics, Text, Font.FontFamily.Name, pt, navStyle,
+                    navInk,
+                    new Rectangle(padLeft, 0, Math.Max(1, lw - padLeft - padRight), lh), gFlags);
+                return;
+            }
             Rectangle textBounds = new Rectangle(Padding.Left, Padding.Top,
                 Math.Max(1, Width - Padding.Horizontal), Math.Max(1, Height - Padding.Vertical));
             TextFormatFlags flags = TextFormatFlags.VerticalCenter |
@@ -960,7 +1551,14 @@ namespace UsagePeek
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            base.OnPaintBackground(e);
+            if (UiDrawing.IsGlassHost(this))
+            {
+                UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+            }
+            else
+            {
+                base.OnPaintBackground(e);
+            }
             if (!ShowTopRule && !ShowSoftCard) return;
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
@@ -999,7 +1597,6 @@ namespace UsagePeek
             SetStyle(ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw |
-                ControlStyles.Opaque |
                 ControlStyles.UserPaint, true);
             AutoSize = false;
             BackColor = UiColors.Surface;
@@ -1054,10 +1651,20 @@ namespace UsagePeek
             base.Dispose(disposing);
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            using (SolidBrush background = new SolidBrush(BackColor))
-                e.Graphics.FillRectangle(background, ClientRectangle);
+            bool glass = UiDrawing.IsGlassHost(this);
+            if (!glass)
+            {
+                using (SolidBrush background = new SolidBrush(BackColor))
+                    e.Graphics.FillRectangle(background, ClientRectangle);
+            }
+            GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int width = UiDrawing.LogicalWidth(this);
@@ -1069,10 +1676,6 @@ namespace UsagePeek
             using (GraphicsPath path = UiDrawing.RoundedRectangle(track, 11))
             using (SolidBrush fill = new SolidBrush(trackColor))
             using (SolidBrush knobBrush = new SolidBrush(Color.White))
-            using (Font font = UiDrawing.LogicalFont(this,
-                "Microsoft YaHei UI", 8.5f, FontStyle.Regular))
-            using (SolidBrush text = new SolidBrush(Enabled ? UiColors.Text : UiColors.Muted))
-            using (StringFormat format = new StringFormat())
             {
                 e.Graphics.FillPath(fill, path);
                 float knobW = pressed && Enabled ? 20f : 16f;
@@ -1100,11 +1703,6 @@ namespace UsagePeek
                             e.Graphics.DrawEllipse(rim, knobX, knobY, 16f, 16f);
                     }
                 }
-                format.LineAlignment = StringAlignment.Center;
-                format.FormatFlags = StringFormatFlags.NoWrap;
-                format.Trimming = StringTrimming.EllipsisCharacter;
-                e.Graphics.DrawString(Text, font, text,
-                    new RectangleF(0, 0, Math.Max(1, width - 54), height), format);
                 if (Focused && ShowFocusCues)
                 {
                     using (Pen focus = new Pen(UiColors.Accent))
@@ -1116,6 +1714,12 @@ namespace UsagePeek
                     }
                 }
             }
+            e.Graphics.Restore(state);
+            UiDrawing.DrawCrispText(this, e.Graphics, Text, "Microsoft YaHei UI", 8.5f, FontStyle.Regular,
+                Enabled ? UiColors.Text : UiColors.Muted,
+                new Rectangle(0, 0, Math.Max(1, width - 54), height),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
     }
 
@@ -1145,6 +1749,11 @@ namespace UsagePeek
                 ControlStyles.UserPaint, true);
             BackColor = Color.Transparent;
             Size = new Size(40, 40);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1196,10 +1805,16 @@ namespace UsagePeek
                 ControlStyles.SupportsTransparentBackColor |
                 ControlStyles.UserPaint, true);
             BackColor = Color.Transparent;
-            Font = UiFonts.Create("Segoe UI", 9.2f, FontStyle.Bold);
-            Size = new Size(84, 28);
+            Font = UiFonts.Create("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
+            Size = new Size(92, 26);
             Text = "--";
             AccessibleRole = AccessibleRole.StaticText;
+        }
+
+        public int MeasureRequiredWidth()
+        {
+            Size measured = UiDrawing.MeasureCrispText(Text, Font.FontFamily.Name, 8.8f, FontStyle.Bold);
+            return Math.Max(52, measured.Width + 28);
         }
 
         public void SetValue(string value, Color valueAccent)
@@ -1216,6 +1831,11 @@ namespace UsagePeek
             Invalidate();
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
@@ -1225,24 +1845,35 @@ namespace UsagePeek
             int logicalWidth = UiDrawing.LogicalWidth(this);
             int logicalHeight = UiDrawing.LogicalHeight(this);
             Color stateColor = UiColors.Normalize(accent);
-            Size measured = UiDrawing.MeasureCrispText(Text, Font.FontFamily.Name, Font.SizeInPoints, Font.Style);
-            int pillWidth = Math.Min(logicalWidth - 2, Math.Max(50, measured.Width + 26));
+            float logicalPt = 8.8f;
+            Size measured = UiDrawing.MeasureCrispText(Text, Font.FontFamily.Name, logicalPt, FontStyle.Bold);
+            if (measured.Width + 24 > logicalWidth - 2)
+            {
+                logicalPt = 8.0f;
+                measured = UiDrawing.MeasureCrispText(Text, Font.FontFamily.Name, logicalPt, FontStyle.Bold);
+            }
+            if (measured.Width + 22 > logicalWidth - 2)
+            {
+                logicalPt = 7.4f;
+                measured = UiDrawing.MeasureCrispText(Text, Font.FontFamily.Name, logicalPt, FontStyle.Bold);
+            }
+            int pillWidth = Math.Min(logicalWidth - 2, Math.Max(50, measured.Width + 24));
             int pillHeight = Math.Min(logicalHeight - 2, 24);
             int pillY = (logicalHeight - pillHeight) / 2;
             Rectangle pillRect = new Rectangle(0, pillY, pillWidth, pillHeight);
             using (GraphicsPath pill = UiDrawing.RoundedRectangle(pillRect, pillHeight / 2))
-            using (SolidBrush fill = new SolidBrush(UiDrawing.WithAlpha(stateColor, UiTheme.IsDark ? 34 : 22)))
-            using (Pen border = new Pen(UiDrawing.WithAlpha(stateColor, UiTheme.IsDark ? 72 : 52)))
+            using (SolidBrush fill = new SolidBrush(UiDrawing.WithAlpha(stateColor, UiTheme.IsDark ? 36 : 24)))
+            using (Pen border = new Pen(UiDrawing.WithAlpha(stateColor, UiTheme.IsDark ? 82 : 56)))
             using (SolidBrush dot = new SolidBrush(stateColor))
             {
                 e.Graphics.FillPath(fill, pill);
                 e.Graphics.DrawPath(border, pill);
-                e.Graphics.FillEllipse(dot, 9, pillY + (pillHeight - 5) / 2f, 5, 5);
+                e.Graphics.FillEllipse(dot, 8, pillY + (pillHeight - 5) / 2f, 5, 5);
             }
             e.Graphics.Restore(state);
-            UiDrawing.DrawCrispText(this, e.Graphics, Text, Font.FontFamily.Name, Font.SizeInPoints, Font.Style,
+            UiDrawing.DrawCrispText(this, e.Graphics, Text, Font.FontFamily.Name, logicalPt, FontStyle.Bold,
                 UiTheme.IsDark ? stateColor : UiColors.Secondary,
-                new Rectangle(18, pillY, Math.Max(1, pillWidth - 22), pillHeight),
+                new Rectangle(17, pillY, Math.Max(1, pillWidth - 20), pillHeight),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
     }
@@ -1277,6 +1908,8 @@ namespace UsagePeek
         public bool Flat { get; set; }
         public GlyphButtonStyle VisualStyle { get; set; }
         public bool ExternalSegmentThumb { get; set; }
+        public string IconKind { get; set; }
+        public string VisualCaption { get; set; }
         public bool Selected
         {
             get { return selected; }
@@ -1378,10 +2011,25 @@ namespace UsagePeek
             base.OnMouseLeave(e);
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (ExternalSegmentThumb)
+            {
+                base.OnPaintBackground(e);
+                return;
+            }
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left && Enabled)
             {
+                if (VisualStyle == GlyphButtonStyle.Segment)
+                {
+                    OnClick(EventArgs.Empty);
+                    return;
+                }
                 pressed = true;
                 Invalidate();
             }
@@ -1443,7 +2091,6 @@ namespace UsagePeek
                             : Color.FromArgb(18, 15, 23, 42);
                     }
                     textColor = UiColors.Text;
-                    boldText = true;
                 }
                 else
                 {
@@ -1469,8 +2116,71 @@ namespace UsagePeek
                     textColor = hovered ? UiColors.Secondary : UiColors.Muted;
                 }
             }
+            else if (VisualStyle == GlyphButtonStyle.CircleIcon)
+            {
+                float side = Math.Min(logicalWidth, logicalHeight) - 2f;
+                RectangleF circle = new RectangleF((logicalWidth - side) * 0.5f, (logicalHeight - side) * 0.5f, side, side);
+                UiDrawing.DrawGlassCapsule(e.Graphics, circle, Selected, hovered, pressed);
+                Color iconColor = !Enabled ? UiColors.Muted
+                    : Selected ? UiColors.Accent
+                    : hovered ? UiColors.Text : UiColors.Secondary;
+                if (!string.IsNullOrEmpty(IconKind))
+                {
+                    PaintVectorIcon(e.Graphics, IconKind, circle, iconColor);
+                    e.Graphics.Restore(state);
+                    return;
+                }
+                e.Graphics.Restore(state);
+                UiDrawing.DrawCrispText(this, e.Graphics, displayText, Font.FontFamily.Name, Font.SizeInPoints, Font.Style,
+                    iconColor, new Rectangle(0, 0, logicalWidth, logicalHeight),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                return;
+            }
+            else if (VisualStyle == GlyphButtonStyle.GlassPill)
+            {
+                RectangleF pill = new RectangleF(0.5f, 1.5f, Math.Max(4f, logicalWidth - 1.5f), Math.Max(4f, logicalHeight - 3.5f));
+                UiDrawing.DrawGlassCapsule(e.Graphics, pill, Selected, hovered, pressed);
+                textColor = !Enabled ? UiColors.Muted
+                    : Selected ? UiColors.Text
+                    : hovered ? UiColors.Text : UiColors.Secondary;
+                if (string.Equals(IconKind, "menu", StringComparison.Ordinal))
+                {
+                    float ix = 13f;
+                    float cy = logicalHeight * 0.5f;
+                    using (Pen bar = new Pen(textColor, 1.45f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    {
+                        e.Graphics.DrawLine(bar, ix, cy - 3.6f, ix + 10.5f, cy - 3.6f);
+                        e.Graphics.DrawLine(bar, ix, cy, ix + 10.5f, cy);
+                        e.Graphics.DrawLine(bar, ix, cy + 3.6f, ix + 10.5f, cy + 3.6f);
+                    }
+                    e.Graphics.Restore(state);
+                    string menuCaption = string.IsNullOrEmpty(VisualCaption) ? displayText : VisualCaption;
+                    UiDrawing.DrawCrispText(this, e.Graphics, menuCaption, Font.FontFamily.Name, Font.SizeInPoints, Font.Style,
+                        textColor, new Rectangle(28, 0, Math.Max(1, logicalWidth - 34), logicalHeight),
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    return;
+                }
+                e.Graphics.Restore(state);
+                string caption = string.IsNullOrEmpty(VisualCaption) ? displayText : VisualCaption;
+                UiDrawing.DrawCrispText(this, e.Graphics, caption, Font.FontFamily.Name, Font.SizeInPoints, Font.Style,
+                    textColor, new Rectangle(4, 0, Math.Max(1, logicalWidth - 8), logicalHeight),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                return;
+            }
             else if (VisualStyle == GlyphButtonStyle.Subtle)
             {
+                bool glass = UiDrawing.IsGlassHost(this);
+                if (glass)
+                {
+                    RectangleF pill = new RectangleF(0.5f, 1.5f, Math.Max(4f, logicalWidth - 1.5f), Math.Max(4f, logicalHeight - 3.5f));
+                    UiDrawing.DrawGlassCapsule(e.Graphics, pill, false, hovered && Enabled, pressed && Enabled);
+                    textColor = !Enabled ? UiColors.Muted : hovered ? UiColors.Text : UiColors.Secondary;
+                    e.Graphics.Restore(state);
+                    UiDrawing.DrawCrispText(this, e.Graphics, displayText, Font.FontFamily.Name, Font.SizeInPoints, Font.Style,
+                        textColor, new Rectangle(4, 0, Math.Max(1, logicalWidth - 8), logicalHeight),
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    return;
+                }
                 bounds = new Rectangle(0, 1, Math.Max(1, logicalWidth - 1), Math.Max(1, logicalHeight - 3));
                 radius = Math.Min(8, bounds.Height / 2);
                 if (!Enabled)
@@ -1528,9 +2238,82 @@ namespace UsagePeek
             e.Graphics.Restore(state);
 
             FontStyle style = boldText ? FontStyle.Bold : Font.Style;
-            UiDrawing.DrawCrispText(this, e.Graphics, displayText, Font.FontFamily.Name, Font.SizeInPoints, style,
+            string finalCaption = string.IsNullOrEmpty(VisualCaption) ? displayText : VisualCaption;
+            UiDrawing.DrawCrispText(this, e.Graphics, finalCaption, Font.FontFamily.Name, Font.SizeInPoints, style,
                 textColor, new Rectangle(2, 0, Math.Max(1, logicalWidth - 4), logicalHeight),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        }
+
+        private static void PaintVectorIcon(Graphics g, string kind, RectangleF circle, Color color)
+        {
+            float cx = circle.X + circle.Width * 0.5f;
+            float cy = circle.Y + circle.Height * 0.5f;
+            using (Pen pen = new Pen(color, 1.55f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (SolidBrush brush = new SolidBrush(color))
+            {
+                if (string.Equals(kind, "pin", StringComparison.Ordinal))
+                {
+                    g.DrawLine(pen, cx - 3.6f, cy - 4.2f, cx + 3.6f, cy - 4.2f);
+                    g.DrawLine(pen, cx - 2.3f, cy - 4.0f, cx - 2.3f, cy - 0.5f);
+                    g.DrawLine(pen, cx + 2.3f, cy - 4.0f, cx + 2.3f, cy - 0.5f);
+                    g.DrawLine(pen, cx - 4.2f, cy + 0.8f, cx + 4.2f, cy + 0.8f);
+                    g.DrawLine(pen, cx - 2.3f, cy - 0.5f, cx - 4.2f, cy + 0.8f);
+                    g.DrawLine(pen, cx + 2.3f, cy - 0.5f, cx + 4.2f, cy + 0.8f);
+                    g.DrawLine(pen, cx, cy + 0.8f, cx, cy + 5.2f);
+                }
+                else if (string.Equals(kind, "collapse", StringComparison.Ordinal))
+                {
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(cx - 4.2f, cy + 1.8f),
+                        new PointF(cx, cy - 2.4f),
+                        new PointF(cx + 4.2f, cy + 1.8f)
+                    });
+                }
+                else if (string.Equals(kind, "close", StringComparison.Ordinal))
+                {
+                    g.DrawLine(pen, cx - 3.6f, cy - 3.6f, cx + 3.6f, cy + 3.6f);
+                    g.DrawLine(pen, cx + 3.6f, cy - 3.6f, cx - 3.6f, cy + 3.6f);
+                }
+                else if (string.Equals(kind, "refresh", StringComparison.Ordinal))
+                {
+                    RectangleF arc = new RectangleF(cx - 5f, cy - 5f, 10f, 10f);
+                    g.DrawArc(pen, arc, -55f, 290f);
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(cx + 1.8f, cy - 5.4f),
+                        new PointF(cx + 4.8f, cy - 4.2f),
+                        new PointF(cx + 3.6f, cy - 1.2f)
+                    });
+                }
+                else if (string.Equals(kind, "settings", StringComparison.Ordinal))
+                {
+                    const int teeth = 6;
+                    PointF[] pts = new PointF[teeth * 4];
+                    const float rValley = 4.9f;
+                    const float rTooth = 6.9f;
+                    double step = Math.PI * 2d / teeth;
+                    for (int i = 0; i < teeth; i++)
+                    {
+                        double a = -Math.PI / 2d + i * step;
+                        double[] angles = { a - 0.30d, a - 0.16d, a + 0.16d, a + 0.30d };
+                        float[] radii = { rValley, rTooth, rTooth, rValley };
+                        for (int j = 0; j < 4; j++)
+                        {
+                            pts[i * 4 + j] = new PointF(
+                                cx + (float)Math.Cos(angles[j]) * radii[j],
+                                cy + (float)Math.Sin(angles[j]) * radii[j]);
+                        }
+                    }
+                    using (Pen gearPen = new Pen(color, 1.45f) { LineJoin = LineJoin.Round })
+                    using (GraphicsPath gear = new GraphicsPath())
+                    {
+                        gear.AddPolygon(pts);
+                        g.DrawPath(gearPen, gear);
+                        g.DrawEllipse(gearPen, cx - 2.3f, cy - 2.3f, 4.6f, 4.6f);
+                    }
+                }
+            }
         }
     }
 
@@ -1548,6 +2331,11 @@ namespace UsagePeek
                 ControlStyles.UserPaint, true);
             BackColor = Color.Transparent;
             Size = new Size(388, 64);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
         }
 
         public void SetLoading()
@@ -1736,6 +2524,11 @@ namespace UsagePeek
         {
             valueText = string.IsNullOrWhiteSpace(value) ? "--" : value;
             Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
         }
 
         protected override void OnPaint(PaintEventArgs e)

@@ -53,9 +53,14 @@ namespace UsagePeek
 
         public void Save(UsageSnapshot snapshot)
         {
+            TrySave(snapshot);
+        }
+
+        internal bool TrySave(UsageSnapshot snapshot)
+        {
             if (snapshot == null)
             {
-                return;
+                return false;
             }
 
             string temporaryPath = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -72,10 +77,12 @@ namespace UsagePeek
                 catch (IOException) { CopyWithBackup(temporaryPath); }
                 catch (UnauthorizedAccessException) { CopyWithBackup(temporaryPath); }
                 catch (PlatformNotSupportedException) { CopyWithBackup(temporaryPath); }
+                return true;
             }
             catch
             {
                 // A cache failure must never prevent fresh usage from being displayed.
+                return false;
             }
             finally
             {

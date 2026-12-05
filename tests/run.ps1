@@ -1,3 +1,5 @@
+param([switch]$GeminiClientLive)
+
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -33,10 +35,13 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $output = Join-Path $outputDirectory 'AdditionalUsageQa.exe'
+$usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
 & $compiler /nologo /utf8output /target:exe /optimize+ `
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Web.Extensions.dll `
+    "/reference:$(Join-Path $usagePeekUiaDirectory 'UIAutomationClient.dll')" `
+    "/reference:$(Join-Path $usagePeekUiaDirectory 'UIAutomationTypes.dll')" `
     "/out:$output" `
     (Join-Path $root 'AdditionalUsageReader.cs') `
     (Join-Path $root 'AntigravityUsageDatabase.cs') `
@@ -46,6 +51,9 @@ $output = Join-Path $outputDirectory 'AdditionalUsageQa.exe'
     (Join-Path $root 'CodexResponseParser.cs') `
     (Join-Path $root 'SourceQuotaStatusLine.cs') `
     (Join-Path $root 'AntigravityDesktopStatus.cs') `
+    (Join-Path $root 'AntigravityCliQuota.cs') `
+    (Join-Path $root 'GeminiWebQuota.cs') `
+    (Join-Path $root 'GeminiWebUsagePage.cs') `
     (Join-Path $root 'UsageModels.cs') `
     (Join-Path $root 'UsageCache.cs') `
     (Join-Path $root 'LocalUsageScanner.cs') `
@@ -54,6 +62,10 @@ $output = Join-Path $outputDirectory 'AdditionalUsageQa.exe'
     (Join-Path $root 'QuotaHistory.cs') `
     (Join-Path $PSScriptRoot 'AdditionalUsageQa.cs')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($GeminiClientLive) {
+    & $output --gemini-client-live
+    exit $LASTEXITCODE
+}
 & $output
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

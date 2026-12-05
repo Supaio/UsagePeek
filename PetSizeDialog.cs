@@ -1,39 +1,64 @@
 using System;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace UsagePeek
 {
     internal sealed class PetSizeDialog : DpiAwareForm
     {
+        private const int WmNclButtonDown = 0xA1;
+        private const int HtCaption = 0x2;
+
         private readonly ModernNumberControl sizeInput;
+
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(
+            IntPtr handle, int message, IntPtr wParam, IntPtr lParam);
 
         public PetSizeDialog(int initialPercent)
         {
             Text = "自定义桌宠大小";
             ClientSize = new Size(320, 176);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            FormBorderStyle = FormBorderStyle.None;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             BackColor = UiColors.Background;
             ForeColor = UiColors.Text;
+            KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
+            DoubleBuffered = true;
+            UseGlassBackdrop = true;
 
-            Label titleLabel = new Label();
-            titleLabel.AutoSize = false;
+            GlassLabel titleLabel = new GlassLabel();
             titleLabel.BackColor = Color.Transparent;
             titleLabel.Font = new Font("Microsoft YaHei UI", 11f,
                 FontStyle.Bold);
             titleLabel.ForeColor = ForeColor;
             titleLabel.Location = new Point(22, 18);
-            titleLabel.Size = new Size(276, 28);
+            titleLabel.Size = new Size(242, 28);
             titleLabel.Text = "桌宠缩放比例";
 
-            Label hintLabel = new Label();
-            hintLabel.AutoSize = false;
+            GlyphButtonControl closeButton = new GlyphButtonControl("×", false);
+            closeButton.VisualStyle = GlyphButtonStyle.CircleIcon;
+            closeButton.IconKind = "close";
+            closeButton.Size = new Size(28, 28);
+            closeButton.Location = new Point(274, 16);
+            closeButton.Font = new Font("Segoe UI", 12f, FontStyle.Regular);
+            closeButton.ForeColor = UiColors.Muted;
+            closeButton.Click += delegate
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+
+            GlassLabel hintLabel = new GlassLabel();
             hintLabel.BackColor = Color.Transparent;
             hintLabel.Font = new Font("Microsoft YaHei UI", 7.8f,
                 FontStyle.Regular);
@@ -55,15 +80,6 @@ namespace UsagePeek
             sizeInput.Location = new Point(22, 80);
             sizeInput.Size = new Size(152, 32);
 
-            Label percentLabel = new Label();
-            percentLabel.AutoSize = false;
-            percentLabel.BackColor = Color.Transparent;
-            percentLabel.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
-            percentLabel.ForeColor = UiColors.Secondary;
-            percentLabel.Location = new Point(140, 82);
-            percentLabel.Size = new Size(34, 28);
-            percentLabel.Text = string.Empty;
-
             Button cancelButton = CreateButton("取消", false);
             cancelButton.Location = new Point(126, 128);
             cancelButton.DialogResult = DialogResult.Cancel;
@@ -73,15 +89,25 @@ namespace UsagePeek
             confirmButton.DialogResult = DialogResult.OK;
 
             Controls.Add(titleLabel);
+            Controls.Add(closeButton);
             Controls.Add(hintLabel);
             Controls.Add(sizeInput);
-            Controls.Add(percentLabel);
             Controls.Add(cancelButton);
             Controls.Add(confirmButton);
 
+            MouseDown += DragWindow;
+            titleLabel.MouseDown += DragWindow;
+            hintLabel.MouseDown += DragWindow;
             AcceptButton = confirmButton;
             CancelButton = cancelButton;
             InitializeDpiLayout();
+        }
+
+        private void DragWindow(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            ReleaseCapture();
+            SendMessage(Handle, WmNclButtonDown, new IntPtr(HtCaption), IntPtr.Zero);
         }
 
         public int SelectedPercent
