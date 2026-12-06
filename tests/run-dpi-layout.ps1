@@ -19,6 +19,7 @@ $usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
     /reference:System.Web.Extensions.dll `
     "/reference:$(Join-Path $usagePeekUiaDirectory 'UIAutomationClient.dll')" `
     "/reference:$(Join-Path $usagePeekUiaDirectory 'UIAutomationTypes.dll')" `
+    "/resource:$(Join-Path $root 'assets\usagepeek-logo.png'),UsagePeek.Assets.Logo.png" `
     "/resource:$(Join-Path $root 'assets\pet-whale-maid-curled.png'),UsagePeek.Assets.PetWhaleMaidCurled.png" `
     "/resource:$(Join-Path $root 'assets\pet-phoebe-chibi.png'),UsagePeek.Assets.PetPhoebeChibi.png" `
     "/resource:$(Join-Path $root 'assets\pet-chatgpt-girl.png'),UsagePeek.Assets.PetChatGptGirl.png" `
@@ -44,6 +45,7 @@ $usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
     (Join-Path $root 'DpiAwareForm.cs') `
     (Join-Path $root 'UiTheme.cs') `
     (Join-Path $root 'UiControls.cs') `
+    (Join-Path $root 'IconFactory.cs') `
     (Join-Path $root 'GlassControls.cs') `
     (Join-Path $root 'SelectionControls.cs') `
     (Join-Path $root 'UsageCardControl.cs') `

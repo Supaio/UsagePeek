@@ -1,6 +1,6 @@
 {
-  "version": "4.0.0",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.0.0/downloads/UsagePeek.exe",
-  "sha256": "F3830D12AA11DC3AC3F3D3AF1793285AA6CDA00C865711A7D5FFB6236CBCE4F0",
-  "notes": "- 主面板、用量历史、模型占比及设置与诊断采用新版界面，改善从桌宠打开详情时的流畅度。\n- 新增 Gemini Web 来源。打开官方用量页即可读取 5 小时、每周额度、恢复时间与会员等级。\n- Antigravity 支持 Gemini 与 Claude／GPT 双组额度，修复会话生成记录归到旧日期导致的当天 Token 缺失。已有账本按已核对的时间校正。\n- 改善 Codex 和 Antigravity 新模型的自动补价，以及额度未同步时的状态提示。"
+  "version": "4.1.0",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.1.0/downloads/UsagePeek.exe",
+  "sha256": "C85182B6D83B9709D53218DC4D3AFA7A1CF25175F5107DB96D3C6B16C1453BB4",
+  "notes": "- 修复 Gemini 网页版「用量历史」打开 Codex 记录的问题。现在分别显示 Gemini 自己的 5 小时与 7 天额度历史。\n- 统一设置、用量历史日期筛选和托盘的菜单样式。改善长列表滚动提示、键盘选择和高 DPI 下的显示。\n- 换用横向青绿额度条图标，覆盖资源管理器、托盘和程序内的品牌图标。"
 }

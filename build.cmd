@@ -28,6 +28,7 @@ if not "%~1"=="" set "OUTPUT=%~1"
 "%CSC%" /nologo /utf8output /target:winexe /optimize+ /debug- /platform:anycpu ^
   /win32icon:"assets\usagepeek.ico" ^
   /win32manifest:app.manifest ^
+  /resource:"assets\usagepeek-logo.png",UsagePeek.Assets.Logo.png ^
   /resource:"assets\pet-whale-maid-curled.png",UsagePeek.Assets.PetWhaleMaidCurled.png ^
   /resource:"assets\pet-phoebe-chibi.png",UsagePeek.Assets.PetPhoebeChibi.png ^
   /resource:"assets\pet-chatgpt-girl.png",UsagePeek.Assets.PetChatGptGirl.png ^

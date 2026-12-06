@@ -158,6 +158,15 @@ namespace UsagePeek
             return additionalUsagePanel == null ? null : additionalUsagePanel.BuildClaudeCodeUsageSnapshot();
         }
 
+        public UsageSnapshot BuildGeminiWebUsageSnapshot()
+        {
+            UsageSnapshot cached = GeminiWebQuota.Default.Load();
+            UsageSnapshot panel = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentGeminiWebQuota;
+            if (cached != null && (panel == null || cached.FetchedAtUtc >= panel.FetchedAtUtc))
+                return cached;
+            return panel;
+        }
+
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
 

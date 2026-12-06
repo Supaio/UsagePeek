@@ -20,6 +20,7 @@ $output = Join-Path $outputDirectory 'SettingsDiagnosticsQa.exe'
     /reference:System.Drawing.dll `
     /reference:System.Windows.Forms.dll `
     /reference:System.Web.Extensions.dll `
+    "/resource:$(Join-Path $root 'assets\usagepeek-logo.png'),UsagePeek.Assets.Logo.png" `
     "/out:$output" `
     (Join-Path $root 'UsageModels.cs') `
     (Join-Path $root 'DisplayModeSettings.cs') `
@@ -28,6 +29,7 @@ $output = Join-Path $outputDirectory 'SettingsDiagnosticsQa.exe'
     (Join-Path $root 'AnimationFrameClock.cs') `
     (Join-Path $root 'UiTheme.cs') `
     (Join-Path $root 'UiControls.cs') `
+    (Join-Path $root 'IconFactory.cs') `
     (Join-Path $root 'SelectionControls.cs') `
     (Join-Path $root 'SettingsForm.cs') `
     (Join-Path $PSScriptRoot 'SettingsDiagnosticsQa.cs')

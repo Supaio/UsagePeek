@@ -114,6 +114,7 @@ namespace UsagePeek
         private bool rankCurrencyCny;
         private decimal? rankExchangeRate;
         private bool systemRoundedCorners;
+        private Func<DateTime, DateTime, List<QuotaHistorySample>> geminiWebHistoryReader;
 
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
@@ -405,6 +406,11 @@ namespace UsagePeek
 
         internal UsageSource CurrentSource { get { return historySource; } }
 
+        internal void SetGeminiWebHistoryReaderForTesting(Func<DateTime, DateTime, List<QuotaHistorySample>> reader)
+        {
+            geminiWebHistoryReader = reader;
+        }
+
         internal void SetSource(UsageSource source, AntigravityQuotaGroup group = AntigravityQuotaGroup.Gemini)
         {
             bool changed = historySource != source || antigravityGroup != group;
@@ -412,12 +418,15 @@ namespace UsagePeek
             antigravityGroup = group;
             bool isAntigravity = historySource == UsageSource.Antigravity;
             bool isClaudeCode = historySource == UsageSource.ClaudeCode;
+            bool isGeminiWeb = historySource == UsageSource.GeminiWeb;
             subtitleLabel.Text = isAntigravity
                 ? "Antigravity 本机 · Token 与分组额度历史"
                 : isClaudeCode
                     ? "Claude Code 本机 · Token 与额度历史"
-                    : "OpenAI 与本机 · Token 用量";
-            detailButton.Visible = !isAntigravity && !isClaudeCode;
+                    : isGeminiWeb
+                        ? "Gemini Web 本机 · 5h / 7d 额度采样历史"
+                        : "OpenAI 与本机 · Token 用量";
+            detailButton.Visible = !isAntigravity && !isClaudeCode && !isGeminiWeb;
             agGeminiHistoryTab.Visible = isAntigravity;
             agClaudeHistoryTab.Visible = isAntigravity;
             agGeminiHistoryTab.Selected = antigravityGroup == AntigravityQuotaGroup.Gemini;
@@ -425,34 +434,45 @@ namespace UsagePeek
             categoryButtons[Categories.Length - 1].Text = isAntigravity ? "未知" : CategoryNames[Categories.Length - 1];
             string prefix = isAntigravity
                 ? (antigravityGroup == AntigravityQuotaGroup.Gemini ? "Gemini · " : "Claude / GPT · ")
-                : string.Empty;
+                : isGeminiWeb
+                    ? "Gemini Web · "
+                    : string.Empty;
             sessionTitleLabel.Text = prefix + "5h · 剩余趋势";
             weeklyTitleLabel.Text = prefix + "7d · 剩余趋势";
             accountTitleLabel.Text = isAntigravity ? "本机汇总与数据范围"
                 : isClaudeCode ? "Claude Code 本机汇总"
+                : isGeminiWeb ? "Gemini Web 额度采样概览"
                 : "官方账号概览";
             string[] labels = isAntigravity
                 ? new[] { "本机累计 Token", "本机单日峰值", "官方账号累计", "官方用途明细", "重置卡" }
                 : isClaudeCode
                     ? new[] { "本机累计 Token", "本机单日峰值", "对话 Token", "子智能体 Token", "活跃天数" }
-                    : new[] { "累计 Token", "单日峰值", "当前连续使用", "最长连续使用", "最长单轮" };
+                    : isGeminiWeb
+                        ? new[] { "当前会员", "5h 剩余", "7d 剩余", "本机采样", "活跃天数" }
+                        : new[] { "累计 Token", "单日峰值", "当前连续使用", "最长连续使用", "最长单轮" };
             for (int index = 0; index < accountLabels.Length; index++)
                 accountLabels[index].Text = labels[index];
             footerNoteLabel.Text = isAntigravity
                 ? "Antigravity 本机按 Windows 本地日期汇总  ·  官方账号累计、官方明细与重置卡暂未接入"
                 : isClaudeCode
                     ? "Claude Code 本机按 Windows 本地日期汇总  ·  子智能体用量已归入所属会话"
-                    : "官方按账号日期汇总  ·  本机按 Windows 本地日期汇总";
+                    : isGeminiWeb
+                        ? "Gemini Web 仅记录本机 5h / 7d 额度采样，按 Windows 本地日期展示"
+                        : "官方按账号日期汇总  ·  本机按 Windows 本地日期汇总";
             tokenLegend.Text = TokenLegendText();
             if (changed)
             {
+                ClearQuotaHover();
+                displayedSnapshot = null;
                 hasDisplayedSnapshot = false;
                 historyReady = false;
                 historyReadRequest++;
                 historyLoadTask = null;
                 loadingQuota = true;
-                loadingDaily = true;
+                loadingDaily = !isGeminiWeb;
+                hasDailySummary = false;
                 dailyTokens = null;
+                accountDaily.Clear();
                 samples = new List<QuotaHistorySample>();
             }
         }
@@ -477,9 +497,12 @@ namespace UsagePeek
         internal Task LoadHistoryAsync()
         {
             bool canLoad = historySource == UsageSource.Antigravity ||
-                historySource == UsageSource.ClaudeCode || quotaHistory != null;
+                historySource == UsageSource.ClaudeCode ||
+                historySource == UsageSource.GeminiWeb ||
+                quotaHistory != null;
             if (historyReady || !canLoad || IsDisposed || Disposing) return Task.FromResult(0);
-            bool readLedger = historySource == UsageSource.ClaudeCode || (!hasDailySummary && loadingDaily);
+            bool readLedger = historySource != UsageSource.GeminiWeb &&
+                (historySource == UsageSource.ClaudeCode || (!hasDailySummary && loadingDaily));
             if (historyLoadTask == null || historyLoadTask.IsCompleted)
                 historyLoadTask = ReadHistoryAsync(historyReadRequest, today, readLedger,
                     historySource, antigravityGroup);
@@ -491,15 +514,20 @@ namespace UsagePeek
         {
             DateTime fromUtc = readDay.AddDays(-QuotaHistory.Days).ToUniversalTime();
             DateTime untilUtc = readDay.AddDays(1).ToUniversalTime();
+            Func<DateTime, DateTime, List<QuotaHistorySample>> geminiReader = geminiWebHistoryReader;
             Task<List<QuotaHistorySample>> quotaTask = Task.Run(delegate
             {
                 if (source == UsageSource.Antigravity)
                     return SourceQuotaStatusLine.ReadAntigravityHistory(group, fromUtc, untilUtc);
                 if (source == UsageSource.ClaudeCode)
                     return SourceQuotaStatusLine.ReadClaudeCodeHistory(fromUtc, untilUtc);
+                if (source == UsageSource.GeminiWeb)
+                    return geminiReader != null
+                        ? geminiReader(fromUtc, untilUtc)
+                        : GeminiWebQuota.Default.ReadHistory(fromUtc, untilUtc);
                 return quotaHistory.Read(fromUtc, untilUtc);
             });
-            Task<Dictionary<DateTime, LocalUsageDay>> ledgerTask = readLedger ? Task.Run(delegate
+            Task<Dictionary<DateTime, LocalUsageDay>> ledgerTask = (readLedger && source != UsageSource.GeminiWeb) ? Task.Run(delegate
             {
                 if (source == UsageSource.Antigravity)
                     return AdditionalUsageReader.ReadAntigravityDailyHistory(DateTime.MinValue, readDay);
@@ -509,22 +537,27 @@ namespace UsagePeek
             }) : null;
 
             List<QuotaHistorySample> quota = await quotaTask;
-            if (CanApplyHistory(request)) ApplyQuotaHistory(quota);
+            if (!CanApplyHistory(request, source, group)) return;
+            ApplyQuotaHistory(quota ?? new List<QuotaHistorySample>());
             Dictionary<DateTime, LocalUsageDay> daily = ledgerTask == null ? null : await ledgerTask;
-            if (!CanApplyHistory(request)) return;
-            if (ledgerTask != null) SetHistory(daily, quota);
+            if (!CanApplyHistory(request, source, group)) return;
+            if (ledgerTask != null) SetHistory(daily, quota ?? new List<QuotaHistorySample>());
             historyReady = true;
         }
 
-        private bool CanApplyHistory(int request)
+        private bool CanApplyHistory(int request, UsageSource source, AntigravityQuotaGroup group)
         {
-            return request == historyReadRequest && !IsDisposed && !Disposing;
+            return request == historyReadRequest &&
+                source == historySource &&
+                (source != UsageSource.Antigravity || group == antigravityGroup) &&
+                !IsDisposed && !Disposing;
         }
 
         private void ApplyQuotaHistory(List<QuotaHistorySample> quota)
         {
             loadingQuota = false;
-            samples = quota;
+            samples = quota ?? new List<QuotaHistorySample>();
+            if (historySource == UsageSource.GeminiWeb) UpdateGeminiWebScopeSummary();
             int previous = page;
             UpdatePagination(localDays.Length);
             if (previous == page) UpdateQuotaCharts(daySelect.SelectedIndex);
@@ -541,7 +574,35 @@ namespace UsagePeek
             samples = quota ?? new List<QuotaHistorySample>();
             if (historySource == UsageSource.Antigravity) UpdateAntigravityScopeSummary();
             else if (historySource == UsageSource.ClaudeCode) UpdateClaudeCodeScopeSummary();
+            else if (historySource == UsageSource.GeminiWeb) UpdateGeminiWebScopeSummary();
             SetRange(localDays.Length);
+        }
+
+        private void UpdateGeminiWebScopeSummary()
+        {
+            UsageSnapshot snapshot = displayedSnapshot;
+            string plan = snapshot != null && !string.IsNullOrWhiteSpace(snapshot.PlanType)
+                ? snapshot.PlanType.Trim() : "—";
+            string primary = snapshot != null && snapshot.Primary != null
+                ? UsageCardControl.FormatRemainingPercent(snapshot.Primary) : "—";
+            string secondary = snapshot != null && snapshot.Secondary != null
+                ? UsageCardControl.FormatRemainingPercent(snapshot.Secondary) : "—";
+            HashSet<DateTime> activeDates = new HashSet<DateTime>();
+            for (int index = 0; index < samples.Count; index++)
+            {
+                if (samples[index] != null)
+                    activeDates.Add(samples[index].AtUtc.ToLocalTime().Date);
+            }
+            accountValues[0].Text = plan;
+            accountValues[1].Text = primary;
+            accountValues[2].Text = secondary;
+            accountValues[3].Text = samples.Count > 0
+                ? samples.Count.ToString("N0") + " 条"
+                : (loadingQuota ? "读取中…" : "暂无采样");
+            accountValues[4].Text = activeDates.Count > 0 ? activeDates.Count.ToString("N0") + " 天" : "—";
+            accountSource.Text = snapshot != null && snapshot.FetchedAtUtc != default(DateTime)
+                ? "Gemini Web 本机 5h / 7d 额度采样  ·  最近同步 " + snapshot.FetchedAtUtc.ToLocalTime().ToString("MM/dd HH:mm")
+                : "Gemini Web 本机 5h / 7d 额度采样  ·  暂无同步记录";
         }
 
         private void UpdateClaudeCodeScopeSummary()
@@ -622,7 +683,23 @@ namespace UsagePeek
                 historyReady = false;
                 historyReadRequest++;
                 historyLoadTask = null;
-                if (newDay) loadingDaily = true;
+                if (historySource == UsageSource.GeminiWeb)
+                {
+                    loadingQuota = true;
+                    loadingDaily = false;
+                }
+                else if (newDay)
+                {
+                    loadingDaily = true;
+                }
+            }
+            else if (resetView && historySource == UsageSource.GeminiWeb)
+            {
+                historyReady = false;
+                historyReadRequest++;
+                historyLoadTask = null;
+                loadingQuota = true;
+                loadingDaily = false;
             }
 
             if (resetView) ClearQuotaHover();
@@ -638,11 +715,24 @@ namespace UsagePeek
             }
             if (!sourceChanged)
             {
+                if (historySource == UsageSource.GeminiWeb) UpdateGeminiWebScopeSummary();
                 if (resetRange) SetRange(7, true);
+                else if (historySource == UsageSource.GeminiWeb && resetView) UpdateQuotaCharts(daySelect.SelectedIndex);
                 else if (currency != null &&
                     (rankCurrencyCny != currency.ShowCny || rankExchangeRate != currency.UsdToCnyRate))
                     UpdateConversationRanking(daySelect.SelectedIndex == 0 ? localPeriod : localDays[daySelect.SelectedIndex - 1],
                         daySelect.SelectedIndex);
+                return;
+            }
+
+            if (historySource == UsageSource.GeminiWeb)
+            {
+                hasDailySummary = false;
+                dailyTokens = null;
+                loadingDaily = false;
+                accountDaily.Clear();
+                UpdateGeminiWebScopeSummary();
+                SetRange(resetView ? 7 : localDays.Length, resetView);
                 return;
             }
 
@@ -774,7 +864,7 @@ namespace UsagePeek
             quotaEndUtc = hasQuotaAnchor ? samples[anchor].AtUtc : (now >= from && now < until ? now : until);
             DateTime sessionStart = quotaEndUtc - SessionChartDuration;
             DateTime weeklyStart = quotaEndUtc - WeeklyChartDuration;
-            showSessionChart = historySource == UsageSource.ClaudeCode;
+            showSessionChart = historySource == UsageSource.ClaudeCode || historySource == UsageSource.GeminiWeb;
             for (int index = anchor; !showSessionChart && hasQuotaAnchor && index >= 0 && samples[index].AtUtc >= sessionStart; index--)
             {
                 if (!samples[index].SessionUsedPercent.HasValue) continue;
@@ -984,7 +1074,9 @@ namespace UsagePeek
             }
             else
             {
-                modelNames[0].Text = loadingDaily ? "正在读取本机账本…"
+                modelNames[0].Text = historySource == UsageSource.GeminiWeb
+                    ? "Gemini Web 仅记录本机 5h / 7d 额度采样，暂无本地 Token 账本"
+                    : loadingDaily ? "正在读取本机账本…"
                     : dailyTokens == null ? "暂时无法读取本机账本" : "所选日期暂无本机用量记录";
             }
             UpdateConversationRanking(local, selected);
@@ -1010,7 +1102,9 @@ namespace UsagePeek
             rankingUnattributed.Text = "";
             if (local == null || local.TotalTokens <= 0)
             {
-                rankingNames[0].Text = modelNames[0].Text;
+                rankingNames[0].Text = historySource == UsageSource.GeminiWeb
+                    ? "Gemini Web 暂无本地会话排行"
+                    : modelNames[0].Text;
                 return;
             }
 
@@ -1059,6 +1153,8 @@ namespace UsagePeek
 
         private string TokenLegendText()
         {
+            if (historySource == UsageSource.GeminiWeb)
+                return "Gemini Web 暂无每日 Token 账本  ·  下方展示 5h / 7d 额度采样";
             if (historySource == UsageSource.Antigravity || historySource == UsageSource.ClaudeCode)
             {
                 string filterName = categoryFilter < 0 ? "本机用途（点分类筛选）"
@@ -1101,6 +1197,7 @@ namespace UsagePeek
 
         private string DescribeTotals(long? official, LocalUsageDay local, bool exact, int category = -1)
         {
+            if (historySource == UsageSource.GeminiWeb) return "暂无本地 Token 统计";
             long? localTotal = local != null && local.TotalTokens > 0
                 ? (long?)FilteredLocalTokens(local, category) : null;
             string categoryName = category < 0 ? string.Empty

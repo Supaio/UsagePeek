@@ -96,6 +96,12 @@ namespace UsagePeek
             if (popup == null)
             {
                 popup = new ContextMenuStrip();
+                popup.ShowImageMargin = false;
+                popup.ShowCheckMargin = true;
+                popup.DropShadowEnabled = true;
+                popup.AutoClose = true;
+                popup.Renderer = new GlassMenuRenderer(true);
+                popup.HandleCreated += delegate { UiTheme.TryApplyPopupChrome(popup); };
                 popup.Closed += delegate { if (!IsDisposed && !Disposing) Invalidate(); };
             }
             ContextMenuStrip menu = popup;
@@ -105,29 +111,67 @@ namespace UsagePeek
                 menu.Items.RemoveAt(0);
                 previous.Dispose();
             }
-            menu.Renderer = new ToolStripProfessionalRenderer(new UsageMenuColors());
-            menu.BackColor = UiColors.Surface;
+            menu.BackColor = GlassMenuRenderer.SurfaceColor;
             menu.ForeColor = UiColors.Text;
             DpiAwareForm form = FindForm() as DpiAwareForm;
-            float dpi = form == null ? 96f : form.CurrentDpi;
+            float dpi = form == null ? DpiNative.GetSystemDpi() : form.CurrentDpi;
+            float scale = Math.Max(1f, dpi / 96f);
             Font previousFont = popupFont;
-            popupFont = new Font("Microsoft YaHei UI",
-                8.5f * dpi / DpiNative.GetSystemDpi(), FontStyle.Regular);
+            popupFont = UiFonts.Create("Microsoft YaHei UI",
+                8.6f * dpi / Math.Max(1, DpiNative.GetSystemDpi()), FontStyle.Regular);
             menu.Font = popupFont;
             if (previousFont != null) previousFont.Dispose();
-            menu.Padding = new Padding(5);
+            int padOuter = Math.Max(4, (int)Math.Round(4f * scale));
+            int padVert = Math.Max(5, (int)Math.Round(5f * scale));
+            menu.Padding = new Padding(padOuter);
             menu.MinimumSize = new Size(Width, 0);
+            if (items.Count > 12)
+            {
+                Rectangle area = Screen.FromControl(this).WorkingArea;
+                int maxHeight = Math.Max((int)Math.Round(240f * scale), area.Height * 2 / 3);
+                menu.MaximumSize = new Size(0, maxHeight);
+            }
+            else
+            {
+                menu.MaximumSize = Size.Empty;
+            }
             for (int index = 0; index < items.Count; index++)
             {
                 int choice = index;
                 ToolStripMenuItem item = new ToolStripMenuItem(
                     Convert.ToString(items[index], CultureInfo.CurrentCulture));
                 item.Checked = index == selectedIndex;
-                item.Padding = new Padding(6, 5, 10, 5);
+                item.ForeColor = UiColors.Text;
+                item.Padding = new Padding(0, padVert, 0, padVert);
                 item.Click += delegate { SelectedIndex = choice; };
                 menu.Items.Add(item);
             }
-            menu.Show(this, new Point(0, Height + 4));
+            menu.PerformLayout();
+            int maxItemWidth = 0;
+            int[] itemHeights = new int[menu.Items.Count];
+            for (int index = 0; index < menu.Items.Count; index++)
+            {
+                ToolStripItem entry = menu.Items[index];
+                Size preferred = entry.GetPreferredSize(Size.Empty);
+                itemHeights[index] = Math.Max(entry.Height, preferred.Height);
+                int needed = Math.Max(entry.Width, preferred.Width);
+                if (needed > maxItemWidth) maxItemWidth = needed;
+            }
+            int targetMenuWidth = Math.Max(Width, maxItemWidth + padOuter * 2 + 2);
+            int rowWidth = Math.Max(16, targetMenuWidth - padOuter * 2 - 2);
+            for (int index = 0; index < menu.Items.Count; index++)
+            {
+                menu.Items[index].AutoSize = false;
+                menu.Items[index].Size = new Size(rowWidth, itemHeights[index]);
+            }
+            menu.MinimumSize = new Size(targetMenuWidth, 0);
+            UiTheme.TryApplyPopupChrome(menu);
+            menu.Show(this, new Point(0, Height + Math.Max(4, (int)Math.Round(4f * scale))));
+            UiTheme.TryApplyPopupChrome(menu);
+            if (selectedIndex >= 0 && selectedIndex < menu.Items.Count)
+            {
+                menu.Items[selectedIndex].Select();
+            }
             Invalidate();
         }
 
@@ -144,20 +188,26 @@ namespace UsagePeek
             if (glass)
             {
                 RectangleF pill = new RectangleF(1f, 1f, Math.Max(4f, width - 2f), Math.Max(4f, height - 2f));
+                Color fillCol = open ? UiColors.GlassPillActive
+                    : hovered ? UiColors.GlassPillHover : UiColors.GlassPillFill;
+                Color borderCol = Focused || open ? UiColors.Accent
+                    : (UiTheme.IsDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(44, 15, 23, 42));
                 using (GraphicsPath path = UiDrawing.RoundedRectangleF(pill, 8f))
-                using (SolidBrush fill = new SolidBrush(hovered || open ? UiColors.GlassPillHover : UiColors.GlassPillFill))
-                using (Pen border = new Pen(Focused || open ? UiColors.Accent
-                    : (UiTheme.IsDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(140, 255, 255, 255))))
-                using (Pen chevron = new Pen(UiColors.Secondary, 1.4f))
+                using (SolidBrush fill = new SolidBrush(fillCol))
+                using (Pen border = new Pen(borderCol, Focused || open ? 1.25f : 1f))
+                using (Pen chevron = new Pen(open ? UiColors.Accent : UiColors.Secondary, 1.45f))
                 {
                     e.Graphics.FillPath(fill, path);
                     e.Graphics.DrawPath(border, path);
                     chevron.StartCap = chevron.EndCap = LineCap.Round;
+                    chevron.LineJoin = LineJoin.Round;
+                    float cy = height / 2f;
+                    float dir = open ? -2f : 2f;
                     e.Graphics.DrawLines(chevron, new[]
                     {
-                        new PointF(width - 23, height / 2f - 2),
-                        new PointF(width - 19, height / 2f + 2),
-                        new PointF(width - 15, height / 2f - 2)
+                        new PointF(width - 23, cy - dir),
+                        new PointF(width - 19, cy + dir),
+                        new PointF(width - 15, cy - dir)
                     });
                 }
                 e.Graphics.Restore(state);
@@ -370,7 +420,7 @@ namespace UsagePeek
                 new Rectangle(1, 1, width - 2, height - 2), 8))
             using (SolidBrush fill = new SolidBrush(UiColors.Surface))
             using (Pen border = new Pen(glass
-                ? (UiTheme.IsDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(140, 255, 255, 255))
+                ? (UiTheme.IsDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(44, 15, 23, 42))
                 : UiColors.Border))
             {
                 e.Graphics.FillPath(fill, path);

@@ -296,5 +296,23 @@ namespace UsagePeek
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }
         }
+
+        public static void TryApplyPopupChrome(Control popup)
+        {
+            if (popup == null || popup.IsDisposed || !popup.IsHandleCreated) return;
+            try
+            {
+                int round = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(popup.Handle, 33, ref round, sizeof(int));
+                int darkMode = dark ? 1 : 0;
+                if (DwmSetWindowAttribute(popup.Handle, 20, ref darkMode, sizeof(int)) != 0)
+                    DwmSetWindowAttribute(popup.Handle, 19, ref darkMode, sizeof(int));
+                int disableTransitions = 1; // DWMWA_TRANSITIONS_FORCEDISABLED
+                DwmSetWindowAttribute(popup.Handle, 3, ref disableTransitions, sizeof(int));
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            catch (System.Security.SecurityException) { }
+        }
     }
 }

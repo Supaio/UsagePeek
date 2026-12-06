@@ -27,6 +27,7 @@ internal static class DpiLayoutQa
         VerifyModelForm();
         VerifyUsageHistoryForm();
         VerifyHistoryReopens();
+        VerifyGeminiWebHistorySource();
         VerifyConversationRankingForm();
         VerifyUsageBreakdowns();
         VerifyUsageSourceSidebar();
@@ -1526,6 +1527,74 @@ internal static class DpiLayoutQa
             AssertEqual(UiColors.Surface, FindControl<RoundedButton>(form, "对话").BackColor,
                 "a reopened history clears the previous category filter");
             AssertEqual(true, FindControl<Label>(form, "test-model").Visible, "cached history is ready on reopening");
+        }
+    }
+
+    private static void VerifyGeminiWebHistorySource()
+    {
+        DateTime at = DateTime.UtcNow;
+        LocalUsageDay codexDay = new LocalUsageDay();
+        codexDay.Add("codex-history-fixture", LocalUsageCategory.Conversation, 45000000);
+        UsageSnapshot codex = new UsageSnapshot
+        {
+            ProviderId = "chatgpt-codex",
+            LocalTokenUsage = new LocalTokenUsageSnapshot
+            {
+                DailyHistory = new Dictionary<DateTime, LocalUsageDay> { { DateTime.Today, codexDay } }
+            }
+        };
+        UsageSnapshot gemini = GeminiWebQuota.ParsePage(
+            "Usage limits PRO\nCurrent usage\n18% used\nWeekly limit\n34% used", at, TimeZoneInfo.Local);
+        var quota = new List<QuotaHistorySample>
+        {
+            new QuotaHistorySample { AtUtc = at, SessionUsedPercent = 18, WeeklyUsedPercent = 34 }
+        };
+        using (var form = new UsageHistoryForm(null))
+        {
+            form.SetUsage(codex, true);
+            form.Opacity = 0d;
+            form.Show();
+            Control tokenChart = form.Controls.Find("DailyTokenHistoryChart", true)[0];
+            Control sessionChart = form.Controls.Find("SessionQuotaHistoryChart", true)[0];
+            Control weeklyChart = form.Controls.Find("WeeklyQuotaHistoryChart", true)[0];
+            AssertEqual(true, tokenChart.Visible && AllControls(form).OfType<Label>().Any(
+                label => label.Visible && label.Text == "codex-history-fixture"),
+                "Codex history starts with its Token chart and model history");
+
+            form.SetSource(UsageSource.GeminiWeb);
+            form.SetUsage(gemini, true);
+            int reads = 0;
+            form.SetGeminiWebHistoryReaderForTesting((from, until) =>
+            {
+                reads++;
+                return from <= at && at < until ? quota : new List<QuotaHistorySample>();
+            });
+            System.Threading.Tasks.Task load = form.LoadHistoryAsync();
+            for (int attempt = 0; !load.IsCompleted && attempt < 200; attempt++)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(5);
+            }
+            AssertEqual(true, load.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && reads == 1,
+                "Gemini history loads its dedicated quota reader once without a Codex history store");
+            var labels = AllControls(form).OfType<Label>().Where(label => label.Visible).ToArray();
+            AssertEqual(true, labels.Any(label => label.Text.Contains("Gemini")) &&
+                labels.All(label => !label.Text.Contains("OpenAI") && !label.Text.Contains("codex-history-fixture")),
+                "Gemini history labels only its own source and clears the previous Codex usage");
+            AssertEqual(true, sessionChart.Visible && weeklyChart.Visible &&
+                sessionChart.AccessibleDescription == QuotaAxisRange(at, TimeSpan.FromHours(5)) &&
+                weeklyChart.AccessibleDescription == QuotaAxisRange(at, TimeSpan.FromDays(7)),
+                "Gemini history shows both distinct quota windows for its samples");
+
+            form.SetHistory(null, new List<QuotaHistorySample>());
+            AssertEqual(true, sessionChart.Visible && weeklyChart.Visible,
+                "Gemini history keeps the quota charts available before the first sample");
+
+            form.SetSource(UsageSource.Codex);
+            form.SetUsage(codex, true);
+            AssertEqual(true, tokenChart.Visible && AllControls(form).OfType<Label>().Any(
+                label => label.Visible && label.Text.Contains("OpenAI")),
+                "Switching the reused history window back to Codex restores its Token view");
         }
     }
 

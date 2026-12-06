@@ -1590,6 +1590,7 @@ namespace UsagePeek
     internal sealed class SwitchCheckBox : CheckBox
     {
         private SpringFloat knob = new SpringFloat(0f, 380f, 32f);
+        private bool hovered;
         private bool pressed;
 
         public SwitchCheckBox()
@@ -1631,9 +1632,15 @@ namespace UsagePeek
             base.OnMouseUp(mevent);
         }
 
+        protected override void OnMouseEnter(EventArgs eventargs)
+        {
+            if (!hovered) { hovered = true; Invalidate(); }
+            base.OnMouseEnter(eventargs);
+        }
+
         protected override void OnMouseLeave(EventArgs eventargs)
         {
-            if (pressed) { pressed = false; Invalidate(); }
+            if (hovered || pressed) { hovered = false; pressed = false; Invalidate(); }
             base.OnMouseLeave(eventargs);
         }
 
@@ -1671,13 +1678,24 @@ namespace UsagePeek
             int height = UiDrawing.LogicalHeight(this);
             float progress = UiMotion.ShouldAnimate(this) ? UiMotion.Clamp01(knob.Value) : (Checked ? 1f : 0f);
             Rectangle track = new Rectangle(width - 42, (height - 22) / 2, 40, 22);
+            Color offColor = glass && UiTheme.IsDark
+                ? (hovered && Enabled ? Color.FromArgb(62, 255, 255, 255) : Color.FromArgb(44, 255, 255, 255))
+                : (hovered && Enabled && !UiTheme.IsDark ? Color.FromArgb(190, 196, 208) : UiColors.SwitchOff);
             Color trackColor = !Enabled ? UiColors.Border
-                : UiMotion.LerpColor(UiColors.SwitchOff, UiColors.Success, progress);
+                : UiMotion.LerpColor(offColor, UiColors.Success, progress);
             using (GraphicsPath path = UiDrawing.RoundedRectangle(track, 11))
             using (SolidBrush fill = new SolidBrush(trackColor))
             using (SolidBrush knobBrush = new SolidBrush(Color.White))
             {
                 e.Graphics.FillPath(fill, path);
+                if (glass && Enabled)
+                {
+                    Color rimColor = progress > 0.5f
+                        ? Color.FromArgb(UiTheme.IsDark ? 72 : 48, 255, 255, 255)
+                        : (UiTheme.IsDark ? Color.FromArgb(56, 255, 255, 255) : Color.FromArgb(32, 15, 23, 42));
+                    using (Pen trackRim = new Pen(rimColor, 1f))
+                        e.Graphics.DrawPath(trackRim, path);
+                }
                 float knobW = pressed && Enabled ? 20f : 16f;
                 float knobTravel = track.Width - 6f - knobW;
                 float knobX = track.Left + 3f + knobTravel * progress;
@@ -1705,10 +1723,9 @@ namespace UsagePeek
                 }
                 if (Focused && ShowFocusCues)
                 {
-                    using (Pen focus = new Pen(UiColors.Accent))
+                    using (Pen focus = new Pen(UiColors.Accent, 1.25f))
                     {
-                        focus.DashStyle = DashStyle.Dot;
-                        Rectangle outline = Rectangle.Inflate(track, 1, 2);
+                        Rectangle outline = Rectangle.Inflate(track, 2, 2);
                         using (GraphicsPath focusRing = UiDrawing.RoundedRectangle(outline, 13))
                             e.Graphics.DrawPath(focus, focusRing);
                     }
@@ -1725,18 +1742,303 @@ namespace UsagePeek
 
     internal sealed class UsageMenuColors : ProfessionalColorTable
     {
-        public override Color ToolStripDropDownBackground { get { return UiColors.Surface; } }
-        public override Color ImageMarginGradientBegin { get { return UiColors.Surface; } }
-        public override Color ImageMarginGradientMiddle { get { return UiColors.Surface; } }
-        public override Color ImageMarginGradientEnd { get { return UiColors.Surface; } }
+        public override Color ToolStripDropDownBackground { get { return GlassMenuRenderer.SurfaceColor; } }
+        public override Color ImageMarginGradientBegin { get { return GlassMenuRenderer.SurfaceColor; } }
+        public override Color ImageMarginGradientMiddle { get { return GlassMenuRenderer.SurfaceColor; } }
+        public override Color ImageMarginGradientEnd { get { return GlassMenuRenderer.SurfaceColor; } }
         public override Color MenuItemSelected { get { return UiColors.Selection; } }
-        public override Color MenuItemBorder { get { return UiColors.Selection; } }
-        public override Color MenuBorder { get { return UiColors.Border; } }
-        public override Color SeparatorDark { get { return UiColors.Border; } }
-        public override Color SeparatorLight { get { return UiColors.Surface; } }
-        public override Color CheckBackground { get { return UiColors.Selection; } }
-        public override Color CheckSelectedBackground { get { return UiColors.Selection; } }
-        public override Color CheckPressedBackground { get { return UiColors.Selection; } }
+        public override Color MenuItemBorder { get { return Color.Transparent; } }
+        public override Color MenuBorder { get { return GlassMenuRenderer.BorderColor; } }
+        public override Color SeparatorDark { get { return UiColors.GlassDivider; } }
+        public override Color SeparatorLight { get { return Color.Transparent; } }
+        public override Color CheckBackground { get { return Color.Transparent; } }
+        public override Color CheckSelectedBackground { get { return Color.Transparent; } }
+        public override Color CheckPressedBackground { get { return Color.Transparent; } }
+    }
+
+    internal sealed class GlassMenuRenderer : ToolStripProfessionalRenderer
+    {
+        private readonly bool selectListStyle;
+        private readonly HashSet<Control> hookedScrollControls = new HashSet<Control>();
+
+        public GlassMenuRenderer(bool selectListStyle = false)
+            : base(new UsageMenuColors())
+        {
+            this.selectListStyle = selectListStyle;
+            RoundedEdges = false;
+        }
+
+        public static Color SurfaceColor
+        {
+            get { return UiTheme.IsDark ? Color.FromArgb(20, 23, 33) : Color.FromArgb(248, 250, 254); }
+        }
+
+        public static Color BorderColor
+        {
+            get { return UiTheme.IsDark ? Color.FromArgb(62, 255, 255, 255) : Color.FromArgb(36, 15, 23, 42); }
+        }
+
+        protected override void Initialize(ToolStrip toolStrip)
+        {
+            base.Initialize(toolStrip);
+            if (toolStrip == null) return;
+            toolStrip.ControlAdded -= HandleToolStripControlAdded;
+            toolStrip.ControlAdded += HandleToolStripControlAdded;
+            foreach (Control child in toolStrip.Controls)
+                HookScrollControl(toolStrip, child);
+        }
+
+        private void HandleToolStripControlAdded(object sender, ControlEventArgs e)
+        {
+            ToolStrip strip = sender as ToolStrip;
+            if (strip != null && e != null && e.Control != null)
+                HookScrollControl(strip, e.Control);
+        }
+
+        private void HookScrollControl(ToolStrip strip, Control control)
+        {
+            if (control == null || !(control is Label) || !hookedScrollControls.Add(control))
+                return;
+            control.Paint += delegate(object sender, PaintEventArgs args)
+            {
+                PaintScrollButton(strip, (Control)sender, args.Graphics);
+            };
+            control.Disposed += delegate { hookedScrollControls.Remove(control); };
+        }
+
+        private static void PaintScrollButton(ToolStrip strip, Control control, Graphics graphics)
+        {
+            if (control == null || control.IsDisposed || graphics == null) return;
+            Rectangle bounds = control.ClientRectangle;
+            if (bounds.Width < 4 || bounds.Height < 4) return;
+
+            using (SolidBrush bg = new SolidBrush(SurfaceColor))
+                graphics.FillRectangle(bg, bounds);
+
+            bool isUp = strip != null && strip.ClientSize.Height > 0
+                ? (control.Top + control.Height * 0.5f) < (strip.ClientSize.Height * 0.5f)
+                : control.Top < 24;
+            bool dark = UiTheme.IsDark;
+            Color arrowColor = control.Enabled
+                ? (dark ? Color.FromArgb(228, 234, 246) : Color.FromArgb(46, 56, 74))
+                : (dark ? Color.FromArgb(72, 255, 255, 255) : Color.FromArgb(78, 15, 23, 42));
+
+            float scale = ResolveScale(strip);
+            float halfH = Math.Max(2.0f, Math.Min(bounds.Height * 0.24f, 3.0f * scale));
+            float halfW = Math.Max(3.8f, Math.Min(bounds.Width * 0.16f, halfH * 1.85f));
+            float cx = bounds.Left + bounds.Width * 0.5f;
+            float cy = bounds.Top + bounds.Height * 0.5f;
+            float yTip = isUp ? cy - halfH : cy + halfH;
+            float yBase = isUp ? cy + halfH : cy - halfH;
+
+            SmoothingMode prev = graphics.SmoothingMode;
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float stroke = Math.Max(1.4f, Math.Min(bounds.Height * 0.15f, 1.85f * scale));
+            using (Pen pen = new Pen(arrowColor, stroke))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                graphics.DrawLines(pen, new[]
+                {
+                    new PointF(cx - halfW, yBase),
+                    new PointF(cx, yTip),
+                    new PointF(cx + halfW, yBase)
+                });
+            }
+            graphics.SmoothingMode = prev;
+        }
+
+        private static float ResolveScale(ToolStrip strip)
+        {
+            if (strip != null && !strip.IsDisposed && strip.IsHandleCreated)
+                return Math.Max(1f, DpiNative.GetWindowDpi(strip.Handle) / 96f);
+            return Math.Max(1f, DpiNative.GetSystemDpi() / 96f);
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using (SolidBrush bg = new SolidBrush(SurfaceColor))
+                e.Graphics.FillRectangle(bg, e.AffectedBounds);
+        }
+
+        protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+        {
+            // Keep a unified glass surface with no legacy left gutter bar.
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            Rectangle bounds = e.AffectedBounds;
+            if (bounds.Width < 3 || bounds.Height < 3) return;
+            SmoothingMode prev = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float scale = ResolveScale(e.ToolStrip);
+            RectangleF rect = new RectangleF(bounds.X + 0.5f, bounds.Y + 0.5f,
+                bounds.Width - 1.5f, bounds.Height - 1.5f);
+            using (GraphicsPath path = UiDrawing.RoundedRectangleF(rect, 8f * scale))
+            using (Pen border = new Pen(BorderColor, 1f))
+                e.Graphics.DrawPath(border, path);
+            e.Graphics.SmoothingMode = prev;
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (e.Item == null) return;
+            ToolStripMenuItem menuItem = e.Item as ToolStripMenuItem;
+            bool isChecked = menuItem != null && menuItem.Checked;
+            bool isHot = e.Item.Enabled && e.Item.Selected;
+            bool isPressed = e.Item.Enabled && e.Item.Pressed;
+            bool showSelectedRow = selectListStyle && isChecked;
+            if (!isHot && !isPressed && !showSelectedRow) return;
+
+            float scale = ResolveScale(e.ToolStrip);
+            float outerInset = Math.Max(4f, 4.5f * scale);
+            float insetY = Math.Max(1.5f, 1.5f * scale);
+            float left = outerInset;
+            float right = e.Item.Width - outerInset;
+            if (e.ToolStrip != null && e.ToolStrip.ClientRectangle.Width > 8)
+            {
+                Rectangle client = e.ToolStrip.ClientRectangle;
+                float menuLeft = client.Left + outerInset - e.Item.Bounds.Left;
+                float menuRight = client.Right - outerInset - e.Item.Bounds.Left;
+                left = Math.Max(1.5f, menuLeft);
+                right = Math.Min(e.Item.Width - 1.5f, menuRight);
+            }
+            if (right - left < 8f)
+            {
+                left = 1.5f;
+                right = Math.Max(left + 4f, e.Item.Width - 1.5f);
+            }
+            RectangleF pill = new RectangleF(
+                left,
+                insetY,
+                Math.Max(4f, right - left),
+                Math.Max(4f, e.Item.Height - insetY * 2f));
+
+            bool dark = UiTheme.IsDark;
+            Color fill;
+            Color rim;
+            if (isPressed)
+            {
+                fill = UiDrawing.WithAlpha(UiColors.Accent, dark ? 56 : 36);
+                rim = UiDrawing.WithAlpha(UiColors.Accent, dark ? 110 : 76);
+            }
+            else if (isHot && showSelectedRow)
+            {
+                fill = UiDrawing.WithAlpha(UiColors.Accent, dark ? 52 : 34);
+                rim = UiDrawing.WithAlpha(UiColors.Accent, dark ? 105 : 70);
+            }
+            else if (isHot)
+            {
+                fill = dark ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(232, 242, 255);
+                rim = dark ? Color.FromArgb(58, 255, 255, 255) : Color.FromArgb(52, 0, 122, 255);
+            }
+            else
+            {
+                fill = UiDrawing.WithAlpha(UiColors.Accent, dark ? 30 : 18);
+                rim = UiDrawing.WithAlpha(UiColors.Accent, dark ? 68 : 42);
+            }
+
+            SmoothingMode prev = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath path = UiDrawing.RoundedRectangleF(pill, 7f * scale))
+            using (SolidBrush fillBrush = new SolidBrush(fill))
+            using (Pen rimPen = new Pen(rim, 1f))
+            {
+                e.Graphics.FillPath(fillBrush, path);
+                e.Graphics.DrawPath(rimPen, path);
+            }
+            e.Graphics.SmoothingMode = prev;
+        }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            if (e.Item == null) return;
+            float scale = ResolveScale(e.ToolStrip);
+            Rectangle rect = e.ImageRectangle;
+            float cx = rect.Width > 0 ? rect.X + rect.Width * 0.5f + 1.5f * scale : 13f * scale;
+            float cy = rect.Height > 0 ? rect.Y + rect.Height * 0.5f : e.Item.Height * 0.5f;
+            bool dark = UiTheme.IsDark;
+            Color checkColor = e.Item.Enabled ? UiColors.Accent : UiColors.Muted;
+
+            SmoothingMode prev = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            if (!selectListStyle)
+            {
+                float diameter = 15f * scale;
+                RectangleF badge = new RectangleF(cx - diameter * 0.5f, cy - diameter * 0.5f, diameter, diameter);
+                using (SolidBrush badgeFill = new SolidBrush(UiDrawing.WithAlpha(checkColor, dark ? 44 : 26)))
+                using (Pen badgeRim = new Pen(UiDrawing.WithAlpha(checkColor, dark ? 96 : 62), 1f))
+                {
+                    e.Graphics.FillEllipse(badgeFill, badge);
+                    e.Graphics.DrawEllipse(badgeRim, badge);
+                }
+            }
+            float s = (selectListStyle ? 1.0f : 0.86f) * scale;
+            PointF p1 = new PointF(cx - 4.2f * s, cy + 0.1f * s);
+            PointF p2 = new PointF(cx - 1.1f * s, cy + 3.2f * s);
+            PointF p3 = new PointF(cx + 4.4f * s, cy - 3.1f * s);
+            using (Pen checkPen = new Pen(checkColor, Math.Max(1.4f, 1.85f * s)))
+            {
+                checkPen.StartCap = LineCap.Round;
+                checkPen.EndCap = LineCap.Round;
+                checkPen.LineJoin = LineJoin.Round;
+                e.Graphics.DrawLines(checkPen, new[] { p1, p2, p3 });
+            }
+            e.Graphics.SmoothingMode = prev;
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            if (e.Item == null)
+            {
+                base.OnRenderItemText(e);
+                return;
+            }
+            ToolStripMenuItem menuItem = e.Item as ToolStripMenuItem;
+            bool isChecked = menuItem != null && menuItem.Checked;
+            if (!e.Item.Enabled)
+            {
+                e.TextColor = UiColors.Muted;
+            }
+            else if (selectListStyle && isChecked)
+            {
+                e.TextColor = UiTheme.IsDark ? Color.FromArgb(248, 250, 255) : UiColors.Accent;
+            }
+            else
+            {
+                e.TextColor = UiColors.Text;
+            }
+            e.TextFormat |= TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            float scale = ResolveScale(e.ToolStrip);
+            float outerInset = Math.Max(8f, 10f * scale);
+            float left = outerInset;
+            float right = e.Item.Width - outerInset;
+            if (e.ToolStrip != null && e.ToolStrip.ClientRectangle.Width > 8)
+            {
+                Rectangle client = e.ToolStrip.ClientRectangle;
+                left = Math.Max(1f, client.Left + outerInset - e.Item.Bounds.Left);
+                right = Math.Min(e.Item.Width - 1f, client.Right - outerInset - e.Item.Bounds.Left);
+            }
+            int y = e.Item.ContentRectangle.Top + e.Item.ContentRectangle.Height / 2;
+            Color divider = UiTheme.IsDark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(32, 15, 23, 42);
+            using (Pen pen = new Pen(divider, 1f))
+                e.Graphics.DrawLine(pen, left, y, Math.Max(left, right), y);
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = e.Item != null && e.Item.Enabled
+                ? (UiTheme.IsDark ? Color.FromArgb(228, 234, 246) : UiColors.Secondary)
+                : UiColors.Muted;
+            base.OnRenderArrow(e);
+        }
     }
 
     internal sealed class BrandMarkControl : Control
@@ -1745,6 +2047,7 @@ namespace UsagePeek
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
                 ControlStyles.SupportsTransparentBackColor |
                 ControlStyles.UserPaint, true);
             BackColor = Color.Transparent;
@@ -1759,37 +2062,68 @@ namespace UsagePeek
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            UiDrawing.BeginLogicalPaint(this, e.Graphics);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            int logicalWidth = UiDrawing.LogicalWidth(this);
-            int logicalHeight = UiDrawing.LogicalHeight(this);
-            Rectangle bounds = new Rectangle(
-                1, 1, logicalWidth - 3, logicalHeight - 3);
-
-            using (GraphicsPath path = UiDrawing.RoundedRectangle(bounds, 12))
-            using (LinearGradientBrush gradient = new LinearGradientBrush(
-                bounds,
-                Color.FromArgb(45, 212, 191),
-                Color.FromArgb(56, 189, 248),
-                45f))
+            Bitmap logo = IconFactory.LogoBitmap;
+            if (logo != null && logo.Width > 0 && logo.Height > 0)
             {
-                e.Graphics.FillPath(gradient, path);
+                int side = Math.Min(ClientSize.Width, ClientSize.Height);
+                if (side <= 0) return;
+                Rectangle dest = new Rectangle(
+                    (ClientSize.Width - side) / 2,
+                    (ClientSize.Height - side) / 2,
+                    side,
+                    side);
+                GraphicsState state = e.Graphics.Save();
+                try
+                {
+                    e.Graphics.SmoothingMode = SmoothingMode.HighQuality;
+                    e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    e.Graphics.CompositingQuality = CompositingQuality.HighQuality;
+                    using (System.Drawing.Imaging.ImageAttributes attributes = new System.Drawing.Imaging.ImageAttributes())
+                    {
+                        attributes.SetWrapMode(WrapMode.TileFlipXY);
+                        e.Graphics.DrawImage(
+                            logo,
+                            dest,
+                            0,
+                            0,
+                            logo.Width,
+                            logo.Height,
+                            GraphicsUnit.Pixel,
+                            attributes);
+                    }
+                }
+                finally
+                {
+                    e.Graphics.Restore(state);
+                }
+                return;
             }
 
-            Rectangle inner = new Rectangle(
-                9, 9, logicalWidth - 18, logicalHeight - 18);
-            using (Pen ring = new Pen(Color.FromArgb(235, 255, 255, 255), 2.2f))
-            using (Pen tail = new Pen(Color.FromArgb(120, 255, 255, 255), 2.2f))
-            using (SolidBrush center = new SolidBrush(Color.FromArgb(230, 8, 18, 27)))
+            GraphicsState fallbackState = e.Graphics.Save();
+            try
             {
-                ring.StartCap = LineCap.Round;
-                ring.EndCap = LineCap.Round;
-                tail.StartCap = LineCap.Round;
-                tail.EndCap = LineCap.Round;
-                e.Graphics.DrawArc(ring, inner, -86, 225);
-                e.Graphics.DrawArc(tail, inner, 154, 78);
-                e.Graphics.FillEllipse(center,
-                    logicalWidth / 2 - 3, logicalHeight / 2 - 3, 6, 6);
+                UiDrawing.BeginLogicalPaint(this, e.Graphics);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int logicalWidth = UiDrawing.LogicalWidth(this);
+                int logicalHeight = UiDrawing.LogicalHeight(this);
+                int side = Math.Min(logicalWidth, logicalHeight);
+                if (side <= 4) return;
+                int x = (logicalWidth - side) / 2 + 1;
+                int y = (logicalHeight - side) / 2 + 1;
+                Rectangle bounds = new Rectangle(x, y, side - 2, side - 2);
+                int radius = Math.Max(4, (int)Math.Round(bounds.Width * 0.24f));
+                using (GraphicsPath path = UiDrawing.RoundedRectangle(bounds, radius))
+                using (SolidBrush fill = new SolidBrush(Color.FromArgb(18, 26, 40)))
+                using (Pen border = new Pen(Color.FromArgb(62, 76, 98), 1f))
+                {
+                    e.Graphics.FillPath(fill, path);
+                    e.Graphics.DrawPath(border, path);
+                }
+            }
+            finally
+            {
+                e.Graphics.Restore(fallbackState);
             }
         }
     }

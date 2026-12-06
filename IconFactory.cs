@@ -1,6 +1,5 @@
 using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -9,8 +8,15 @@ namespace UsagePeek
 {
     internal static class IconFactory
     {
+        private static readonly Lazy<Bitmap> logoBitmap = new Lazy<Bitmap>(LoadLogoBitmap);
+
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool DestroyIcon(IntPtr handle);
+
+        internal static Bitmap LogoBitmap
+        {
+            get { return logoBitmap.Value; }
+        }
 
         public static Icon Create()
         {
@@ -39,26 +45,32 @@ namespace UsagePeek
             return CreateFallback();
         }
 
+        private static Bitmap LoadLogoBitmap()
+        {
+            using (Stream stream = typeof(IconFactory).Assembly.GetManifestResourceStream("UsagePeek.Assets.Logo.png"))
+            {
+                if (stream == null)
+                {
+                    return null;
+                }
+
+                using (Image image = Image.FromStream(stream))
+                {
+                    return new Bitmap(image);
+                }
+            }
+        }
+
         private static Icon CreateFallback()
         {
-            using (Bitmap bitmap = new Bitmap(32, 32))
-            using (Graphics graphics = Graphics.FromImage(bitmap))
+            Bitmap logo = LogoBitmap;
+            if (logo == null)
             {
-                graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                graphics.Clear(Color.Transparent);
+                return (Icon)SystemIcons.Application.Clone();
+            }
 
-                using (SolidBrush background = new SolidBrush(Color.FromArgb(16, 185, 129)))
-                using (Pen ring = new Pen(Color.FromArgb(236, 253, 245), 3f))
-                {
-                    graphics.FillEllipse(background, 2, 2, 28, 28);
-                    graphics.DrawArc(ring, 8, 8, 16, 16, -90, 255);
-                }
-
-                using (SolidBrush center = new SolidBrush(Color.FromArgb(12, 17, 23)))
-                {
-                    graphics.FillEllipse(center, 13, 13, 6, 6);
-                }
-
+            using (Bitmap bitmap = new Bitmap(logo, 32, 32))
+            {
                 IntPtr handle = bitmap.GetHicon();
                 try
                 {

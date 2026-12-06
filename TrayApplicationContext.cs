@@ -101,11 +101,20 @@ namespace UsagePeek
             };
 
             menu = new ContextMenuStrip();
-            menu.Renderer = new ToolStripProfessionalRenderer(new UsageMenuColors());
-            menu.BackColor = UiColors.Surface;
+            menu.ShowImageMargin = false;
+            menu.ShowCheckMargin = true;
+            menu.DropShadowEnabled = true;
+            menu.Renderer = new GlassMenuRenderer(false);
+            menu.BackColor = GlassMenuRenderer.SurfaceColor;
             menu.ForeColor = UiColors.Text;
-            menu.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular);
-            menu.Padding = new Padding(4);
+            menu.Font = UiFonts.Create("Microsoft YaHei UI", 9f, FontStyle.Regular);
+            menu.Padding = new Padding(5);
+            menu.HandleCreated += delegate { UiTheme.TryApplyPopupChrome(menu); };
+            menu.Opening += delegate
+            {
+                ApplyMenuTheme();
+                UiTheme.TryApplyPopupChrome(menu);
+            };
             UiTheme.Changed += HandleThemeChanged;
             ToolStripMenuItem openItem = new ToolStripMenuItem("打开用量详情");
             openItem.Click += delegate { ShowDetails(); };
@@ -162,6 +171,11 @@ namespace UsagePeek
             menu.Items.Add(aboutItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
+            foreach (ToolStripItem menuEntry in menu.Items)
+            {
+                if (menuEntry is ToolStripMenuItem)
+                    menuEntry.Padding = new Padding(0, 4, 0, 4);
+            }
 
             icon = IconFactory.Create();
             trayIcon = new NotifyIcon();
@@ -500,11 +514,16 @@ namespace UsagePeek
                 form.SetCurrencyState(currencyState);
                 if (historyDialog != null && historyDialog.Visible)
                 {
-                    historyDialog.SetUsage(form.CurrentSource == UsageSource.Antigravity
-                        ? form.BuildAntigravityUsageSnapshot()
-                        : form.CurrentSource == UsageSource.ClaudeCode
-                            ? form.BuildClaudeCodeUsageSnapshot()
-                            : lastSnapshot);
+                    UsageSnapshot historySnapshot;
+                    if (historyDialog.CurrentSource == UsageSource.Antigravity)
+                        historySnapshot = form.BuildAntigravityUsageSnapshot();
+                    else if (historyDialog.CurrentSource == UsageSource.ClaudeCode)
+                        historySnapshot = form.BuildClaudeCodeUsageSnapshot();
+                    else if (historyDialog.CurrentSource == UsageSource.GeminiWeb)
+                        historySnapshot = form.BuildGeminiWebUsageSnapshot();
+                    else
+                        historySnapshot = lastSnapshot;
+                    historyDialog.SetUsage(historySnapshot);
                 }
             }
         }
@@ -750,6 +769,11 @@ namespace UsagePeek
             {
                 dialog.SetSource(UsageSource.ClaudeCode);
                 dialog.SetUsage(form.BuildClaudeCodeUsageSnapshot(), true);
+            }
+            else if (form.CurrentSource == UsageSource.GeminiWeb)
+            {
+                dialog.SetSource(UsageSource.GeminiWeb);
+                dialog.SetUsage(form.BuildGeminiWebUsageSnapshot(), true);
             }
             else
             {
@@ -1113,12 +1137,18 @@ namespace UsagePeek
             displayPreference.SetThemeMode(previous.ThemeMode);
         }
 
-        private void HandleThemeChanged(object sender, ThemeChangedEventArgs args)
+        private void ApplyMenuTheme()
         {
-            menu.BackColor = UiColors.Surface;
+            menu.BackColor = GlassMenuRenderer.SurfaceColor;
             menu.ForeColor = UiColors.Text;
             foreach (ToolStripItem item in menu.Items) item.ForeColor = UiColors.Text;
             menu.Invalidate();
+        }
+
+        private void HandleThemeChanged(object sender, ThemeChangedEventArgs args)
+        {
+            ApplyMenuTheme();
+            UiTheme.TryApplyPopupChrome(menu);
         }
 
         private DiagnosticsSnapshot BuildDiagnosticsSnapshot()

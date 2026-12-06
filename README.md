@@ -32,7 +32,7 @@ Codex 通过本机只读接口和会话元数据获取用量，Claude Code 和 A
 可从 [GitHub Releases](https://github.com/Supaio/UsagePeek/releases) 或
 [GitLab Releases](https://gitlab.com/Supaio/usagepeek/-/releases) 下载同版本单文件版，
 也可以[直接下载最新版 UsagePeek.exe](https://gitlab.com/Supaio/usagepeek/-/releases/permalink/latest/downloads/UsagePeek.exe)。
-也可直接下载 [4.0.0 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v4.0.0/dist/UsagePeek.exe)。
+也可直接下载 [4.1.0 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v4.1.0/dist/UsagePeek.exe)。
 无需安装 UsagePeek，放在个人目录后直接运行。用量同步支持已登录的 Windows 桌面版，Antigravity 也可选用官方 CLI。
 Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈希，诊断技术详情可查看完整值。
 
@@ -283,7 +283,7 @@ cd usagepeek
 
 ```json
 {
-  "version": "4.0.0",
+  "version": "4.1.0",
   "url": "https://example.com/releases/UsagePeek.exe",
   "sha256": "64 位十六进制 SHA-256",
   "notes": "更新说明"
