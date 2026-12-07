@@ -1,6 +1,6 @@
 {
-  "version": "4.1.1",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.1.1/downloads/UsagePeek.exe",
-  "sha256": "405BA2EB8060CBE1ADD9A93D455EB776E519F57C96C2030E376F0642AC5A0CAA",
-  "notes": "- 将「累计与估值」并入主面板。点击成本卡的「明细」即可查看今天、昨天和近 30 天的 Token 与估算金额，并可在成本卡切换 USD／CNY 或打开估值对账。\n- 重置卡日期支持展开具体到期时间。系统从仍有效的记录中选取最早到期的一张。\n- 修复从桌宠打开主面板时会员标签移位的问题，以及设置窗口的绘制重影。\n- Antigravity 桌面版运行时通过桌面接口刷新额度，连接暂时不可用时沿用上次记录，避免弹出 CLI 窗口打断操作。\n- 清理旧界面和测试专用代码，无损压缩部分图片，并在 EXE 中附带第三方许可证声明。"
+  "version": "4.1.2",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.1.2/downloads/UsagePeek.exe",
+  "sha256": "55D8BF36143C9879D1279D449DEBEA9216A58E5D8045FBB7AB1DC17C8A960040",
+  "notes": "- 修复「关于 UsagePeek」窗口在重绘时的文字重影，涉及版本号、复制 SHA-256 和鸣谢区域。\n- 重写 README，更新双平台下载、接入说明、数据口径和浅色／深色截图。\n- 移除退役的 Codex 安装器自检和两张已无引用的旧界面截图。"
 }

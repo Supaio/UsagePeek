@@ -1217,6 +1217,8 @@ namespace UsagePeek
     {
         private bool hovered;
 
+        public bool CardSurface { get; set; }
+
         public GlassLinkLabel()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint |
@@ -1246,11 +1248,15 @@ namespace UsagePeek
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
+            UiDrawing.FillControlBackdrop(this, e.Graphics, ClientRectangle, CardSurface);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (!UiDrawing.IsGlassHost(this))
+            {
+                UiDrawing.FillControlBackdrop(this, e.Graphics, ClientRectangle, CardSurface);
+            }
             int lw = UiDrawing.LogicalWidth(this);
             int lh = UiDrawing.LogicalHeight(this);
             if (lw < 1 || lh < 1 || string.IsNullOrEmpty(Text)) return;

@@ -2097,6 +2097,37 @@ internal static class DpiLayoutQa
             form.ApplyDpiForTesting(96);
             AssertEqual(designSize, form.ClientSize,
                 "about form returns exactly to 100 percent");
+
+            LinkLabel hash = FindControl<LinkLabel>(form, "复制 SHA-256");
+            LinkLabel openUsage = FindControl<LinkLabel>(form, "OpenUsage");
+            LinkLabel clawd = FindControl<LinkLabel>(form, "Clawd 动画 · Clawd Tank");
+            AssertEqual(true, hash != null && openUsage != null && clawd != null,
+                "about form retains its checksum and credit links");
+
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(-10000, -10000);
+            form.Opacity = 0d;
+            UsageThemeMode original = UiTheme.Mode;
+            try
+            {
+                foreach (int dpi in new[] { 96, 120, 144, 192 })
+                {
+                    form.Show();
+                    form.ApplyDpiForTesting(dpi);
+                    foreach (UsageThemeMode theme in new[] { UsageThemeMode.Light, UsageThemeMode.Dark })
+                    {
+                        UiTheme.SetMode(theme);
+                        form.Hide();
+                        form.Show();
+                        AssertEqual(true, !form.IsGlassBackdropActive && hash.Visible && openUsage.Visible && clawd.Visible &&
+                            CornersMatch(hash, UiColors.Surface) && CornersMatch(openUsage, UiColors.Surface) &&
+                            CornersMatch(clawd, UiColors.Background),
+                            "about form repaints the three link backgrounds after reopening in " + theme + " at " + dpi + " DPI");
+                    }
+                    form.Hide();
+                }
+            }
+            finally { UiTheme.SetMode(original); }
         }
     }
 
