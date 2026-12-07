@@ -133,10 +133,14 @@ namespace UsagePeek
         private UsageSnapshot geminiQuota;
         private UsageSnapshot claudeGptQuota;
         private UsageSnapshot visibleAntigravityQuota;
+#if USAGEPEEK_QA
         private long presentedFrames;
+#endif
         private string animationDisplayName;
         private readonly PointF[] overlayAnchors = new PointF[2];
+#if USAGEPEEK_QA
         private PointF currentSweatAnchor;
+#endif
         private PointF currentHeadAnchor;
         private Point dragStartCursor;
         private Point dragStartWindow;
@@ -159,7 +163,9 @@ namespace UsagePeek
         private PetAppearance petAppearance;
         private PetUsageDisplayMode usageDisplayMode;
         private bool singleQuotaWindow;
+#if USAGEPEEK_QA
         private bool weeklyWatermarkVisible = true;
+#endif
         private string quotaPresentationKey;
         private float? quotaArcFromPercent;
         private float? quotaArcToPercent;
@@ -702,6 +708,7 @@ namespace UsagePeek
             }
         }
 
+#if USAGEPEEK_QA
         internal static Bitmap LoadPetImageForTesting()
         {
             return LoadPetImage(PetAppearance.WhaleMaid);
@@ -791,6 +798,7 @@ namespace UsagePeek
         {
             get { return facingLeft; }
         }
+#endif
 
         private bool MirrorArtwork
         {
@@ -799,6 +807,7 @@ namespace UsagePeek
             get { return facingLeft != (petAppearance == PetAppearance.ClaudeGirl); }
         }
 
+#if USAGEPEEK_QA
         internal bool ArtworkMirroredForTesting
         {
             get { return MirrorArtwork != (petAppearance == PetAppearance.Clawd && SelectClawdAnimation().FacesLeft); }
@@ -818,6 +827,7 @@ namespace UsagePeek
         {
             get { return animationSeconds; }
         }
+#endif
 
         internal float FrogGlanceAmount
         {
@@ -832,6 +842,7 @@ namespace UsagePeek
             }
         }
 
+#if USAGEPEEK_QA
         internal bool IsUsageTransitionActiveForTesting
         {
             get { return QuotaTransitionActive; }
@@ -943,6 +954,7 @@ namespace UsagePeek
         {
             return EnsureVisibleInWorkArea(area);
         }
+#endif
 
         internal bool EnsureVisibleOnAvailableScreen()
         {
@@ -1437,9 +1449,12 @@ namespace UsagePeek
             LayeredImageApplied = UpdateLayeredWindow(
                 Handle, IntPtr.Zero, ref destination,
                 ref size, layeredSurface.MemoryDc, ref source, 0, ref blend, UlwAlpha);
+#if USAGEPEEK_QA
             if (LayeredImageApplied) presentedFrames++;
+#endif
         }
 
+#if USAGEPEEK_QA
         private Bitmap RenderImage(int width, int height)
         {
             Bitmap bitmap = new Bitmap(width, height,
@@ -1448,6 +1463,7 @@ namespace UsagePeek
                 RenderScene(graphics, width, height);
             return bitmap;
         }
+#endif
 
         private PetGifAnimation SelectClawdAnimation()
         {
@@ -1573,7 +1589,9 @@ namespace UsagePeek
                     petLeft, petTop, petWidth, petHeight, characterImage.Size);
                 using (Matrix characterTransform = graphics.Transform)
                     characterTransform.TransformPoints(overlayAnchors);
+#if USAGEPEEK_QA
                 currentSweatAnchor = overlayAnchors[0];
+#endif
                 currentHeadAnchor = overlayAnchors[1];
                 if (clip == null && mood == PetMood.Nervous)
                 {
@@ -2177,7 +2195,11 @@ namespace UsagePeek
             }
             else DrawQuotaDates(graphics, pill, pillColor, scale);
 
+#if USAGEPEEK_QA
             if (weeklyWatermarkVisible && !VisibleQuotaRefreshInProgress)
+#else
+            if (!VisibleQuotaRefreshInProgress)
+#endif
             {
                 GraphicsState watermarkState = graphics.Save();
                 using (GraphicsPath clip = new GraphicsPath())
@@ -2784,6 +2806,7 @@ namespace UsagePeek
                     Math.Min(value.Y, area.Bottom - Height - 8)));
         }
 
+#if USAGEPEEK_QA
         private bool EnsureVisibleInWorkArea(Rectangle area)
         {
             Point corrected = ClampToWorkArea(Location, area);
@@ -2797,6 +2820,7 @@ namespace UsagePeek
             RaiseLocationCommitted();
             return true;
         }
+#endif
 
         private void RecoverDisplayLocation(object sender, EventArgs e)
         {

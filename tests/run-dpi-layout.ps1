@@ -11,7 +11,7 @@ New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 $output = Join-Path $outputDirectory 'DpiLayoutQa.exe'
 $usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
 
-& $compiler /nologo /utf8output /target:exe /optimize+ `
+& $compiler /nologo /utf8output /target:exe /optimize+ /define:USAGEPEEK_QA `
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Drawing.dll `

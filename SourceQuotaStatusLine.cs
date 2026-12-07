@@ -381,6 +381,7 @@ namespace UsagePeek
             return RefreshAntigravityAsync(cancellation,
                 () => ReadAntigravityQuota(HasInternetConnection,
                     () => AntigravityDesktopStatus.Read(cancellation),
+                    AntigravityDesktopStatus.IsRunning,
                     () => AntigravityCliQuota.Read(cancellation)),
                 () => Load(AdditionalUsageSource.Antigravity),
                 snapshot => Save(AdditionalUsageSource.Antigravity, snapshot));
@@ -415,12 +416,13 @@ namespace UsagePeek
         }
 
         internal static SourceQuotaSnapshot ReadAntigravityQuota(Func<bool> isOnline,
-            Func<SourceQuotaSnapshot> readDesktop, Func<SourceQuotaSnapshot> readCli)
+            Func<SourceQuotaSnapshot> readDesktop, Func<bool> isDesktopRunning, Func<SourceQuotaSnapshot> readCli)
         {
             if (!isOnline()) return null;
             SourceQuotaSnapshot desktop = readDesktop();
             if (desktop != null && desktop.ObservedAtUtc != default(DateTime)) return desktop;
-            return isOnline() ? readCli() ?? desktop : desktop;
+            // A running desktop can take a moment to expose quotas. Keep that refresh on the desktop path.
+            return !isOnline() || isDesktopRunning() ? desktop : readCli() ?? desktop;
         }
 
         private static bool HasInternetConnection()

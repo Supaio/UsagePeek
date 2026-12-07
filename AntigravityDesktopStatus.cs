@@ -19,6 +19,26 @@ namespace UsagePeek
         private const string ServicePath = "/exa.language_server_pb.LanguageServerService/";
         private const string UserMetadata = "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\",\"locale\":\"en\"}}";
 
+        public static bool IsRunning()
+        {
+            Process[] desktops = Process.GetProcessesByName("Antigravity");
+            try
+            {
+                int session;
+                using (Process current = Process.GetCurrentProcess()) session = current.SessionId;
+                foreach (Process desktop in desktops)
+                {
+                    try { if (desktop.SessionId == session) return true; }
+                    catch (InvalidOperationException) { }
+                }
+                return false;
+            }
+            finally
+            {
+                foreach (Process desktop in desktops) desktop.Dispose();
+            }
+        }
+
         public static SourceQuotaSnapshot Read(CancellationToken cancellation)
         {
             foreach (DesktopEndpoint endpoint in FindEndpoints(cancellation))

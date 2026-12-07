@@ -1052,37 +1052,47 @@ namespace UsagePeek
 
     internal static class UiFonts
     {
-        public static readonly string UiFamily = ResolveFirst(
-            "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI");
-        public static readonly string UiMediumFamily = ResolveFirst(
-            "PingFang SC Medium", "HarmonyOS Sans SC Medium", "MiSans Medium", "Noto Sans SC Medium", UiFamily);
-        public static readonly string NumericFamily = ResolveFirst(
-            "Segoe UI Variable Text", "Segoe UI");
-        public static readonly string DisplayFamily = ResolveFirst(
-            "Segoe UI Variable Display", "Segoe UI");
+        public static readonly string UiFamily;
+        public static readonly string NumericFamily;
+        public static readonly string DisplayFamily;
+        private static readonly bool UsesModernUiFont;
+        private static readonly bool UsesModernNumericFont;
 
-        private static string ResolveFirst(params string[] candidates)
+        static UiFonts()
         {
+            HashSet<string> available = LoadInstalledFamilies();
+            UiFamily = ResolveFirst(available,
+                "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI");
+            NumericFamily = ResolveFirst(available,
+                "Segoe UI Variable Text", "Segoe UI");
+            DisplayFamily = ResolveFirst(available,
+                "Segoe UI Variable Display", "Segoe UI");
+            UsesModernUiFont = !string.Equals(UiFamily, "Microsoft YaHei UI", StringComparison.OrdinalIgnoreCase);
+            UsesModernNumericFont = !string.Equals(NumericFamily, "Segoe UI", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static HashSet<string> LoadInstalledFamilies()
+        {
+            HashSet<string> available = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 using (System.Drawing.Text.InstalledFontCollection installed = new System.Drawing.Text.InstalledFontCollection())
                 {
-                    HashSet<string> available = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (FontFamily family in installed.Families)
                         available.Add(family.Name);
-                    foreach (string candidate in candidates)
-                        if (!string.IsNullOrEmpty(candidate) && available.Contains(candidate))
-                            return candidate;
                 }
             }
             catch { }
-            return candidates[candidates.Length - 1];
+            return available;
         }
 
-        private static readonly bool UsesModernUiFont =
-            !string.Equals(UiFamily, "Microsoft YaHei UI", StringComparison.OrdinalIgnoreCase);
-        private static readonly bool UsesModernNumericFont =
-            !string.Equals(NumericFamily, "Segoe UI", StringComparison.OrdinalIgnoreCase);
+        private static string ResolveFirst(HashSet<string> available, params string[] candidates)
+        {
+            foreach (string candidate in candidates)
+                if (!string.IsNullOrEmpty(candidate) && available.Contains(candidate))
+                    return candidate;
+            return candidates[candidates.Length - 1];
+        }
 
         public static string Resolve(string requested, float logicalPointSize, ref FontStyle style, out float adjustedPointSize)
         {
@@ -1141,11 +1151,15 @@ namespace UsagePeek
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, CardSurface);
+            UiDrawing.FillControlBackdrop(this, e.Graphics, ClientRectangle, CardSurface);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (!UiDrawing.IsGlassHost(this))
+            {
+                UiDrawing.FillControlBackdrop(this, e.Graphics, ClientRectangle, CardSurface);
+            }
             int lw = UiDrawing.LogicalWidth(this);
             int lh = UiDrawing.LogicalHeight(this);
             if (lw < 1 || lh < 1 || string.IsNullOrEmpty(Text)) return;
@@ -1551,13 +1565,16 @@ namespace UsagePeek
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            if (UiDrawing.IsGlassHost(this))
+            bool glass = UiDrawing.IsGlassHost(this);
+            if (glass)
             {
                 UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
             }
             else
             {
-                base.OnPaintBackground(e);
+                Color solidBg = BackColor.A == 255 ? BackColor : UiDrawing.BackdropColor(this);
+                using (SolidBrush brush = new SolidBrush(solidBg))
+                    e.Graphics.FillRectangle(brush, e.ClipRectangle);
             }
             if (!ShowTopRule && !ShowSoftCard) return;
             GraphicsState state = e.Graphics.Save();
@@ -1568,7 +1585,29 @@ namespace UsagePeek
             if (ShowSoftCard && w > 4 && h > 4)
             {
                 Rectangle card = new Rectangle(0, 0, w - 1, h - 2);
-                UiDrawing.DrawAppleCard(e.Graphics, card, CardRadius);
+                if (glass)
+                {
+                    UiDrawing.DrawAppleCard(e.Graphics, card, CardRadius);
+                }
+                else
+                {
+                    using (GraphicsPath path = UiDrawing.RoundedRectangle(card, CardRadius))
+                    {
+                        if (!UiTheme.IsDark)
+                        {
+                            Rectangle shadow = new Rectangle(card.X, card.Y + 1, card.Width, card.Height);
+                            using (GraphicsPath shadowPath = UiDrawing.RoundedRectangle(shadow, CardRadius))
+                            using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(14, 15, 23, 42)))
+                                e.Graphics.FillPath(shadowBrush, shadowPath);
+                        }
+                        using (SolidBrush fill = new SolidBrush(UiColors.Surface))
+                        using (Pen border = new Pen(UiColors.Border, 1f))
+                        {
+                            e.Graphics.FillPath(fill, path);
+                            e.Graphics.DrawPath(border, path);
+                        }
+                    }
+                }
                 if (!AccentStripeColor.IsEmpty)
                 {
                     Color stripe = UiColors.Normalize(AccentStripeColor);
@@ -2242,6 +2281,7 @@ namespace UsagePeek
         public bool Flat { get; set; }
         public GlyphButtonStyle VisualStyle { get; set; }
         public bool ExternalSegmentThumb { get; set; }
+        public bool UseOpaqueSurfaceBackdrop { get; set; }
         public string IconKind { get; set; }
         public string VisualCaption { get; set; }
         public bool Selected
@@ -2347,6 +2387,15 @@ namespace UsagePeek
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
+            if (UseOpaqueSurfaceBackdrop)
+            {
+                CompositingMode prev = e.Graphics.CompositingMode;
+                e.Graphics.CompositingMode = CompositingMode.SourceCopy;
+                using (SolidBrush fill = new SolidBrush(UiColors.Surface))
+                    e.Graphics.FillRectangle(fill, e.ClipRectangle);
+                e.Graphics.CompositingMode = prev;
+                return;
+            }
             if (ExternalSegmentThumb)
             {
                 base.OnPaintBackground(e);
@@ -2672,111 +2721,12 @@ namespace UsagePeek
             UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
         }
 
-        public void SetLoading()
-        {
-            headline = "正在同步额度";
-            detail = "通过 Codex 本地只读接口获取最新数据";
-            accent = UiColors.Accent;
-            AccessibleName = headline + " · " + detail;
-            Invalidate();
-        }
-
         public void SetCustom(string title, string message, Color accentColor)
         {
             headline = title ?? string.Empty;
             detail = message ?? string.Empty;
             accent = accentColor;
             AccessibleName = string.IsNullOrEmpty(detail) ? headline : headline + " · " + detail;
-            Invalidate();
-        }
-
-        public void SetSnapshot(UsageSnapshot snapshot, bool stale)
-        {
-            if (stale)
-            {
-                headline = "正在显示最近缓存";
-                detail = "等待下一次同步，仍可查看最近额度";
-                accent = UiColors.Warning;
-                AccessibleName = headline + " · " + detail;
-                Invalidate();
-                return;
-            }
-
-            int highest = 0;
-            if (snapshot != null && snapshot.Primary != null)
-            {
-                highest = Math.Max(highest, snapshot.Primary.UsedPercent);
-            }
-            if (snapshot != null && snapshot.Secondary != null)
-            {
-                highest = Math.Max(highest, snapshot.Secondary.UsedPercent);
-            }
-
-            if (highest >= 100)
-            {
-                headline = "额度已耗尽";
-                detail = "请查看对应窗口的重置时间";
-                accent = UiColors.Danger;
-            }
-            else if (highest >= 90)
-            {
-                headline = "剩余额度较低";
-                detail = "建议留意最近的额度重置时间";
-                accent = UiColors.Danger;
-            }
-            else if (highest >= 75)
-            {
-                headline = "剩余额度偏紧";
-                detail = "仍可继续使用，注意长期窗口余量";
-                accent = UiColors.Warning;
-            }
-            else if (snapshot == null || (snapshot.Primary == null && snapshot.Secondary == null))
-            {
-                headline = "暂无额度数据";
-                detail = "可查看已同步的 Token 记录";
-                accent = UiColors.Muted;
-            }
-            else
-            {
-                headline = "剩余额度充足";
-                detail = snapshot != null && snapshot.Primary == null &&
-                    snapshot.Secondary != null ?
-                    (snapshot.Secondary.Label ?? "当前额度窗口") + "可正常使用" :
-                    "短期与长期窗口均可正常使用";
-                accent = UiColors.Success;
-            }
-
-            AccessibleName = headline + " · " + detail;
-            Invalidate();
-        }
-
-        public void SetError(string message)
-        {
-            headline = "暂时无法读取额度";
-            string value = message ?? string.Empty;
-            if (value.IndexOf("Windows 桌面版", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                value.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                detail = "请打开或更新 Codex 桌面版，登录后返回刷新";
-            }
-            else if (value.IndexOf("未找到 Codex", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                detail = "未检测到 Codex 桌面版，请打开或更新后刷新";
-            }
-            else if (value.IndexOf("尚未登录", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                detail = "请先在 Codex 桌面版完成登录，再返回刷新";
-            }
-            else if (value.IndexOf("过旧", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                detail = "当前 Codex 桌面版过旧，请更新后返回刷新";
-            }
-            else
-            {
-                detail = "请打开或更新 Codex 桌面版，登录后返回刷新";
-            }
-            accent = UiColors.Danger;
-            AccessibleName = headline + " · " + detail;
             Invalidate();
         }
 
@@ -2836,72 +2786,6 @@ namespace UsagePeek
                 UiDrawing.DrawCrispText(this, e.Graphics, detail, "Microsoft YaHei UI", 8.8f, FontStyle.Regular,
                     UiColors.Muted, new Rectangle(12, 22, logicalWidth - 12, 20),
                     TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-            }
-        }
-    }
-
-    internal sealed class InfoRowControl : Control
-    {
-        private string valueText = "尚未读取";
-
-        public InfoRowControl()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.OptimizedDoubleBuffer |
-                ControlStyles.SupportsTransparentBackColor |
-                ControlStyles.UserPaint, true);
-            BackColor = Color.Transparent;
-            Size = new Size(388, 42);
-        }
-
-        public void SetValue(string value)
-        {
-            valueText = string.IsNullOrWhiteSpace(value) ? "--" : value;
-            Invalidate();
-        }
-
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            UiDrawing.BeginLogicalPaint(this, e.Graphics);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            int logicalWidth = UiDrawing.LogicalWidth(this);
-            int logicalHeight = UiDrawing.LogicalHeight(this);
-            Rectangle bounds = new Rectangle(
-                0, 0, logicalWidth - 1, logicalHeight - 1);
-
-            using (GraphicsPath path = UiDrawing.RoundedRectangle(bounds, 11))
-            using (SolidBrush background = new SolidBrush(Color.FromArgb(16, 23, 33)))
-            using (Pen border = new Pen(Color.FromArgb(37, 48, 63)))
-            {
-                e.Graphics.FillPath(background, path);
-                e.Graphics.DrawPath(border, path);
-            }
-
-            using (SolidBrush iconBackground = new SolidBrush(Color.FromArgb(26, 56, 61)))
-            using (Pen iconPen = new Pen(Color.FromArgb(94, 234, 212), 1.5f))
-            {
-                e.Graphics.FillEllipse(iconBackground, 13, 10, 22, 22);
-                e.Graphics.DrawEllipse(iconPen, 19, 15, 10, 10);
-                e.Graphics.DrawLine(iconPen, 24, 17, 24, 23);
-            }
-
-            using (Font labelFont = UiDrawing.LogicalFont(
-                this, "Microsoft YaHei UI", 8.5f, FontStyle.Regular))
-            using (Font valueFont = UiDrawing.LogicalFont(
-                this, "Microsoft YaHei UI", 8.5f, FontStyle.Bold))
-            using (SolidBrush labelBrush = new SolidBrush(Color.FromArgb(138, 154, 175)))
-            using (SolidBrush valueBrush = new SolidBrush(Color.FromArgb(209, 220, 233)))
-            {
-                e.Graphics.DrawString("额外额度", labelFont, labelBrush, 46, 12);
-                SizeF valueSize = e.Graphics.MeasureString(valueText, valueFont);
-                e.Graphics.DrawString(valueText, valueFont, valueBrush,
-                    logicalWidth - valueSize.Width - 15, 12);
             }
         }
     }

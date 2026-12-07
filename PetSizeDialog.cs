@@ -1,3 +1,4 @@
+#if USAGEPEEK_QA
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -137,3 +138,4 @@ namespace UsagePeek
         }
     }
 }
+#endif

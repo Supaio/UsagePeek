@@ -41,8 +41,10 @@ namespace UsagePeek
 
         internal Rectangle ArtworkBounds { get; private set; }
         internal float ViewerGlance { get; set; }
+#if USAGEPEEK_QA
         internal float? EyelidClosureForTesting { get; set; }
         internal float? ClosingRollForTesting { get; set; }
+#endif
 
         // The source remains owned by the caller. Render returns a bitmap owned
         // by this rig; callers draw it immediately and must not dispose it.
@@ -148,8 +150,10 @@ namespace UsagePeek
                 : 0f;
             if (pettingProgress >= 0f)
                 blink = Math.Max(blink, (float)Math.Sin(Math.Min(1f, pettingProgress) * Math.PI) * 0.92f);
+#if USAGEPEEK_QA
             if (EyelidClosureForTesting.HasValue)
                 blink = Math.Max(0f, Math.Min(1f, EyelidClosureForTesting.Value));
+#endif
 
             for (int joint = 0; joint < bones.Length; joint++)
             {
@@ -469,7 +473,11 @@ namespace UsagePeek
             float closure = blink;
             float span = profile.MaximumU - profile.MinimumU;
             float spanCoverage = 1f;
+#if USAGEPEEK_QA
             float closingRoll = ClosingRollForTesting.HasValue ? ClosingRollForTesting.Value : faceRoll;
+#else
+            float closingRoll = faceRoll;
+#endif
             bool useFaceRoll = !float.IsNaN(closingRoll);
             if (useFaceRoll)
             {
@@ -1218,6 +1226,7 @@ namespace UsagePeek
             return eye;
         }
 
+#if USAGEPEEK_QA
         internal PointF GetJointPositionForTesting(string name)
         {
             if (rendered == null) throw new InvalidOperationException("Render a pose first.");
@@ -1230,6 +1239,7 @@ namespace UsagePeek
             }
             throw new ArgumentException("Unknown rig joint.", "name");
         }
+#endif
 
         // Input coordinates are pixels of the original PNG, before cropping,
         // padding or skinning. The result belongs to the current Render surface.

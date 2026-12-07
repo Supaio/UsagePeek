@@ -31,11 +31,8 @@ namespace UsagePeek
         private static readonly int[] DockPillWidths = { 84, 90, 114, 120, 108 };
 
         private readonly PillLabelControl planPill;
-        private readonly UsageDetailsControl totalsPanel;
-        private readonly UsageDetailsControl detailsPanel;
         private readonly GlassLabel statusLabel;
         private readonly GlyphButtonControl refreshButton;
-        private readonly GlyphButtonControl currencyButton;
         private readonly GlyphButtonControl repairButton;
         private readonly GlyphButtonControl modelUsageButton;
         private readonly GlyphButtonControl settingsButton;
@@ -49,16 +46,12 @@ namespace UsagePeek
         private readonly Timer countdownTimer;
         private readonly Panel sidebar;
         private readonly Panel codexPanel;
-        private readonly Panel pageHeader;
         private readonly Panel trendPage;
-        private readonly Panel ledgerPage;
         private readonly SurfacePanel chartCard;
         private readonly GlassLabel chartTitleLabel;
         private readonly GlassLabel sourceTitle;
         private readonly GlyphButtonControl statusButton;
         private readonly GlyphButtonControl dashboardButton;
-        private readonly GlyphButtonControl trendTab;
-        private readonly GlyphButtonControl ledgerTab;
         private readonly GlyphButtonControl heatmapRange;
         private readonly GlyphButtonControl tpsRange;
         private readonly GlyphButtonControl sessionRange;
@@ -69,21 +62,22 @@ namespace UsagePeek
         private readonly UsageSourceButton[] sourceButtons = new UsageSourceButton[DockSourceCount];
         private readonly ToolTip sourceToolTip = new ToolTip();
         private readonly QuotaHistory quotaHistory;
-        private readonly AnimatedSegmentChrome pageTabChrome;
         private readonly AnimatedSegmentChrome chartRangeChrome;
         private readonly AnimatedSegmentChrome liveStyleChrome;
         private readonly AnimatedSegmentChrome dockThumbChrome;
         private bool dockAnimating;
         private bool additionalHandlesWarmed;
+        private bool planPillShown;
         private int suppressDeactivateUntilTick;
         private UsageSource currentSource;
         private UsageSnapshot currentSnapshot;
         private bool systemRoundedCorners;
-        private bool ledgerSelected;
         private bool heatmapSelected = true;
         private bool quotaChartDirty = true;
         private bool readingQuotaChart;
         private DateTime quotaChartReadAtUtc;
+        private int appliedExtraBodyHeight;
+        private Size lastAvailableViewport;
 
         public event EventHandler RefreshRequested;
         public event EventHandler CurrencyToggleRequested;
@@ -100,7 +94,7 @@ namespace UsagePeek
         {
             get
             {
-                return Visible && currentSource == UsageSource.Codex && !ledgerSelected &&
+                return Visible && currentSource == UsageSource.Codex &&
                     !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps;
             }
         }
@@ -121,16 +115,6 @@ namespace UsagePeek
                 return Visible && currentSource == UsageSource.ClaudeCode &&
                     additionalUsagePanel != null && additionalUsagePanel.IsClaudeCodeLiveChartVisible;
             }
-        }
-
-        public SourceQuotaSnapshot CurrentAntigravityQuota
-        {
-            get { return additionalUsagePanel == null ? null : additionalUsagePanel.CurrentAntigravityQuota; }
-        }
-
-        public SourceQuotaSnapshot CurrentClaudeCodeQuota
-        {
-            get { return additionalUsagePanel == null ? null : additionalUsagePanel.CurrentClaudeCodeQuota; }
         }
 
         public AdditionalUsageTotals CurrentAntigravityTotals
@@ -225,22 +209,6 @@ namespace UsagePeek
             planPill = new PillLabelControl { Visible = false };
             Controls.Add(planPill);
 
-            pageHeader = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
-            pageHeader.Paint += PaintPageHeaderChrome;
-            Controls.Add(pageHeader);
-            pageTabChrome = new AnimatedSegmentChrome(pageHeader, delegate
-            {
-                pageHeader.Invalidate();
-                if (trendTab != null) trendTab.Invalidate();
-                if (ledgerTab != null) ledgerTab.Invalidate();
-            });
-
-            trendTab = CreatePageTab("用量走势", delegate { SelectCodexPage(false); });
-            ledgerTab = CreatePageTab("累计与估值", delegate { SelectCodexPage(true); });
-            trendTab.Selected = true;
-            trendTab.TabIndex = 0;
-            ledgerTab.TabIndex = 1;
-
             pinButton = new GlyphButtonControl("置顶", false)
             {
                 VisualStyle = GlyphButtonStyle.CircleIcon,
@@ -287,8 +255,7 @@ namespace UsagePeek
             codexPanel = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
             Controls.Add(codexPanel);
             trendPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
-            ledgerPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
-            codexPanel.Controls.AddRange(new Control[] { trendPage, ledgerPage });
+            codexPanel.Controls.Add(trendPage);
 
             // Tier 1: Wide Quota + Token KPI Card (left) & Account + Reset Credit Card (right)
             quotaHeroCard = new GlassQuotaHeroCard();
@@ -296,8 +263,8 @@ namespace UsagePeek
             trendPage.Controls.Add(quotaHeroCard);
             trendPage.Controls.Add(accountCard);
 
-            // Tier 2: Full-width Cost Estimate + 18-Bar Monochrome Sparkline
-            costSparklineCard = new GlassCostSparklineCard();
+            // Tier 2: Full-width Cost Estimate + 18-Bar Monochrome Sparkline + Expandable Details
+            costSparklineCard = new GlassCostSparklineCard { SourceMode = CostCardSourceMode.Codex };
             costSparklineCard.EstimateAuditRequested += delegate
             {
                 EventHandler handler = EstimateAuditRequested;
@@ -308,7 +275,11 @@ namespace UsagePeek
                 EventHandler handler = CurrencyToggleRequested;
                 if (handler != null) handler(this, EventArgs.Empty);
             };
-            sourceToolTip.SetToolTip(costSparklineCard, "点击左侧查看估值对账 · 点击右侧切换 USD / CNY");
+            costSparklineCard.DetailsExpandedChanged += delegate
+            {
+                if (currentSource == UsageSource.Codex) UpdateExpandedLayout();
+            };
+            sourceToolTip.SetToolTip(costSparklineCard, "点击左侧查看估值对账 · 拖动中部查看历史 · 点击右侧切换币种或展开明细");
             trendPage.Controls.Add(costSparklineCard);
 
             // Tier 3: Full-width Token Activity Heatmap / Live TPS / 5h / 7d Glass Card
@@ -356,31 +327,8 @@ namespace UsagePeek
             SelectLiveStyle(LiveChartStyle.Candlesticks);
             SelectHeatmapMode();
 
-            trendPage.TabIndex = ledgerPage.TabIndex = 10;
+            trendPage.TabIndex = 10;
             historyButton.TabIndex = 6;
-
-            // --- Ledger Page (Cumulative Valuation & Detailed Credits) ---
-            totalsPanel = new UsageDetailsControl(true);
-            totalsPanel.EstimateAuditRequested += delegate
-            {
-                EventHandler handler = EstimateAuditRequested;
-                if (handler != null) handler(this, EventArgs.Empty);
-            };
-            ledgerPage.Controls.Add(totalsPanel);
-            detailsPanel = new UsageDetailsControl(false);
-            ledgerPage.Controls.Add(detailsPanel);
-
-            currencyButton = new GlyphButtonControl("USD  ·  换算", false)
-            {
-                VisualStyle = GlyphButtonStyle.GlassPill,
-                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Regular)
-            };
-            currencyButton.Click += delegate
-            {
-                EventHandler handler = CurrencyToggleRequested;
-                if (handler != null) handler(this, EventArgs.Empty);
-            };
-            detailsPanel.Controls.Add(currencyButton);
 
             // --- Codex Footer Bar ---
             statusLabel = CreateLabel(codexPanel, "正在准备读取…", Rectangle.Empty, 9.2f, false);
@@ -467,6 +415,7 @@ namespace UsagePeek
                 if (handler != null) handler(this, EventArgs.Empty);
             };
             additionalUsagePanel.LiveChartVisibilityChanged += delegate { OnLiveChartVisibilityChanged(); };
+            additionalUsagePanel.ContentHeightChanged += delegate { UpdateExpandedLayout(); };
             Controls.Add(additionalUsagePanel);
 
             // Persistent bottom-right circular glass Settings button across all 5 sources
@@ -486,10 +435,8 @@ namespace UsagePeek
             sidebar.MouseDown += HandleSidebarMouseDown;
             codexPanel.MouseDown += DragWindow;
             trendPage.MouseDown += DragWindow;
-            ledgerPage.MouseDown += DragWindow;
             chartCard.MouseDown += DragWindow;
             additionalUsagePanel.MouseDown += DragWindow;
-            pageHeader.MouseDown += DragWindow;
             sourceTitle.MouseDown += DragWindow;
             KeyDown += delegate(object sender, KeyEventArgs args)
             {
@@ -505,8 +452,7 @@ namespace UsagePeek
             countdownTimer.Tick += delegate
             {
                 if (!Visible || currentSource != UsageSource.Codex) return;
-                if (!ledgerSelected) quotaHeroCard.Invalidate();
-                else detailsPanel.Invalidate();
+                quotaHeroCard.Invalidate();
             };
             countdownTimer.Start();
 
@@ -550,7 +496,6 @@ namespace UsagePeek
             bool showGeminiWeb = source == UsageSource.GeminiWeb;
             bool showAntigravity = source == UsageSource.Antigravity;
             bool showClaudeCode = source == UsageSource.ClaudeCode;
-            bool showTabs = showCodex || showGeminiWeb || showAntigravity || showClaudeCode;
 
             SuspendLayout();
             try
@@ -561,20 +506,16 @@ namespace UsagePeek
                 sourceTitle.Text = sourceButtons[(int)source].Text;
                 sourceTitle.AccessibleName = "当前用量来源 · " + sourceButtons[(int)source].Text;
                 codexPanel.Visible = showCodex;
-                pageHeader.Visible = showTabs;
-                trendTab.Visible = showTabs;
-                ledgerTab.Visible = showTabs;
                 additionalUsagePanel.SetSource(source);
-                if (showGeminiWeb) additionalUsagePanel.SetGeminiWebPage(ledgerSelected);
-                if (showAntigravity) additionalUsagePanel.SetAntigravityPage(ledgerSelected);
-                if (showClaudeCode) additionalUsagePanel.SetClaudeCodePage(ledgerSelected);
                 UpdateHeaderPlanPill();
                 UpdateSourceHeaderAndBody();
-                SyncPageTabThumb(false);
-                pageHeader.Invalidate();
                 settingsButton.BringToFront();
             }
             finally { ResumeLayout(true); }
+            if (CurrentExtraBodyHeight() != appliedExtraBodyHeight)
+            {
+                UpdateExpandedLayout();
+            }
             AnimateDockToCurrentSource(UiMotion.ShouldAnimate(sidebar));
             if (showCodex)
             {
@@ -604,48 +545,6 @@ namespace UsagePeek
             };
             parent.Controls.Add(label);
             return label;
-        }
-
-        private GlyphButtonControl CreatePageTab(string name, EventHandler select)
-        {
-            GlyphButtonControl tab = new GlyphButtonControl(name, false)
-            {
-                VisualStyle = GlyphButtonStyle.Segment,
-                ExternalSegmentThumb = true,
-                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold),
-                AccessibleRole = AccessibleRole.PageTab
-            };
-            tab.Click += select;
-            pageHeader.Controls.Add(tab);
-            return tab;
-        }
-
-        private void SelectCodexPage(bool showLedger)
-        {
-            if (ledgerSelected == showLedger) return;
-            ledgerSelected = showLedger;
-            codexPanel.SuspendLayout();
-            trendPage.Visible = !showLedger;
-            ledgerPage.Visible = showLedger;
-            trendTab.Selected = !showLedger;
-            ledgerTab.Selected = showLedger;
-            ApplyChartSwitcherLayout();
-            codexPanel.ResumeLayout(false);
-            if (additionalUsagePanel != null)
-            {
-                additionalUsagePanel.SetGeminiWebPage(showLedger);
-                additionalUsagePanel.SetAntigravityPage(showLedger);
-                additionalUsagePanel.SetClaudeCodePage(showLedger);
-            }
-            SyncPageTabThumb(true);
-            pageHeader.Invalidate();
-            AutoScrollPosition = Point.Empty;
-            if (!showLedger)
-            {
-                LoadQuotaChart();
-                if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
-            }
-            OnLiveChartVisibilityChanged();
         }
 
         private GlyphButtonControl CreateHeatmapTab(string text, string displayText, string description)
@@ -748,14 +647,6 @@ namespace UsagePeek
             SyncLiveStyleThumb(false);
             LoadQuotaChart();
             OnLiveChartVisibilityChanged();
-        }
-
-        private void SyncPageTabThumb(bool allowAnimate)
-        {
-            if (pageTabChrome == null || pageHeader == null) return;
-            float x = ledgerSelected ? 79f : 2f;
-            float width = ledgerSelected ? 81f : 75f;
-            pageTabChrome.SetTarget(x, width, allowAnimate);
         }
 
         private void GetChartRangeLayout(int cardWidth, bool weeklyOnly, out int trackX, out int trackW, out int[] xs, out int[] ws)
@@ -912,7 +803,7 @@ namespace UsagePeek
 
         private void UpdateLiveStyleVisibility()
         {
-            bool show = !ledgerSelected && !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps;
+            bool show = !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps;
             foreach (GlyphButtonControl tab in liveStyleTabs)
             {
                 tab.Visible = show;
@@ -963,18 +854,6 @@ namespace UsagePeek
             e.Graphics.Restore(state);
         }
 
-        private void PaintPageHeaderChrome(object sender, PaintEventArgs e)
-        {
-            if (!pageHeader.Visible) return;
-            GraphicsState state = e.Graphics.Save();
-            UiDrawing.BeginLogicalPaint(pageHeader, e.Graphics);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            int w = UiDrawing.LogicalWidth(pageHeader);
-            int h = UiDrawing.LogicalHeight(pageHeader);
-            pageTabChrome.Paint(e.Graphics, new Rectangle(0, 1, Math.Max(4, w - 1), Math.Max(4, h - 2)), 13, 11);
-            e.Graphics.Restore(state);
-        }
-
         private void PaintChartCardChrome(object sender, PaintEventArgs e)
         {
             GraphicsState state = e.Graphics.Save();
@@ -987,7 +866,7 @@ namespace UsagePeek
             GetChartRangeLayout(w, weeklyOnly, out trackX, out trackW, out xs, out ws);
             chartRangeChrome.Paint(e.Graphics, new Rectangle(trackX, 11, trackW, 28), 14, 12);
 
-            if (!ledgerSelected && !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps && w > 240)
+            if (!heatmapSelected && activity.Period == UsageChartPeriod.LiveTps && w > 240)
             {
                 int styleTrackX = Math.Max(164, trackX - 8 - 142);
                 liveStyleChrome.Paint(e.Graphics, new Rectangle(styleTrackX, 11, 142, 28), 14, 12);
@@ -1079,97 +958,84 @@ namespace UsagePeek
 
         private void UpdateHeaderPlanPill()
         {
+            if (planPill == null) return;
+            bool show = false;
+            string planText = null;
+            Color planAccent = UiColors.Accent;
+
             if (currentSource == UsageSource.Codex)
             {
                 if (currentSnapshot != null && !string.IsNullOrWhiteSpace(currentSnapshot.PlanType))
                 {
-                    planPill.Visible = true;
-                    Color accent = currentSnapshot.Primary == null && currentSnapshot.Secondary == null
+                    show = true;
+                    planText = currentSnapshot.PlanType.Trim();
+                    planAccent = currentSnapshot.Primary == null && currentSnapshot.Secondary == null
                         ? UiColors.Accent : UiDrawing.UsageColor(HighestUsage(currentSnapshot));
-                    planPill.SetValue(currentSnapshot.PlanType, accent);
                 }
-                else
-                {
-                    planPill.Visible = false;
-                }
-                PositionHeaderTitleAndPlanPill();
-                return;
             }
-            if (currentSource == UsageSource.GeminiWeb)
+            else if (currentSource == UsageSource.GeminiWeb)
             {
                 UsageSnapshot gw = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentGeminiWebQuota;
                 if (gw != null && !string.IsNullOrWhiteSpace(gw.PlanType))
                 {
-                    planPill.Visible = true;
-                    Color accent = gw.Primary == null && gw.Secondary == null
+                    show = true;
+                    planText = gw.PlanType.Trim();
+                    planAccent = gw.Primary == null && gw.Secondary == null
                         ? UiColors.Accent : UiDrawing.UsageColor(HighestUsage(gw));
-                    planPill.SetValue(gw.PlanType, accent);
                 }
-                else
-                {
-                    planPill.Visible = false;
-                }
-                PositionHeaderTitleAndPlanPill();
-                return;
             }
-            if (currentSource == UsageSource.Antigravity)
+            else if (currentSource == UsageSource.Antigravity)
             {
                 SourceQuotaSnapshot ag = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentAntigravityQuota;
                 if (ag != null && !string.IsNullOrWhiteSpace(ag.PlanType))
                 {
-                    planPill.Visible = true;
-                    planPill.SetValue(ag.PlanType, ResolveAntigravityPlanAccent(ag));
+                    show = true;
+                    planText = ag.PlanType.Trim();
+                    planAccent = ResolveAntigravityPlanAccent(ag);
                 }
-                else
-                {
-                    planPill.Visible = false;
-                }
-                PositionHeaderTitleAndPlanPill();
-                return;
             }
-            if (currentSource == UsageSource.ClaudeCode)
+            else if (currentSource == UsageSource.ClaudeCode)
             {
                 UsageSnapshot cc = BuildClaudeCodeUsageSnapshot();
                 if (cc != null && !string.IsNullOrWhiteSpace(cc.PlanType))
                 {
-                    planPill.Visible = true;
-                    Color accent = cc.Primary == null && cc.Secondary == null
+                    show = true;
+                    planText = cc.PlanType.Trim();
+                    planAccent = cc.Primary == null && cc.Secondary == null
                         ? UiColors.Accent : UiDrawing.UsageColor(HighestUsage(cc));
-                    planPill.SetValue(cc.PlanType, accent);
                 }
-                else
-                {
-                    planPill.Visible = false;
-                }
-                PositionHeaderTitleAndPlanPill();
-                return;
             }
-            if (currentSource == UsageSource.UstcDeepSeek)
+            else if (currentSource == UsageSource.UstcDeepSeek)
             {
-                planPill.Visible = true;
-                planPill.SetValue("待接入", UiColors.Muted);
-                PositionHeaderTitleAndPlanPill();
-                return;
+                show = true;
+                planText = "待接入";
+                planAccent = UiColors.Muted;
             }
-            planPill.Visible = false;
+
+            planPillShown = show;
+            if (show)
+            {
+                planPill.SetValue(planText, planAccent);
+            }
+            planPill.Visible = show;
             PositionHeaderTitleAndPlanPill();
         }
 
         private void PositionHeaderTitleAndPlanPill()
         {
             if (sourceTitle == null || planPill == null) return;
-            bool hasTabs = currentSource != UsageSource.UstcDeepSeek;
-            int maxRight = hasTabs ? 308 : (DashboardWidth - ContentInset - 72);
+            int maxRight = DashboardWidth - ContentInset - 72;
             int startX = 108;
             int measuredTitleW = UiDrawing.MeasureCrispText(sourceTitle.Text ?? string.Empty, "Microsoft YaHei UI", 11.8f, FontStyle.Bold).Width + 4;
-            int desiredPillW = planPill.Visible ? Math.Min(122, planPill.MeasureRequiredWidth()) : 0;
-            int minPillRoom = planPill.Visible ? Math.Min(desiredPillW, 88) + 6 : 0;
+            bool showPill = planPillShown;
+            int desiredPillW = showPill ? Math.Min(122, planPill.MeasureRequiredWidth()) : 0;
+            int minPillRoom = showPill ? Math.Min(desiredPillW, 88) + 6 : 0;
             int maxTitleW = Math.Max(60, maxRight - startX - minPillRoom);
             int titleW = Math.Max(46, Math.Min(maxTitleW, measuredTitleW));
-            int pillW = planPill.Visible ? Math.Max(50, Math.Min(desiredPillW, maxRight - startX - titleW - 6)) : 0;
+            int pillW = showPill ? Math.Max(50, Math.Min(desiredPillW, maxRight - startX - titleW - 6)) : 50;
             SetBounds(sourceTitle, startX, 12, titleW, 30);
-            if (planPill.Visible)
-                SetBounds(planPill, startX + titleW + 6, 14, pillW, 26);
+            SetBounds(planPill, startX + titleW + 6, 14, pillW, 26);
+            planPill.Visible = showPill;
         }
 
         private static Color ResolveAntigravityPlanAccent(SourceQuotaSnapshot snapshot)
@@ -1198,7 +1064,7 @@ namespace UsagePeek
 
         private async void LoadQuotaChart()
         {
-            if (quotaHistory == null || !quotaChartDirty || readingQuotaChart || ledgerSelected ||
+            if (quotaHistory == null || !quotaChartDirty || readingQuotaChart ||
                 heatmapSelected || !Visible || currentSource != UsageSource.Codex ||
                 (activity.Period != UsageChartPeriod.SessionQuota && activity.Period != UsageChartPeriod.WeeklyQuota))
                 return;
@@ -1219,6 +1085,7 @@ namespace UsagePeek
             if (!IsDisposed && !Disposing) LoadQuotaChart();
         }
 
+#if USAGEPEEK_QA
         internal void SetQuotaChartHistory(IList<QuotaHistorySample> samples, DateTime untilUtc)
         {
             activity.SetQuotaHistory(samples, untilUtc);
@@ -1277,9 +1144,89 @@ namespace UsagePeek
             additionalUsagePanel.PollGeminiWebCacheForTesting();
         }
 
+        internal GlassCostSparklineCard ActiveCostCardForTesting
+        {
+            get
+            {
+                if (currentSource == UsageSource.Codex) return costSparklineCard;
+                return additionalUsagePanel == null ? null : additionalUsagePanel.ActiveCostCardForTesting;
+            }
+        }
+
+        internal GlassAccountCard ActiveAccountCardForTesting
+        {
+            get
+            {
+                if (currentSource == UsageSource.Codex) return accountCard;
+                return additionalUsagePanel == null ? null : additionalUsagePanel.ActiveAccountCardForTesting;
+            }
+        }
+#endif
+
+        private int CurrentExtraBodyHeight()
+        {
+            if (currentSource == UsageSource.Codex)
+            {
+                return costSparklineCard == null
+                    ? 0
+                    : Math.Max(0, costSparklineCard.PreferredLogicalHeight - GlassCostSparklineCard.CollapsedHeight);
+            }
+            if (currentSource == UsageSource.Antigravity || currentSource == UsageSource.ClaudeCode)
+            {
+                return additionalUsagePanel == null ? 0 : additionalUsagePanel.ExtraLogicalHeight;
+            }
+            return 0;
+        }
+
+        protected override Size GetContentSize(Size scaledDesignSize, Size availableSize)
+        {
+            lastAvailableViewport = availableSize;
+            int extra = CurrentExtraBodyHeight();
+            if (extra <= 0) return scaledDesignSize;
+            return new Size(scaledDesignSize.Width, scaledDesignSize.Height + ScaleLogical(extra));
+        }
+
         protected override void OnWorkingAreaFitted()
         {
             LayoutDashboard();
+        }
+
+        private void UpdateExpandedLayout()
+        {
+            if (IsDisposed || Disposing || additionalUsagePanel == null) return;
+            int extra = CurrentExtraBodyHeight();
+            appliedExtraBodyHeight = extra;
+            if (Visible && IsHandleCreated)
+            {
+                Rectangle area = Screen.FromControl(this).WorkingArea;
+                FitToWorkingArea(area);
+                int bottomOverflow = Bottom - (area.Bottom - 8);
+                if (bottomOverflow > 0)
+                {
+                    Top = Math.Max(area.Top + 8, Top - bottomOverflow);
+                }
+            }
+            else if (lastAvailableViewport.Width > 0 && lastAvailableViewport.Height > 0)
+            {
+                FitToWorkingArea(new Rectangle(0, 0, lastAvailableViewport.Width + 16, lastAvailableViewport.Height + 16));
+            }
+            else
+            {
+                SuspendLayout();
+                try
+                {
+                    if (AutoScroll)
+                    {
+                        AutoScrollPosition = Point.Empty;
+                        AutoScrollMinSize = Size.Empty;
+                    }
+                    ClientSize = new Size(ScaleLogical(DashboardWidth), ScaleLogical(DashboardHeight + extra));
+                    LayoutDashboard();
+                }
+                finally { ResumeLayout(true); }
+            }
+            UpdateRoundedRegion();
+            Invalidate(true);
         }
 
         private bool IsWeeklyOnly()
@@ -1292,14 +1239,21 @@ namespace UsagePeek
         private void UpdateSourceHeaderAndBody()
         {
             PositionHeaderTitleAndPlanPill();
-            int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 128 : BodyHeight;
-            Rectangle targetPanel = new Rectangle(ScaleLogical(ContentInset), ScaleLogical(BodyTop),
-                ScaleLogical(ContentWidth), ScaleLogical(sourceHeight));
+            int sourceHeight = currentSource == UsageSource.UstcDeepSeek
+                ? 128
+                : BodyHeight + (additionalUsagePanel == null ? 0 : additionalUsagePanel.ExtraLogicalHeight);
+            Rectangle targetPanel = new Rectangle(
+                ScaleLogical(ContentInset) + AutoScrollPosition.X,
+                ScaleLogical(BodyTop) + AutoScrollPosition.Y,
+                ScaleLogical(ContentWidth),
+                ScaleLogical(sourceHeight));
             if (additionalUsagePanel.Bounds != targetPanel)
             {
                 additionalUsagePanel.Bounds = targetPanel;
                 additionalUsagePanel.Arrange(DpiScaleFactor);
             }
+            int activeExtra = CurrentExtraBodyHeight();
+            SetBounds(settingsButton, DashboardWidth - ContentInset - 34, BodyTop + 554 + activeExtra - 2, 34, 34);
             settingsButton.BringToFront();
         }
 
@@ -1307,12 +1261,16 @@ namespace UsagePeek
         {
             if (additionalUsagePanel == null) return;
 
+            int codexCostH = costSparklineCard == null
+                ? GlassCostSparklineCard.CollapsedHeight
+                : costSparklineCard.PreferredLogicalHeight;
+            int codexExtra = Math.Max(0, codexCostH - GlassCostSparklineCard.CollapsedHeight);
+            int activeExtra = CurrentExtraBodyHeight();
+            appliedExtraBodyHeight = activeExtra;
+
             // Row 1: Top bar
             SetBounds(historyButton, ContentInset, 12, 88, 30);
             PositionHeaderTitleAndPlanPill();
-            SetBounds(pageHeader, 312, 12, 162, 30);
-            SetBounds(trendTab, 2, 2, 75, 26);
-            SetBounds(ledgerTab, 79, 2, 81, 26);
             SetBounds(pinButton, DashboardWidth - ContentInset - 66, 12, 30, 30);
             SetBounds(closeButton, DashboardWidth - ContentInset - 30, 12, 30, 30);
 
@@ -1324,47 +1282,42 @@ namespace UsagePeek
             }
 
             // Row 3: Codex 3-tier Liquid Glass Bento
-            SetBounds(codexPanel, ContentInset, BodyTop, ContentWidth, BodyHeight);
-            SetBounds(trendPage, 0, 0, ContentWidth, 544);
-            SetBounds(ledgerPage, 0, 0, ContentWidth, 544);
+            SetBounds(codexPanel, ContentInset, BodyTop, ContentWidth, BodyHeight + codexExtra);
+            SetBounds(trendPage, 0, 0, ContentWidth, 544 + codexExtra);
 
             const int heroW = 352;
             const int heroH = 180;
             SetBounds(quotaHeroCard, 0, 0, heroW, heroH);
             SetBounds(accountCard, heroW + BentoGap, 0, ContentWidth - heroW - BentoGap, heroH);
 
-            SetBounds(costSparklineCard, 0, heroH + BentoGap, ContentWidth, 110);
+            SetBounds(costSparklineCard, 0, heroH + BentoGap, ContentWidth, codexCostH);
 
-            const int chartTop = heroH + BentoGap + 110 + BentoGap; // 310
+            int chartTop = heroH + BentoGap + codexCostH + BentoGap;
             const int chartH = 232;
             SetBounds(chartCard, 0, chartTop, ContentWidth, chartH);
             SetBounds(chartTitleLabel, 16, 12, 166, 26);
             SetBounds(heatmapControl, 16, 46, ContentWidth - 32, chartH - 56);
             SetBounds(activity, 16, 44, ContentWidth - 32, chartH - 50);
 
-            // Ledger page
-            SetBounds(totalsPanel, 0, 0, ContentWidth, 98);
-            SetBounds(detailsPanel, 0, 108, ContentWidth, 426);
-            SetBounds(currencyButton, ContentWidth - 148, 12, 132, 32);
-
             // Codex footer row (aligned cleanly with persistent settingsButton at bottom-right)
-            const int footerY = 554;
-            SetBounds(statusLabel, 2, footerY, 144, 30);
-            SetBounds(statusButton, 150, footerY, 88, 30);
-            SetBounds(dashboardButton, 244, footerY, 88, 30);
-            SetBounds(modelUsageButton, 338, footerY, 84, 30);
-            SetBounds(repairButton, 338, footerY, 84, 30);
-            SetBounds(refreshButton, ContentWidth - 78, footerY - 2, 34, 34);
+            int codexFooterY = 554 + codexExtra;
+            SetBounds(statusLabel, 2, codexFooterY, 144, 30);
+            SetBounds(statusButton, 150, codexFooterY, 88, 30);
+            SetBounds(dashboardButton, 244, codexFooterY, 88, 30);
+            SetBounds(modelUsageButton, 338, codexFooterY, 84, 30);
+            SetBounds(repairButton, 338, codexFooterY, 84, 30);
+            SetBounds(refreshButton, ContentWidth - 78, codexFooterY - 2, 34, 34);
 
             // Persistent circular glass Settings icon button (bottom-right of MainForm)
-            SetBounds(settingsButton, DashboardWidth - ContentInset - 34, BodyTop + footerY - 2, 34, 34);
+            SetBounds(settingsButton, DashboardWidth - ContentInset - 34, BodyTop + 554 + activeExtra - 2, 34, 34);
 
-            int sourceHeight = currentSource == UsageSource.UstcDeepSeek ? 128 : BodyHeight;
+            int sourceHeight = currentSource == UsageSource.UstcDeepSeek
+                ? 128
+                : BodyHeight + additionalUsagePanel.ExtraLogicalHeight;
             SetBounds(additionalUsagePanel, ContentInset, BodyTop, ContentWidth, sourceHeight);
             additionalUsagePanel.Arrange(DpiScaleFactor);
 
             ApplyChartSwitcherLayout();
-            SyncPageTabThumb(false);
             SyncChartRangeThumb(false);
             SyncLiveStyleThumb(false);
             settingsButton.BringToFront();
@@ -1372,13 +1325,21 @@ namespace UsagePeek
 
         private void SetBounds(Control control, int x, int y, int width, int height)
         {
-            control.Bounds = new Rectangle(ScaleLogical(x), ScaleLogical(y), ScaleLogical(width), ScaleLogical(height));
+            int offsetX = control.Parent == this ? AutoScrollPosition.X : 0;
+            int offsetY = control.Parent == this ? AutoScrollPosition.Y : 0;
+            control.Bounds = new Rectangle(
+                ScaleLogical(x) + offsetX,
+                ScaleLogical(y) + offsetY,
+                ScaleLogical(width),
+                ScaleLogical(height));
         }
 
+#if USAGEPEEK_QA
         internal void RequestSettingsForTesting()
         {
             RequestSettings();
         }
+#endif
 
         private void RequestSettings()
         {
@@ -1462,6 +1423,7 @@ namespace UsagePeek
         {
             Screen screen = Screen.FromPoint(Cursor.Position);
             PrepareForScreen(screen);
+            UpdateHeaderPlanPill();
             Rectangle workArea = screen.WorkingArea;
             Location = new Point(
                 Math.Max(workArea.Left + 8, workArea.Right - Width - 12),
@@ -1489,6 +1451,7 @@ namespace UsagePeek
         {
             Screen screen = Screen.FromRectangle(anchor);
             PrepareForScreen(screen);
+            UpdateHeaderPlanPill();
             Rectangle workArea = screen.WorkingArea;
             int left = anchor.Left - Width - 14;
             if (left < workArea.Left + 8) left = anchor.Right + 14;
@@ -1532,18 +1495,9 @@ namespace UsagePeek
             }
         }
 
-        public void SetRepairing(bool repairing)
-        {
-            if (repairing) repairButton.Visible = true;
-            repairButton.Enabled = !repairing;
-            repairButton.DisplayText = repairing ? "检测中…" : "连接帮助";
-            refreshButton.Enabled = !repairing;
-        }
-
         public void SetCurrencyLoading(bool loading)
         {
-            currencyButton.Enabled = !loading;
-            if (loading) currencyButton.DisplayText = "正在读取汇率…";
+            costSparklineCard.SetCurrencyLoading(loading);
             if (additionalUsagePanel != null) additionalUsagePanel.SetCurrencyLoading(loading);
         }
 
@@ -1552,12 +1506,6 @@ namespace UsagePeek
             CurrencyDisplayState safe = state ?? new CurrencyDisplayState();
             accountCard.SetCurrency(safe);
             costSparklineCard.SetCurrency(safe);
-            totalsPanel.SetCurrency(safe);
-            detailsPanel.SetCurrency(safe);
-            currencyButton.Enabled = true;
-            currencyButton.DisplayText = safe.ShowCny && safe.UsdToCnyRate.HasValue
-                ? "CNY  ·  " + safe.UsdToCnyRate.Value.ToString("0.00")
-                : "USD  ·  换算";
             if (additionalUsagePanel != null) additionalUsagePanel.SetCurrencyState(safe);
         }
 
@@ -1584,8 +1532,6 @@ namespace UsagePeek
             accountCard.SetSnapshot(snapshot);
             costSparklineCard.SetSnapshot(snapshot);
             heatmapControl.SetSnapshot(snapshot);
-            totalsPanel.SetSnapshot(snapshot);
-            detailsPanel.SetSnapshot(snapshot);
             activity.SetSnapshot(snapshot);
             modelUsageButton.Enabled = HasModelUsage(snapshot);
 
@@ -1632,8 +1578,6 @@ namespace UsagePeek
                 accountCard.SetSnapshot(null);
                 costSparklineCard.SetSnapshot(null);
                 heatmapControl.SetSnapshot(null);
-                totalsPanel.SetSnapshot(null);
-                detailsPanel.SetSnapshot(null);
                 activity.SetSnapshot(null);
                 modelUsageButton.Enabled = false;
             }
@@ -1646,7 +1590,6 @@ namespace UsagePeek
                 if (countdownTimer != null) countdownTimer.Dispose();
                 UiMotionHub.Unregister(dockThumbChrome);
                 if (dockThumbChrome != null) dockThumbChrome.Dispose();
-                if (pageTabChrome != null) pageTabChrome.Dispose();
                 if (chartRangeChrome != null) chartRangeChrome.Dispose();
                 if (liveStyleChrome != null) liveStyleChrome.Dispose();
                 sourceToolTip.Dispose();
@@ -1658,8 +1601,8 @@ namespace UsagePeek
         {
             if (chartCard == null || heatmapRange == null) return;
             bool weeklyOnly = IsWeeklyOnly();
-            heatmapRange.Visible = tpsRange.Visible = weeklyRange.Visible = !ledgerSelected;
-            sessionRange.Visible = !ledgerSelected && !weeklyOnly;
+            heatmapRange.Visible = tpsRange.Visible = weeklyRange.Visible = true;
+            sessionRange.Visible = !weeklyOnly;
             UpdateLiveStyleVisibility();
             if (weeklyOnly && !heatmapSelected && activity.Period == UsageChartPeriod.SessionQuota)
             {
@@ -1791,6 +1734,16 @@ namespace UsagePeek
 
         protected override void OnDpiScaleChanged()
         {
+            if (!Visible)
+            {
+                lastAvailableViewport = Size.Empty;
+                int extra = CurrentExtraBodyHeight();
+                appliedExtraBodyHeight = extra;
+                if (extra > 0)
+                {
+                    ClientSize = new Size(ScaleLogical(DashboardWidth), ScaleLogical(DashboardHeight + extra));
+                }
+            }
             FinishDockAnimation();
             LayoutDashboard();
             UpdateRoundedRegion();

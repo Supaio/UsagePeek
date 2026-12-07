@@ -516,10 +516,6 @@ internal static class RenderQa
                         AdditionalUsagePanel panel = FindByType<AdditionalUsagePanel>(form, null);
                         panel.SelectGwChartPeriod(UsageChartPeriod.WeeklyQuota);
                     }
-                    else if (string.Equals(mode, "gemini-web-ledger", StringComparison.OrdinalIgnoreCase))
-                    {
-                        FindByType<GlyphButtonControl>(form, "累计与估值").PerformClick();
-                    }
                 }
             }
             if (mode.StartsWith("antigravity", StringComparison.OrdinalIgnoreCase))
@@ -609,7 +605,7 @@ internal static class RenderQa
                 form.SetAntigravityPreviewForTesting(agQuota, agTotals, agCredits, CreateMarketHistory(nowUtc), nowUtc);
                 if (string.Equals(mode, "antigravity-ledger", StringComparison.OrdinalIgnoreCase))
                 {
-                    FindByType<GlyphButtonControl>(form, "累计与估值").PerformClick();
+                    form.ActiveCostCardForTesting.SetDetailsExpanded(true);
                 }
                 else if (string.Equals(mode, "antigravity-7d", StringComparison.OrdinalIgnoreCase))
                 {
@@ -787,7 +783,7 @@ internal static class RenderQa
                     form.SetClaudeCodePreviewForTesting(ccQuota, ccTotals, CreateMarketHistory(nowUtc), nowUtc, ccAccount);
                     if (string.Equals(mode, "claude-code-ledger", StringComparison.OrdinalIgnoreCase))
                     {
-                        FindByType<GlyphButtonControl>(form, "累计与估值").PerformClick();
+                        form.ActiveCostCardForTesting.SetDetailsExpanded(true);
                     }
                     else
                     {
@@ -839,10 +835,12 @@ internal static class RenderQa
                 }
             }
             if (string.Equals(mode, "ledger", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mode, "details", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(mode, "cny", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(mode, "large-values", StringComparison.OrdinalIgnoreCase))
             {
-                FindByType<GlyphButtonControl>(form, "累计与估值").PerformClick();
+                form.ActiveCostCardForTesting.SetDetailsExpanded(true);
+                form.ActiveAccountCardForTesting.ToggleExpiryDetailForTesting();
             }
             form.TopMost = false;
             Render(form, output, dpi);

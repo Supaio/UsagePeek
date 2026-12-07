@@ -61,17 +61,6 @@ namespace UsagePeek
             return result;
         }
 
-        public static string FormatShortHash(string value)
-        {
-            string normalized = NormalizeSha256(value);
-            if (normalized == null)
-            {
-                return "暂不可用";
-            }
-            return normalized.Substring(0, 12) + "…" +
-                normalized.Substring(normalized.Length - 12);
-        }
-
         private static string ToHex(byte[] hash)
         {
             StringBuilder builder = new StringBuilder(hash.Length * 2);

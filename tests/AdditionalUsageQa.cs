@@ -439,20 +439,27 @@ internal static class AdditionalUsageQa
         {
             throw new InvalidOperationException("The quota provider must not be called.");
         };
-        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => false, unexpected, unexpected) == null,
+        Func<bool> unexpectedDesktopCheck = delegate
+        {
+            throw new InvalidOperationException("The desktop process state must not be needed.");
+        };
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => false, unexpected, unexpectedDesktopCheck, unexpected) == null,
             "Antigravity refresh: offline skips desktop and CLI quota queries");
         bool online = true;
         Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => online, delegate
         {
             online = false;
             return null;
-        }, unexpected) == null,
+        }, unexpectedDesktopCheck, unexpected) == null,
             "Antigravity refresh: losing connectivity during the desktop read also skips CLI");
-        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => fetched, unexpected) == fetched,
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => fetched, unexpectedDesktopCheck, unexpected) == fetched,
             "Antigravity refresh: a usable desktop result takes precedence");
-        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => null, () => fetched) == fetched &&
-            SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => planOnly, () => null) == planOnly,
-            "Antigravity refresh: CLI can supply a missing quota and remains optional");
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => null, () => true, unexpected) == null &&
+            SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => planOnly, () => true, unexpected) == planOnly,
+            "Antigravity refresh: a running desktop with missing quotas never starts CLI");
+        Check(SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => null, () => false, () => fetched) == fetched &&
+            SourceQuotaStatusLine.ReadAntigravityQuota(() => true, () => planOnly, () => false, () => null) == planOnly,
+            "Antigravity refresh: CLI remains available once the desktop exits");
     }
 
     private static void VerifyAntigravityRefreshRecovery()
@@ -463,16 +470,18 @@ internal static class AdditionalUsageQa
             "{\"id\":\"gemini-5h\",\"remaining_fraction\":0.5205}]}]}}}";
         SourceQuotaSnapshot saved = SourceQuotaStatusLine.ParseAntigravityDesktop(null, desktop, now);
         SourceQuotaSnapshot cached = saved;
+        SourceQuotaSnapshot desktopResult = null;
         SourceQuotaSnapshot cliResult = null;
         bool online = false;
+        bool desktopRunning = true;
         int desktopCalls = 0;
         int cliCalls = 0;
         int saves = 0;
         Func<SourceQuotaSnapshot> read = () => SourceQuotaStatusLine.ReadAntigravityQuota(() => online, delegate
         {
             desktopCalls++;
-            return null;
-        }, delegate
+            return desktopResult;
+        }, () => desktopRunning, delegate
         {
             cliCalls++;
             return cliResult;
@@ -488,14 +497,21 @@ internal static class AdditionalUsageQa
         Check(refresh() == null && refresh() == null && desktopCalls == 0 && cliCalls == 0 && saves == 0 && saved == cached,
             "Antigravity refresh: repeated offline requests never query providers or replace the snapshot");
         online = true;
-        Check(refresh() == null && refresh() == null && desktopCalls == 2 && cliCalls == 2 && saves == 0 && saved == cached,
-            "Antigravity refresh: repeated provider failures leave the snapshot and history untouched");
+        Check(refresh() == null && refresh() == null && desktopCalls == 2 && cliCalls == 0 && saves == 0 && saved == cached,
+            "Antigravity refresh: repeated failures on a running desktop keep the snapshot and skip CLI");
+        desktopResult = SourceQuotaStatusLine.ParseAntigravityDesktop(null, desktop, now.AddSeconds(30));
+        SourceQuotaSnapshot recovered = refresh();
+        Check(recovered != null && recovered.ObservedAtUtc == now.AddSeconds(30) &&
+            desktopCalls == 3 && cliCalls == 0 && saves == 1,
+            "Antigravity refresh: the next successful desktop response updates the cache without CLI");
+        desktopResult = null;
+        desktopRunning = false;
         cliResult = SourceQuotaStatusLine.ParseAntigravityCli(cli, now.AddMinutes(1));
         SourceQuotaSnapshot refreshed = refresh();
         Check(refreshed != null && refreshed == saved && refreshed.ObservedAtUtc == now.AddMinutes(1) &&
             refreshed.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours).RemainingPercent == 52.05m &&
-            desktopCalls == 3 && cliCalls == 3 && saves == 1,
-            "Antigravity refresh: a manual request immediately saves a new sample after recovery");
+            desktopCalls == 4 && cliCalls == 1 && saves == 2,
+            "Antigravity refresh: a manual request can save a new CLI sample after the desktop exits");
     }
 
     private static void VerifyAntigravityPlan()

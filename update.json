@@ -1,6 +1,6 @@
 {
-  "version": "4.1.0",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.1.0/downloads/UsagePeek.exe",
-  "sha256": "C85182B6D83B9709D53218DC4D3AFA7A1CF25175F5107DB96D3C6B16C1453BB4",
-  "notes": "- 修复 Gemini 网页版「用量历史」打开 Codex 记录的问题。现在分别显示 Gemini 自己的 5 小时与 7 天额度历史。\n- 统一设置、用量历史日期筛选和托盘的菜单样式。改善长列表滚动提示、键盘选择和高 DPI 下的显示。\n- 换用横向青绿额度条图标，覆盖资源管理器、托盘和程序内的品牌图标。"
+  "version": "4.1.1",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.1.1/downloads/UsagePeek.exe",
+  "sha256": "405BA2EB8060CBE1ADD9A93D455EB776E519F57C96C2030E376F0642AC5A0CAA",
+  "notes": "- 将「累计与估值」并入主面板。点击成本卡的「明细」即可查看今天、昨天和近 30 天的 Token 与估算金额，并可在成本卡切换 USD／CNY 或打开估值对账。\n- 重置卡日期支持展开具体到期时间。系统从仍有效的记录中选取最早到期的一张。\n- 修复从桌宠打开主面板时会员标签移位的问题，以及设置窗口的绘制重影。\n- Antigravity 桌面版运行时通过桌面接口刷新额度，连接暂时不可用时沿用上次记录，避免弹出 CLI 窗口打断操作。\n- 清理旧界面和测试专用代码，无损压缩部分图片，并在 EXE 中附带第三方许可证声明。"
 }

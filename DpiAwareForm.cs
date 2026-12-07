@@ -71,6 +71,7 @@ namespace UsagePeek
         }
 
         protected bool EnableModalEntrance { get; set; }
+        protected bool DisablePopoverEntrance { get; set; }
         protected bool UseGlassBackdrop { get; set; }
         protected virtual bool DrawGlassOuterRim { get { return true; } }
         internal bool IsGlassBackdropActive { get; private set; }
@@ -87,11 +88,21 @@ namespace UsagePeek
             try
             {
                 UiTheme.Apply(this, args.WasDark);
-                UiTheme.ApplyTitleBar(this);
-                if (UseGlassBackdrop) IsGlassBackdropActive = UiTheme.TryApplyGlassBackdrop(this);
+                SyncGlassBackdrop();
+                OnThemeChanged(args.WasDark);
             }
             finally { ResumeLayout(true); }
             Invalidate(true);
+            if (Visible && IsHandleCreated) Update();
+        }
+
+        protected virtual void OnThemeChanged(bool wasDark) { }
+
+        protected void SyncGlassBackdrop()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated) return;
+            UiTheme.ApplyTitleBar(this);
+            if (UseGlassBackdrop) IsGlassBackdropActive = UiTheme.TryApplyGlassBackdrop(this);
         }
 
         internal int CurrentDpi
@@ -136,10 +147,9 @@ namespace UsagePeek
                 if (!Visible) Show();
                 return;
             }
-            if (UseGlassBackdrop)
+            if (UseGlassBackdrop || DisablePopoverEntrance)
             {
-                // Keep Windows 11 Acrylic window stationary on open to avoid DWM re-blur stutter from
-                // high-frequency SetWindowPos moves; internal Bento card/bar springs handle entrance motion.
+                // Keep Acrylic or instant-open dialogs stationary without fade/slide transitions.
                 entranceActive = false;
                 modalEntrancePending = false;
                 if (!Visible) Show();
@@ -340,6 +350,7 @@ namespace UsagePeek
             }
         }
 
+#if USAGEPEEK_QA
         internal void FitToWorkingAreaForTesting(Rectangle area)
         {
             FitToWorkingArea(area);
@@ -353,6 +364,7 @@ namespace UsagePeek
             }
             ApplyDpi(dpi, null);
         }
+#endif
 
         protected override void OnHandleCreated(EventArgs e)
         {

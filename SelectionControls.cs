@@ -222,28 +222,25 @@ namespace UsagePeek
                 ? UiColors.FieldHover : UiColors.Surface))
             using (Pen border = new Pen(Focused || open
                 ? UiColors.Accent : UiColors.Border))
-            using (Pen chevron = new Pen(UiColors.Secondary, 1.4f))
-            using (Font font = UiDrawing.LogicalFont(this,
-                "Microsoft YaHei UI", 8.2f, FontStyle.Regular))
-            using (SolidBrush text = new SolidBrush(Enabled ? UiColors.Text : UiColors.Muted))
-            using (StringFormat format = new StringFormat())
+            using (Pen chevron = new Pen(open ? UiColors.Accent : UiColors.Secondary, 1.4f))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);
-                format.LineAlignment = StringAlignment.Center;
-                format.FormatFlags = StringFormatFlags.NoWrap;
-                format.Trimming = StringTrimming.EllipsisCharacter;
-                e.Graphics.DrawString(Text, font, text,
-                    new RectangleF(10, 0, Math.Max(1, width - 36), height), format);
                 chevron.StartCap = chevron.EndCap = LineCap.Round;
+                chevron.LineJoin = LineJoin.Round;
+                float cy = height / 2f;
+                float dir = open ? -2f : 2f;
                 e.Graphics.DrawLines(chevron, new[]
                 {
-                    new PointF(width - 23, height / 2f - 2),
-                    new PointF(width - 19, height / 2f + 2),
-                    new PointF(width - 15, height / 2f - 2)
+                    new PointF(width - 23, cy - dir),
+                    new PointF(width - 19, cy + dir),
+                    new PointF(width - 15, cy - dir)
                 });
             }
             e.Graphics.Restore(state);
+            UiDrawing.DrawCrispText(this, e.Graphics, Text, "Microsoft YaHei UI", 8.6f, FontStyle.Regular,
+                Enabled ? UiColors.Text : UiColors.Muted, new Rectangle(10, 0, Math.Max(1, width - 36), height),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
 
         protected override AccessibleObject CreateAccessibilityInstance()
@@ -331,6 +328,8 @@ namespace UsagePeek
             };
             decrease = new GlyphButtonControl("−", false);
             increase = new GlyphButtonControl("+", false);
+            decrease.UseOpaqueSurfaceBackdrop = true;
+            increase.UseOpaqueSurfaceBackdrop = true;
             decrease.AccessibleName = "缩小桌宠";
             increase.AccessibleName = "放大桌宠";
             decrease.Font = increase.Font = new Font("Segoe UI", 11f);
@@ -367,6 +366,29 @@ namespace UsagePeek
         }
 
         internal void Step(int direction) { Value = number + direction * Increment; }
+
+        internal void SyncThemeColors()
+        {
+            BackColor = UiColors.Surface;
+            ForeColor = UiColors.Text;
+            if (input != null)
+            {
+                input.BackColor = UiColors.Surface;
+                input.ForeColor = UiColors.Text;
+                input.Invalidate();
+            }
+            if (decrease != null)
+            {
+                decrease.ForeColor = UiColors.Secondary;
+                decrease.Invalidate();
+            }
+            if (increase != null)
+            {
+                increase.ForeColor = UiColors.Secondary;
+                increase.Invalidate();
+            }
+            Invalidate(true);
+        }
 
         private void CommitText()
         {
@@ -429,14 +451,24 @@ namespace UsagePeek
             e.Graphics.Restore(state);
         }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                const int WsClipChildren = 0x02000000;
+                CreateParams parameters = base.CreateParams;
+                parameters.Style |= WsClipChildren;
+                return parameters;
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            UiDrawing.BeginLogicalPaint(this, e.Graphics);
             int width = UiDrawing.LogicalWidth(this);
             int height = UiDrawing.LogicalHeight(this);
-            using (Font font = UiDrawing.LogicalFont(this, "Segoe UI", 8.5f, FontStyle.Regular))
-            using (SolidBrush text = new SolidBrush(UiColors.Muted))
-                e.Graphics.DrawString("%", font, text, width - 48, (height - 16) / 2f);
+            UiDrawing.DrawCrispText(this, e.Graphics, "%", "Segoe UI", 8.5f, FontStyle.Regular,
+                UiColors.Muted, new Rectangle(Math.Max(0, width - 49), 0, 18, height),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
         }
     }
 }

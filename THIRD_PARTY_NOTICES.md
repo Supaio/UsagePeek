@@ -81,6 +81,9 @@ These studies are kept as design references and are not embedded in the current
 executable. The continuous 2D rig uses the original character PNGs as textures;
 their existing artwork credits and rights continue to apply.
 
+The petting-hand overlay is embedded as `assets/petpet-hand-v2.png`. The
+repository does not document its artwork license.
+
 ## Clawd animations
 
 The GIFs under `assets/clawd/` are unchanged GIFs from

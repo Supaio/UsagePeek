@@ -1,7 +1,11 @@
 param([string]$ApplicationPath, [switch]$Large)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $ApplicationPath) { $ApplicationPath = Join-Path $root 'bin\UsagePeek.UI-preview.exe' }
+if (-not $ApplicationPath) {
+    & (Join-Path $PSScriptRoot 'render.ps1') -CompileOnly
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $ApplicationPath = Join-Path $root 'bin\RenderQa.exe'
+}
 $compiler = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $compiler)) {
     $compiler = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"

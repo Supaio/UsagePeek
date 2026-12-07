@@ -54,7 +54,7 @@ internal static class ContinuousAnimationQa
         internal Bitmap Render(double seconds, float walking, bool happy, float petting)
         {
             return (Bitmap)RenderMethod.Invoke(Model, new object[] {
-                PetSize, PetSize, seconds, walking, happy ? HappyMood : NormalMood, petting });
+                PetSize, PetSize, seconds, walking, happy ? HappyMood : NormalMood, petting, 0f });
         }
 
         internal double LocalJointDistance()

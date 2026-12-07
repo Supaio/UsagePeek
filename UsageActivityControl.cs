@@ -359,10 +359,12 @@ namespace UsagePeek
             liveDisplayUtc = liveDisplayUtc.AddSeconds(dt * rate);
         }
 
+#if USAGEPEEK_QA
         internal DateTime LiveDisplayUtcForTesting
         {
             get { return liveDisplayInitialized ? liveDisplayUtc : liveEndUtc; }
         }
+#endif
 
         public void SetPeriod(UsageChartPeriod period)
         {

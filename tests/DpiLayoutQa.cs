@@ -19,6 +19,7 @@ internal static class DpiLayoutQa
         Application.SetCompatibleTextRenderingDefault(false);
 
         VerifyMainForm();
+        VerifyPlanAtPetOpen();
         VerifyActivityOverview();
         VerifyMarketChartPeriods();
         VerifyRealtimeTpsChart();
@@ -52,6 +53,51 @@ internal static class DpiLayoutQa
 
         Console.WriteLine("DPI layout QA passed.");
         return 0;
+    }
+
+    private static void VerifyPlanAtPetOpen()
+    {
+        Rectangle area = Screen.PrimaryScreen.WorkingArea;
+        Rectangle anchor = new Rectangle(area.Right - 120, area.Bottom - 140, 96, 120);
+        foreach (int dpi in new[] { 96, 120, 144, 192 })
+        {
+            using (MainForm form = new MainForm())
+            {
+                form.Opacity = 0d;
+                PillLabelControl pill = FindControl<PillLabelControl>(form);
+                Label title = FindControl<Label>(form, "Codex");
+                GlyphButtonControl history = FindControl<GlyphButtonControl>(form, "用量历史");
+                GlyphButtonControl pin = FindControl<GlyphButtonControl>(form, "置顶");
+                bool firstFrameValid = false;
+                string expectedPlan = null;
+                form.VisibleChanged += delegate
+                {
+                    if (!form.Visible) return;
+                    firstFrameValid = expectedPlan == null ? !pill.Visible :
+                        pill.Visible && pill.Text == expectedPlan &&
+                        pill.Left >= title.Right && pill.Left >= history.Right &&
+                        pill.Right <= FormBounds(pin).Left;
+                };
+
+                foreach (string plan in new[] { "Plus", "Pro", null, "Plus" })
+                {
+                    expectedPlan = plan;
+                    firstFrameValid = false;
+                    form.ApplyDpiForTesting(dpi);
+                    form.ShowSnapshot(new UsageSnapshot { PlanType = plan, FetchedAtUtc = DateTime.UtcNow }, null);
+                    if (plan != null)
+                    {
+                        AssertEqual(true, pill.Left >= title.Right && pill.Left >= history.Right &&
+                            pill.Right <= FormBounds(pin).Left,
+                            "the hidden panel positions " + plan + " within the header at " + dpi + " DPI");
+                    }
+                    form.ShowNearAnchor(anchor);
+                    AssertEqual(true, firstFrameValid,
+                        "pet opens the panel with correct first-frame membership after " + dpi + " DPI preparation: " + (plan ?? "none"));
+                    form.Hide();
+                }
+            }
+        }
     }
 
     private static void VerifyMainForm()
@@ -91,41 +137,64 @@ internal static class DpiLayoutQa
             AssertEqual(1, historyRequests, "main form opens usage history without requiring a live snapshot");
             form.Opacity = 0d;
             form.Show();
-            GlyphButtonControl trend = FindControl<GlyphButtonControl>(form, "用量走势");
-            GlyphButtonControl ledger = FindControl<GlyphButtonControl>(form, "累计与估值");
             GlassQuotaHeroCard hero = FindControl<GlassQuotaHeroCard>(form);
             GlassAccountCard account = FindControl<GlassAccountCard>(form);
             GlassCostSparklineCard sparkline = FindControl<GlassCostSparklineCard>(form);
             GlassHeatmapControl heatmap = FindControl<GlassHeatmapControl>(form);
             UsageActivityControl activity = FindControl<UsageActivityControl>(form);
-            UsageDetailsControl details = FindControl<UsageDetailsControl>(form);
-            AssertEqual(true, trend.Selected && hero.Visible && account.Visible && sparkline.Visible &&
-                heatmap.Visible && !details.Visible, "the Liquid Glass Bento overview with Token heatmap is the first view");
+            AssertEqual(true, hero.Visible && account.Visible && sparkline.Visible && heatmap.Visible &&
+                !sparkline.DetailsExpanded && FindControl<GlyphButtonControl>(form, "累计与估值") == null &&
+                FindControl<GlyphButtonControl>(form, "用量走势") == null,
+                "the main dashboard opens with a compact cost card and no redundant page tabs");
             FindControl<GlyphButtonControl>(form, "TPS").PerformClick();
             AssertEqual(true, form.IsLiveChartVisible && activity.Visible && !heatmap.Visible &&
                 FindControl<GlyphButtonControl>(form, "TPS").Selected,
                 "switching to TPS reveals live throughput even without the desktop pet");
-            ledger.PerformClick();
-            AssertEqual(true, ledger.Selected && !trend.Selected && details.Visible && !activity.Visible && !form.IsLiveChartVisible &&
-                FindControl<GlyphButtonControl>(form, "USD  ·  换算").Visible,
-                "the ledger tab opens the cumulative estimate and currency in the same window");
-            AssertEqual(true, trend.Font.Style == FontStyle.Bold && ledger.Font.Style == FontStyle.Bold,
-                "top tabs keep constant bold weight to prevent font wiggle on switch");
-            trend.PerformClick();
-            AssertEqual(true, activity.Visible && !details.Visible, "the trend tab restores the timeline");
+
+            int refreshRequests = 0;
+            int currencyRequests = 0;
+            int estimateRequests = 0;
+            form.RefreshRequested += delegate { refreshRequests++; };
+            form.CurrencyToggleRequested += delegate { currencyRequests++; };
+            form.EstimateAuditRequested += delegate { estimateRequests++; };
+            int collapsedHeight = sparkline.Height;
+            ClickCostHeader(sparkline, sparkline.DetailsButtonBoundsForTesting);
+            AssertEqual(true, sparkline.DetailsExpanded && sparkline.Height > collapsedHeight &&
+                form.IsLiveChartVisible && activity.Visible &&
+                FormBounds(sparkline).Bottom <= FormBounds(activity.Parent).Top,
+                "opening cost details gives the table room and leaves live TPS on-screen");
+            ClickCostHeader(sparkline, sparkline.CurrencyButtonBoundsForTesting);
+            ClickCostHeader(sparkline, sparkline.DetailsButtonBoundsForTesting);
+            AssertEqual(true, !sparkline.DetailsExpanded && sparkline.Height == collapsedHeight &&
+                activity.Visible && refreshRequests == 0 && estimateRequests == 0 && currencyRequests == 1,
+                "the details and currency hit targets stay separate and do not start a refresh");
             FindControl<GlyphButtonControl>(form, "Token").PerformClick();
             AssertEqual(true, heatmap.Visible && !activity.Visible, "selecting Token restores the glowing activity heatmap");
+            DateTime creditExpiry = DateTime.UtcNow.AddDays(2);
             form.ShowSnapshot(new UsageSnapshot
             {
                 PlanType = "Plus",
                 FetchedAtUtc = DateTime.UtcNow,
+                RateLimitResetCreditsAvailable = 1,
+                ResetCredits = new List<RateLimitResetCreditSnapshot>
+                {
+                    new RateLimitResetCreditSnapshot { ExpiresAtUtc = creditExpiry.AddDays(-3) },
+                    new RateLimitResetCreditSnapshot { ExpiresAtUtc = creditExpiry }
+                },
                 LocalTokenUsage = new LocalTokenUsageSnapshot
                 {
                     Today = new TokenPeriodSnapshot { TotalTokens = 1000000, EstimatedCostUsd = 8.45m, HasData = true, HasCompleteCostEstimate = true },
+                    Yesterday = new TokenPeriodSnapshot { TotalTokens = 2000000, PricedTokens = 1000000, EstimatedCostUsd = 3.10m, HasData = true },
                     Last30Days = new TokenPeriodSnapshot { TotalTokens = 100000000, EstimatedCostUsd = 525.19m, HasData = true, HasCompleteCostEstimate = true },
                     Lifetime = new TokenPeriodSnapshot { TotalTokens = 500000000, EstimatedCostUsd = 1420.50m, HasData = true, HasCompleteCostEstimate = true }
                 }
             }, null);
+            AssertEqual(creditExpiry.ToLocalTime().ToString("MM/dd", CultureInfo.InvariantCulture),
+                account.ExpiryDisplayTextForTesting, "the account card shows the nearest valid reset date first");
+            account.ToggleExpiryDetailForTesting();
+            AssertEqual(creditExpiry.ToLocalTime().ToString("yyyy年M月d日 HH:mm", CultureInfo.CurrentCulture),
+                account.ExpiryDisplayTextForTesting, "opening the reset detail exposes the full local expiry timestamp");
+            account.ToggleExpiryDetailForTesting();
             AssertEqual(true, sparkline.AccessibleDescription.Contains("累计总估算 USD 1,420.50") &&
                 sparkline.AccessibleDescription.Contains("最近一天 USD 8.45"),
                 "cost sparkline displays lifetime total on the left with unambiguous USD alphabetic code");
@@ -133,6 +202,12 @@ internal static class DpiLayoutQa
             AssertEqual(true, sparkline.AccessibleDescription.Contains("累计总估算 CNY 9,943.50") &&
                 sparkline.AccessibleDescription.Contains("最近一天 CNY 59.15"),
                 "cost sparkline displays lifetime total with unambiguous CNY alphabetic code when switched");
+            sparkline.ToggleDetailsForTesting();
+            string cnyDetails = sparkline.DescribeDetailsForTesting();
+            AssertEqual(true, cnyDetails.Contains("currency:CNY 7.00") && cnyDetails.Contains("today:1M|≈¥59.15") &&
+                cnyDetails.Contains("yesterday:2M|≥¥21.70") && cnyDetails.Contains("last30:100M|≈¥3676.33"),
+                "all three detail rows use ledger periods and preserve incomplete price coverage");
+            sparkline.ToggleDetailsForTesting();
             form.SetCurrencyState(new CurrencyDisplayState { ShowCny = false });
 
             // Verify both bottom scrubbers (cost sparkline + heatmap) are interactively draggable
@@ -173,12 +248,11 @@ internal static class DpiLayoutQa
             AssertEqual(true, form.Height <= 788 && form.AutoScrollMinSize.Height == 1044,
                 "the 150 percent panel keeps its content scrollable within a 788 pixel window");
 
-            int estimateRequests = 0;
-            form.EstimateAuditRequested += delegate { estimateRequests++; };
-            MethodInfo clickEstimate = typeof(UsageDetailsControl).GetMethod("OnMouseClick", BindingFlags.Instance | BindingFlags.NonPublic);
-            clickEstimate.Invoke(details, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 250, 80, 0) });
-            clickEstimate.Invoke(details, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 520, 80, 0) });
-            AssertEqual(1, estimateRequests, "only the cumulative estimate opens the audit at 150 percent DPI");
+            ClickCostHeader(sparkline, new RectangleF(18f, 24f, 100f, 40f));
+            ClickCostHeader(sparkline, sparkline.DetailsButtonBoundsForTesting);
+            AssertEqual(true, estimateRequests == 1 && sparkline.DetailsExpanded,
+                "the cumulative estimate and scaled details button keep independent actions at 150 percent DPI");
+            sparkline.SetDetailsExpanded(false);
 
             AssertEqual(new Rectangle(21, 141, 528, 270), FormBounds(hero),
                 "the Tier 1 quota hero card scales cleanly to 150 percent");
@@ -218,6 +292,22 @@ internal static class DpiLayoutQa
             AssertEqual(true, FormBounds(FindControl<GlyphButtonControl>(form, "7d")).Right <=
                 FormBounds(activity.Parent).Right, "the last interval button fits within the chart card");
             AssertEqual(false, form.HorizontalScroll.Visible, "compact view fits without sideways scrolling");
+            form.Show();
+            Rectangle smallArea = new Rectangle(0, 0, 1200, 800);
+            form.FitToWorkingAreaForTesting(smallArea);
+            int collapsedExtent = form.AutoScrollMinSize.Height;
+            sparkline.SetDetailsExpanded(true);
+            form.FitToWorkingAreaForTesting(smallArea);
+            AssertEqual(true, form.AutoScrollMinSize.Height > collapsedExtent &&
+                FormBounds(sparkline).Bottom < FormBounds(activity.Parent).Top,
+                "expanded cost details at 200 percent extend the scrollable area without covering the chart");
+            GlyphButtonControl footerRefresh = FindControl<GlyphButtonControl>(form, "↻  刷新");
+            form.ScrollControlIntoView(footerRefresh);
+            Rectangle visibleRefresh = FormBounds(footerRefresh);
+            AssertEqual(true, visibleRefresh.Top >= 0 && visibleRefresh.Bottom <= form.ClientSize.Height,
+                "the footer stays reachable by scrolling when expanded details exceed the monitor height");
+            form.AutoScrollPosition = Point.Empty;
+            sparkline.SetDetailsExpanded(false);
             form.FitToWorkingAreaForTesting(new Rectangle(0, 0, 750, 700));
             AssertEqual(true, form.AutoScrollMinSize.Width >= 1120 && form.Width <= 734,
                 "very narrow screens still allow reaching the full content");
@@ -268,6 +358,18 @@ internal static class DpiLayoutQa
             AssertEqual(1700L.ToString("N0", CultureInfo.CurrentCulture) + " Token", chart.AccessibilityObject.Value,
                 "Home restores the period total");
         }
+    }
+
+    private static void ClickCostHeader(GlassCostSparklineCard card, RectangleF bounds)
+    {
+        DpiAwareForm form = (DpiAwareForm)card.FindForm();
+        float dpi = form.DpiScaleFactor;
+        MouseEventArgs click = new MouseEventArgs(MouseButtons.Left, 1,
+            Scale((int)(bounds.Left + bounds.Width / 2f), dpi),
+            Scale((int)(bounds.Top + bounds.Height / 2f), dpi), 0);
+        BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(GlassCostSparklineCard).GetMethod("OnMouseDown", flags).Invoke(card, new object[] { click });
+        typeof(GlassCostSparklineCard).GetMethod("OnMouseUp", flags).Invoke(card, new object[] { click });
     }
 
     private static Rectangle FormBounds(Control control)
@@ -590,22 +692,19 @@ internal static class DpiLayoutQa
             string expectedAgFetched = DisplayFormatting.FormatFetched(previewNow.AddSeconds(1));
             AssertEqual(true, AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text == expectedAgFetched),
                 "Antigravity footer timestamp uses FormatFetched without date or source suffix");
-            GlyphButtonControl agLedgerTab = FindControl<GlyphButtonControl>(form, "累计与估值");
-            GlyphButtonControl agTrendTab = FindControl<GlyphButtonControl>(form, "用量走势");
-            agLedgerTab.PerformClick();
-            AssertEqual(true, !agHero.Visible && FindControl<UsageDetailsControl>(panel).Visible,
-                "Antigravity ledger tab switches to local valuation and Credits");
-            UsageDetailsControl agDetails = AllControls(panel).OfType<UsageDetailsControl>().Last(d => d.Visible);
-            agDetails.SetAntigravityCredits(new AntigravityCreditsSnapshot { RemainingCredits = 0m, ObservedAtUtc = previewNow }, false, previewNow);
-            AssertEqual("0 Credits", agDetails.FormatAntigravityCredits(),
+            ClickCostHeader(agSpark, agSpark.DetailsButtonBoundsForTesting);
+            AssertEqual(true, agHero.Visible && agSpark.DetailsExpanded,
+                "Antigravity cost details open below the main quota overview");
+            agSpark.SetAntigravityContext(new AntigravityCreditsSnapshot { RemainingCredits = 0m, ObservedAtUtc = previewNow }, false, previewNow);
+            AssertEqual(true, agSpark.DescribeDetailsForTesting().Contains("agyCredits:0 Credits"),
                 "Antigravity displays zero Credits explicitly as 0 Credits");
-            agDetails.SetAntigravityCredits(null, false, previewNow);
-            AssertEqual(true, agDetails.FormatAntigravityCredits().Contains("桌面版"),
+            agSpark.SetAntigravityContext(null, false, previewNow);
+            AssertEqual(true, agSpark.DescribeDetailsForTesting().Contains("agyCredits:请打开并登录桌面版后刷新"),
                 "Antigravity guides users to open and sign in to Desktop when Credits are unavailable");
             AssertEqual(false, AllControls(panel).OfType<RoundedButton>().Any(b => b.Text == "复制连接设置" && b.Visible),
                 "Antigravity removes the legacy copy-setup button");
-            agTrendTab.PerformClick();
-            AssertEqual(true, agHero.Visible, "Antigravity trend tab restores the unified Bento hero card");
+            ClickCostHeader(agSpark, agSpark.DetailsButtonBoundsForTesting);
+            AssertEqual(true, agHero.Visible && !agSpark.DetailsExpanded, "Antigravity collapses cost details in place");
             form.FitToWorkingAreaForTesting(new Rectangle(0, 0, 1920, 1080));
             AssertEqual(false, form.VerticalScroll.Visible, "wide mode has no empty provider scroll extent");
             AssertEqual(true, (antigravity.AccessibilityObject.State & AccessibleStates.Selected) != 0,
@@ -613,8 +712,8 @@ internal static class DpiLayoutQa
 
             claude.PerformClick();
             AssertEqual(true, claude.Selected && !antigravity.Selected && FindControl<Label>(form, "Claude Code").Visible &&
-                agTrendTab.Visible && agLedgerTab.Visible,
-                "Claude Code replaces Antigravity with first-class trend and ledger tabs");
+                AllControls(panel).OfType<GlassCostSparklineCard>().Any(c => c.Visible && !c.DetailsExpanded),
+                "Claude Code replaces Antigravity with a separate compact cost card");
             AssertEqual(true, AllControls(panel).OfType<RoundedButton>().Any(b => b.Text == "复制连接设置" && b.Visible),
                 "Claude Code retains its copy-setup button");
             AssertEqual(false, agStatusBtn.Visible || agUsageBtn.Visible,
@@ -701,8 +800,6 @@ internal static class DpiLayoutQa
             UsageSourceButton claudeButton = FindControl<UsageSourceButton>(form, "Claude Code");
             AdditionalUsagePanel panel = FindControl<AdditionalUsagePanel>(form);
             PillLabelControl planBadge = FindControl<PillLabelControl>(form);
-            GlyphButtonControl trendTab = FindControl<GlyphButtonControl>(form, "用量走势");
-            GlyphButtonControl ledgerTab = FindControl<GlyphButtonControl>(form, "累计与估值");
 
             claudeButton.PerformClick();
             DateTime nowUtc = DateTime.UtcNow;
@@ -795,7 +892,6 @@ internal static class DpiLayoutQa
             GlassCostSparklineCard ccSpark = AllControls(panel).OfType<GlassCostSparklineCard>().Single(c => c.Visible);
             GlassHeatmapControl ccHeatmap = AllControls(panel).OfType<GlassHeatmapControl>().Single(c => c.Visible);
             UsageActivityControl ccChart = AllControls(ccHeatmap.Parent).OfType<UsageActivityControl>().Single();
-            UsageDetailsControl ccDetails = AllControls(panel).OfType<UsageDetailsControl>().Last(d => d.ClaudeCodeMode);
             GlyphButtonControl modelBtn = AllControls(panel).OfType<GlyphButtonControl>().First(b => b.Visible && b.Text == "模型占比");
             RoundedButton copyBtn = AllControls(panel).OfType<RoundedButton>().First(b => b.Text == "复制连接设置");
 
@@ -821,12 +917,13 @@ internal static class DpiLayoutQa
             AssertEqual(true, ccAccount.AccessibleDescription.Contains("支出余量 CNY 220.50") &&
                 ccSpark.AccessibleDescription.Contains("累计总估算 CNY 2,399.95"),
                 "Claude Code gateway spend limit and lifetime cost respect CNY currency conversion");
-            ledgerTab.PerformClick();
-            string fullDetailsCny = ccDetails.DescribeClaudeCodeDetailsForTesting();
+            ClickCostHeader(ccSpark, ccSpark.DetailsButtonBoundsForTesting);
+            string fullDetailsCny = ccSpark.DescribeDetailsForTesting();
             AssertEqual(true, fullDetailsCny.Contains("≈¥2399.95") && fullDetailsCny.Contains("API 等价估值") &&
                 fullDetailsCny.Contains("spend:") && fullDetailsCny.Contains("plan:Max") &&
-                fullDetailsCny.Contains("credits:≈¥175.00") && fullDetailsCny.Contains("reset:1 个可用"),
-                "Claude Code ledger displays API valuation in CNY plus gateway spend, plan, credits, and reset cards when present");
+                fullDetailsCny.Contains("credits:≈¥175.00") && fullDetailsCny.Contains("reset:1 张可用") &&
+                ccSpark.DetailsExpanded && ccHero.Visible,
+                "Claude Code cost details keep valuation, gateway spend, plan, credits, and reset cards accessible");
             form.SetCurrencyState(new CurrencyDisplayState { ShowCny = false });
 
             // DPI scaling check for Claude Code at 96 / 144 / 192
@@ -879,7 +976,7 @@ internal static class DpiLayoutQa
             form.Show();
 
             // --- Scenario 2: Single quota window missing (5h only, and 7d only) ---
-            trendTab.PerformClick();
+            ccSpark.SetDetailsExpanded(false);
             SourceQuotaSnapshot fiveHourOnly = new SourceQuotaSnapshot
             {
                 ObservedAtUtc = nowUtc,
@@ -1028,8 +1125,8 @@ internal static class DpiLayoutQa
             }, today);
             form.SetClaudeCodePreviewForTesting(fiveHourOnly, partialTotals, null, null, null);
             AssertEqual(false, planBadge.Visible, "Claude Code hides plan pill when PlanType is absent");
-            ledgerTab.PerformClick();
-            string partialDesc = ccDetails.DescribeClaudeCodeDetailsForTesting();
+            ccSpark.SetDetailsExpanded(true);
+            string partialDesc = ccSpark.DescribeDetailsForTesting();
             AssertEqual(true, partialDesc.Contains("≥$52.80|部分模型待补价") && partialDesc.Contains("unpriced:16000000") &&
                 !partialDesc.Contains("spend:") && !partialDesc.Contains("plan:") &&
                 !partialDesc.Contains("credits:") && !partialDesc.Contains("reset:"),
@@ -1044,11 +1141,11 @@ internal static class DpiLayoutQa
                 Lifetime = new TokenPeriodSnapshot { TotalTokens = 2500000, PricedTokens = 0, EstimatedCostUsd = 0m, HasData = true, HasCompleteCostEstimate = false }
             }, today);
             form.SetClaudeCodePreviewForTesting(fiveHourOnly, unpricedOnlyTotals);
-            AssertEqual(true, ccDetails.DescribeClaudeCodeDetailsForTesting().Contains("价格待补充|部分模型待补价"),
+            AssertEqual(true, ccSpark.DescribeDetailsForTesting().Contains("价格待补充|部分模型待补价"),
                 "Claude Code displays 价格待补充 when none of the models have published pricing");
 
             // --- Scenario 5: TPS 30s/1s with null gaps, 0 sampled dashes, and 0 -> 18 -> 42 -> 7 -> 0 ---
-            trendTab.PerformClick();
+            ccSpark.SetDetailsExpanded(false);
             AllControls(panel).OfType<GlyphButtonControl>().First(b => b.Visible && b.Text == "TPS").PerformClick();
             AssertEqual(true, form.IsClaudeCodeLiveChartVisible && ccChart.AccessibleName == "Claude Code 实时输出速度 · TPS",
                 "Claude Code TPS tab opens live 30-second TPS chart with real-time speed title");
@@ -1082,12 +1179,12 @@ internal static class DpiLayoutQa
                 AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text.Contains("等待 Claude Code 状态栏同步") && !l.Text.Contains("·")) &&
                 !modelBtn.Enabled && copyBtn.Visible && copyBtn.Enabled,
                 "Claude Code empty state shows clean placeholders, sync hint without dot, disables model breakdown, and keeps copy-setup accessible");
-            ledgerTab.PerformClick();
-            string emptyDesc = ccDetails.DescribeClaudeCodeDetailsForTesting();
+            ccSpark.SetDetailsExpanded(true);
+            string emptyDesc = ccSpark.DescribeDetailsForTesting();
             AssertEqual(true, emptyDesc.Contains("暂无数据|API 等价估值") && emptyDesc.Contains("unpriced:none") &&
                 !emptyDesc.Contains("spend:") && !emptyDesc.Contains("plan:") &&
                 !emptyDesc.Contains("credits:") && !emptyDesc.Contains("reset:"),
-                "Claude Code empty ledger displays clean no-data placeholders without fabricating account records");
+                "Claude Code cost details display clean no-data placeholders without fabricating account records");
             form.Hide();
         }
     }
@@ -1103,8 +1200,6 @@ internal static class DpiLayoutQa
             UsageSourceButton geminiButton = FindControl<UsageSourceButton>(form, "Gemini Web");
             AdditionalUsagePanel panel = FindControl<AdditionalUsagePanel>(form);
             PillLabelControl planBadge = FindControl<PillLabelControl>(form);
-            GlyphButtonControl trendTab = FindControl<GlyphButtonControl>(form, "用量走势");
-            GlyphButtonControl ledgerTab = FindControl<GlyphButtonControl>(form, "累计与估值");
 
             DateTime nowUtc = DateTime.UtcNow;
             DateTime cachedAt = nowUtc.AddMinutes(-3);
@@ -1166,9 +1261,8 @@ internal static class DpiLayoutQa
             geminiButton.PerformClick();
             AssertEqual(true, geminiButton.Selected && panel.Visible &&
                 !planBadge.Visible &&
-                trendTab.Visible && ledgerTab.Visible &&
                 FindControl<Label>(form, "Gemini Web").Visible,
-                "Gemini Web switches in place inside the main panel, hides plan pill when PlanType is empty, and exposes trend/ledger tabs");
+                "Gemini Web switches in place and hides the plan pill when PlanType is empty");
             AssertEqual(true, loadCount >= 1, "entering Gemini Web calls Load() to display cached quota first");
 
             List<GlassWindowQuotaCard> gwCards = AllControls(panel).OfType<GlassWindowQuotaCard>().Where(c => c.Visible).ToList();
@@ -1192,12 +1286,9 @@ internal static class DpiLayoutQa
                 "countdown under 24h formats as hh:mm:ss后重置");
             AssertEqual("03天14:41:01后重置", GlassFormatting.FormatResetShort(nowUtc.AddHours(86).AddMinutes(41).AddSeconds(1), nowUtc, false),
                 "countdown at or above 24h prepends dd天 as dd天hh:mm:ss后重置");
-            ledgerTab.PerformClick();
-            AssertEqual(true, !gwCards[0].Visible && AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text == "暂无可用统计"),
-                "Gemini Web ledger tab displays 暂无可用统计 when LocalTokenUsage is absent");
-            trendTab.PerformClick();
-            AssertEqual(true, gwCards[0].Visible && gwCards[1].Visible,
-                "Gemini Web trend tab restores 5h and 7d quota cards");
+            AssertEqual(true, gwCards[0].Visible && gwCards[1].Visible &&
+                !AllControls(panel).OfType<GlassCostSparklineCard>().Any(c => c.Visible),
+                "Gemini Web shows quotas without empty cost details when local token usage is absent");
             string expectedCachedFetched = DisplayFormatting.FormatFetched(cachedAt);
             AssertEqual(true, AllControls(panel).OfType<Label>().Any(l => l.Visible && l.Text == expectedCachedFetched),
                 "Gemini Web displays FetchedAtUtc using DisplayFormatting.FormatFetched");
@@ -2053,6 +2144,38 @@ internal static class DpiLayoutQa
             form.ApplyDpiForTesting(96);
             AssertEqual(new Size(560, 530), form.ClientSize,
                 "settings form returns exactly to 100 percent");
+
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(-10000, -10000);
+            form.Opacity = 0d;
+            form.PrepareForDisplay();
+            ModernNumberControl scale = FindControl<ModernNumberControl>(form);
+            UsageThemeMode original = UiTheme.Mode;
+            try
+            {
+                foreach (UsageThemeMode theme in new[] { UsageThemeMode.Light, UsageThemeMode.Dark })
+                {
+                    foreach (int dpi in new[] { 96, 120, 144, 192 })
+                    {
+                        form.Show();
+                        UiTheme.SetMode(theme);
+                        form.ApplyDpiForTesting(dpi);
+                        form.ShowDiagnosticsForTesting();
+                        form.ShowDiagnosticsDetailsForTesting(true);
+                        form.Hide();
+                        form.ShowGeneralSettings();
+                        form.Show();
+                        form.ApplyDpiForTesting(dpi);
+                        using (Bitmap frame = new Bitmap(form.Width, form.Height))
+                            form.DrawToBitmap(frame, new Rectangle(Point.Empty, frame.Size));
+                        AssertEqual(true, !form.DiagnosticsPageVisibleForTesting && scale.Visible &&
+                            scale.Value == initial.PetScalePercent && form.VisibleControlsReadyForTesting,
+                            "settings redraws the general page after reopening in " + theme + " at " + dpi + " DPI");
+                        form.Hide();
+                    }
+                }
+            }
+            finally { UiTheme.SetMode(original); }
         }
     }
 

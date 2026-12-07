@@ -40,6 +40,7 @@ if not "%~1"=="" set "OUTPUT=%~1"
   /resource:"assets\clawd\clawd-working-confused.gif",UsagePeek.Assets.Clawd.clawd-working-confused.gif ^
   /resource:"assets\clawd\clawd-working-typing.gif",UsagePeek.Assets.Clawd.clawd-working-typing.gif ^
   /resource:"assets\clawd\LICENSE.txt",UsagePeek.Assets.Clawd.LICENSE.txt ^
+  /resource:"THIRD_PARTY_NOTICES.md",UsagePeek.ThirdPartyNotices.md ^
   /resource:"assets\petpet-hand-v2.png",UsagePeek.Assets.PetpetHandV2.png ^
   /resource:"assets\provider-codex.png",UsagePeek.Assets.ProviderCodex.png ^
   /resource:"assets\provider-antigravity.png",UsagePeek.Assets.ProviderAntigravity.png ^

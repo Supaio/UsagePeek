@@ -70,7 +70,7 @@ internal static class EyeAlignmentQa
         {
             Override.SetValue(Rig, closure, null);
             Bitmap frame = (Bitmap)Render.Invoke(Rig, new object[] { Width, Height, pose.Time,
-                pose.Walk, Enum.Parse(MoodType, pose.Mood), pose.Petting });
+                pose.Walk, Enum.Parse(MoodType, pose.Mood), pose.Petting, 0f });
             return (Bitmap)frame.Clone();
         }
 

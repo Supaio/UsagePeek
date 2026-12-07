@@ -1,3 +1,5 @@
+param([switch]$CompileOnly)
+
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -17,7 +19,7 @@ $preview = if ($args.Count -gt 0) {
 $mode = if ($args.Count -gt 1) { $args[1] } else { '' }
 $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
 
-& $compiler /nologo /utf8output /target:exe /optimize+ `
+& $compiler /nologo /utf8output /target:exe /optimize+ /define:USAGEPEEK_QA `
     "/win32manifest:$(Join-Path $root 'app.manifest')" `
     /reference:System.dll `
     /reference:System.Core.dll `
@@ -89,6 +91,8 @@ $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
+
+if ($CompileOnly) { return }
 
 & $renderer $preview $mode $dpi
 if ($LASTEXITCODE -ne 0) {

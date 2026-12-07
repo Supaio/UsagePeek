@@ -10,6 +10,7 @@ internal static class ParserQa
     private static void Main()
     {
         ParsesCurrentRateLimitShape();
+        SelectsNextResetCreditExpiry();
         NormalizesWeeklyOnlyPrimary();
         NormalizesSwappedWindows();
         NormalizesLegacyProWindows();
@@ -77,6 +78,43 @@ internal static class ParserQa
         Check(snapshot.ResetCredits != null && snapshot.ResetCredits.Count == 1 &&
             snapshot.ResetCredits[0].ExpiresAtUtc.HasValue,
             "reset credit expiry is parsed");
+    }
+
+    private static void SelectsNextResetCreditExpiry()
+    {
+        DateTime nowUtc = new DateTime(2030, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+        DateTime expected = nowUtc.AddDays(1);
+        UsageSnapshot snapshot = new UsageSnapshot
+        {
+            RateLimitResetCreditsAvailable = 2,
+            ResetCredits = new List<RateLimitResetCreditSnapshot>
+            {
+                new RateLimitResetCreditSnapshot { ExpiresAtUtc = nowUtc.AddDays(2).ToLocalTime() },
+                new RateLimitResetCreditSnapshot { ExpiresAtUtc = nowUtc.AddDays(-1) },
+                null,
+                new RateLimitResetCreditSnapshot(),
+                new RateLimitResetCreditSnapshot { ExpiresAtUtc = nowUtc },
+                new RateLimitResetCreditSnapshot { ExpiresAtUtc = DateTime.SpecifyKind(expected, DateTimeKind.Unspecified) }
+            }
+        };
+
+        DateTime? expiry = snapshot.GetNextResetCreditExpiryUtc(nowUtc);
+        Check(expiry == expected && expiry.Value.Kind == DateTimeKind.Utc,
+            "next reset credit skips expired rows and returns the earliest future UTC time");
+        Check(snapshot.GetNextResetCreditExpiryUtc(expected) == nowUtc.AddDays(2),
+            "next reset credit converts a cached local timestamp and advances past the previous expiry");
+        Check(!snapshot.GetNextResetCreditExpiryUtc(nowUtc.AddDays(2)).HasValue,
+            "next reset credit is absent after all known expiries have elapsed");
+
+        snapshot.RateLimitResetCreditsAvailable = 0;
+        Check(!snapshot.GetNextResetCreditExpiryUtc(nowUtc).HasValue,
+            "a confirmed zero reset credit count takes precedence over cached dates");
+        snapshot.RateLimitResetCreditsAvailable = null;
+        Check(snapshot.GetNextResetCreditExpiryUtc(nowUtc) == expected,
+            "older snapshots can report a known expiry without an available count");
+        snapshot.ResetCredits = null;
+        Check(!snapshot.GetNextResetCreditExpiryUtc(nowUtc).HasValue,
+            "a reset credit snapshot without dates does not produce an expiry");
     }
 
     private static void NormalizesWeeklyOnlyPrimary()

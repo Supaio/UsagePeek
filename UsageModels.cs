@@ -386,6 +386,27 @@ namespace UsagePeek
         public DateTime FetchedAtUtc { get; set; }
         public bool IsStale { get; set; }
 
+        internal DateTime? GetNextResetCreditExpiryUtc(DateTime nowUtc)
+        {
+            if (RateLimitResetCreditsAvailable <= 0 || ResetCredits == null)
+                return null;
+
+            DateTime? earliest = null;
+            foreach (RateLimitResetCreditSnapshot credit in ResetCredits)
+            {
+                if (credit == null || !credit.ExpiresAtUtc.HasValue)
+                    continue;
+
+                DateTime expiry = credit.ExpiresAtUtc.Value;
+                DateTime expiryUtc = expiry.Kind == DateTimeKind.Local
+                    ? expiry.ToUniversalTime()
+                    : DateTime.SpecifyKind(expiry, DateTimeKind.Utc);
+                if (expiryUtc > nowUtc && (!earliest.HasValue || expiryUtc < earliest.Value))
+                    earliest = expiryUtc;
+            }
+            return earliest;
+        }
+
         public bool IsProPlan()
         {
             string plan = (PlanType ?? string.Empty).Trim();

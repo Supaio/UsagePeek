@@ -21,7 +21,9 @@ namespace UsagePeek
     {
         private const int WmNclButtonDown = 0xA1;
         private const int HtCaption = 0x2;
+#if USAGEPEEK_QA
         private const int WsExComposited = 0x02000000;
+#endif
 
         private readonly ModernSelectControl themeInput;
         private readonly ModernSelectControl displayModeInput;
@@ -67,6 +69,14 @@ namespace UsagePeek
         private static extern IntPtr SendMessage(
             IntPtr handle, int message, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(
+            IntPtr handle, IntPtr updateRect, IntPtr updateRegion, uint flags);
+
+        private const uint RdwInvalidate = 0x0001u;
+        private const uint RdwAllChildren = 0x0080u;
+        private const uint RdwUpdateNow = 0x0100u;
+
         public event EventHandler ConnectionTestRequested;
         public event EventHandler SettingsChanged;
 
@@ -98,7 +108,8 @@ namespace UsagePeek
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
-            UseGlassBackdrop = true;
+            UseGlassBackdrop = false;
+            DisablePopoverEntrance = true;
 
             SurfacePanel sidebarSurface = new SurfacePanel();
             sidebarSurface.ShowTopRule = false;
@@ -148,7 +159,7 @@ namespace UsagePeek
             SurfacePanel settingsSurface = new SurfacePanel();
             settingsSurface.ShowTopRule = false;
             settingsSurface.ShowSoftCard = false;
-            settingsSurface.BackColor = Color.Transparent;
+            settingsSurface.BackColor = UiColors.Background;
             settingsSurface.Location = new Point(170, 46);
             settingsSurface.Size = new Size(374, 468);
             settingsPage = settingsSurface;
@@ -260,7 +271,7 @@ namespace UsagePeek
             SurfacePanel diagnosticsSurface = new SurfacePanel();
             diagnosticsSurface.ShowTopRule = false;
             diagnosticsSurface.ShowSoftCard = false;
-            diagnosticsSurface.BackColor = Color.Transparent;
+            diagnosticsSurface.BackColor = UiColors.Background;
             diagnosticsSurface.Location = new Point(170, 46);
             diagnosticsSurface.Size = new Size(374, 468);
             diagnosticsPage = diagnosticsSurface;
@@ -409,6 +420,32 @@ namespace UsagePeek
             }
         }
 
+        private bool AreControlsReady()
+        {
+            return IsHandleCreated &&
+                settingsPage.IsHandleCreated &&
+                themeInput.IsHandleCreated &&
+                displayModeInput.IsHandleCreated &&
+                appearanceInput.IsHandleCreated &&
+                usageModeInput.IsHandleCreated &&
+                scaleInput.IsHandleCreated &&
+                petAlwaysOnTopInput.IsHandleCreated &&
+                startupInput.IsHandleCreated;
+        }
+
+        public void ShowGeneralSettings()
+        {
+            ShowPage(false);
+        }
+
+        public void SetPetAlwaysOnTopState(bool enabled)
+        {
+            suppressSettingsChanged = true;
+            try { petAlwaysOnTopInput.Checked = enabled; }
+            finally { suppressSettingsChanged = false; }
+        }
+
+#if USAGEPEEK_QA
         internal string DiagnosticsTextForTesting
         {
             get { return diagnosticsText.Text; }
@@ -442,18 +479,7 @@ namespace UsagePeek
 
         internal bool VisibleControlsReadyForTesting
         {
-            get
-            {
-                return IsHandleCreated &&
-                    settingsPage.IsHandleCreated &&
-                    themeInput.IsHandleCreated &&
-                    displayModeInput.IsHandleCreated &&
-                    appearanceInput.IsHandleCreated &&
-                    usageModeInput.IsHandleCreated &&
-                    scaleInput.IsHandleCreated &&
-                    petAlwaysOnTopInput.IsHandleCreated &&
-                    startupInput.IsHandleCreated;
-            }
+            get { return AreControlsReady(); }
         }
 
         internal bool UsesCompositedPaintingForTesting
@@ -464,11 +490,6 @@ namespace UsagePeek
         internal void ShowDiagnosticsForTesting()
         {
             ShowPage(true);
-        }
-
-        public void ShowGeneralSettings()
-        {
-            ShowPage(false);
         }
 
         internal void SelectDisplayModeForTesting(UsageDisplayMode mode)
@@ -486,17 +507,11 @@ namespace UsagePeek
             petAlwaysOnTopInput.Checked = enabled;
         }
 
-        public void SetPetAlwaysOnTopState(bool enabled)
-        {
-            suppressSettingsChanged = true;
-            try { petAlwaysOnTopInput.Checked = enabled; }
-            finally { suppressSettingsChanged = false; }
-        }
-
         internal void DismissForTesting()
         {
             Dismiss();
         }
+#endif
 
         public void SetSelection(SettingsSelection value)
         {
@@ -538,7 +553,7 @@ namespace UsagePeek
 
         public void PrepareForDisplay()
         {
-            if (displayPrepared && VisibleControlsReadyForTesting) return;
+            if (displayPrepared && AreControlsReady()) return;
             CreateChildHandles(this);
             PerformLayout();
             displayPrepared = true;
@@ -600,33 +615,37 @@ namespace UsagePeek
         {
             base.OnPaint(e);
             if (IsGlassBackdropActive) return;
-            UiDrawing.BeginLogicalPaint(this, e.Graphics);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            int logicalWidth = UiDrawing.LogicalWidth(this);
-            int logicalHeight = UiDrawing.LogicalHeight(this);
-            using (GraphicsPath path = UiDrawing.RoundedRectangle(
-                new Rectangle(0, 0, logicalWidth - 1, logicalHeight - 1),
-                systemRoundedCorners ? 8 : 18))
-            using (Pen border = new Pen(UiColors.Border))
+            GraphicsState state = e.Graphics.Save();
+            try
             {
-                e.Graphics.DrawPath(border, path);
+                UiDrawing.BeginLogicalPaint(this, e.Graphics);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int logicalWidth = UiDrawing.LogicalWidth(this);
+                int logicalHeight = UiDrawing.LogicalHeight(this);
+                using (GraphicsPath path = UiDrawing.RoundedRectangle(
+                    new Rectangle(0, 0, logicalWidth - 1, logicalHeight - 1),
+                    systemRoundedCorners ? 8 : 18))
+                using (Pen border = new Pen(UiColors.Border))
+                {
+                    e.Graphics.DrawPath(border, path);
+                }
+            }
+            finally
+            {
+                e.Graphics.Restore(state);
             }
         }
 
-        protected override CreateParams CreateParams
+        protected override void OnVisibleChanged(EventArgs e)
         {
-            get
+            base.OnVisibleChanged(e);
+            if (Visible && IsHandleCreated)
             {
-                CreateParams parameters = base.CreateParams;
-                parameters.ExStyle |= WsExComposited;
-                return parameters;
+                UiTheme.ApplyTitleBar(this);
+                SyncThemeColors();
+                UpdateRoundedRegion();
+                FlushRepaint();
             }
-        }
-
-        protected override void OnShown(EventArgs e)
-        {
-            base.OnShown(e);
-            Refresh();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -640,23 +659,80 @@ namespace UsagePeek
             base.OnFormClosing(e);
         }
 
+        protected override void OnThemeChanged(bool wasDark)
+        {
+            base.OnThemeChanged(wasDark);
+            SyncThemeColors();
+            if (diagnosticsPageSelected && lastDiagnosticsSnapshot != null)
+            {
+                UpdateDiagnosticsOverview(lastDiagnosticsSnapshot);
+            }
+            UpdateRoundedRegion();
+        }
+
+        private void SyncThemeColors()
+        {
+            BackColor = UiColors.Background;
+            ForeColor = UiColors.Text;
+            if (sidebarPanel != null) sidebarPanel.BackColor = UiColors.Sidebar;
+            if (settingsPage != null) settingsPage.BackColor = UiColors.Background;
+            if (diagnosticsPage != null) diagnosticsPage.BackColor = UiColors.Background;
+            if (settingsNavButton != null) StyleNavButton(settingsNavButton, !diagnosticsPageSelected);
+            if (diagnosticsNavButton != null) StyleNavButton(diagnosticsNavButton, diagnosticsPageSelected);
+            if (scaleInput != null) scaleInput.SyncThemeColors();
+            if (petAlwaysOnTopInput != null)
+            {
+                petAlwaysOnTopInput.BackColor = UiColors.Surface;
+                petAlwaysOnTopInput.ForeColor = UiColors.Text;
+            }
+            if (startupInput != null)
+            {
+                startupInput.BackColor = UiColors.Surface;
+                startupInput.ForeColor = UiColors.Text;
+            }
+            if (diagnosticsText != null)
+            {
+                diagnosticsText.BackColor = UiColors.Surface;
+                diagnosticsText.ForeColor = UiColors.Secondary;
+            }
+            if (diagnosticsDetailsButton != null)
+            {
+                diagnosticsDetailsButton.BackColor = UiColors.Background;
+                diagnosticsDetailsButton.ForeColor = UiColors.Accent;
+            }
+        }
+
         protected override void OnDpiScaleChanged()
         {
             base.OnDpiScaleChanged();
+            if (scaleInput != null) scaleInput.PerformLayout();
             UpdateRoundedRegion();
+            FlushRepaint();
+        }
+
+        private void FlushRepaint()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated || !Visible) return;
+            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RdwInvalidate | RdwAllChildren | RdwUpdateNow);
         }
 
         private void ShowPage(bool diagnostics)
         {
-            if (diagnostics && !diagnosticsPageSelected) ShowDiagnosticsDetails(false);
-            diagnosticsPageSelected = diagnostics;
-            diagnosticsPage.Visible = diagnostics;
-            settingsPage.Visible = !diagnostics;
-            pageHeaderTitle.Text = diagnostics ? "诊断信息" : "常规设置";
-            autoSaveStatusLabel.Visible = !diagnostics;
-            StyleNavButton(settingsNavButton, !diagnostics);
-            StyleNavButton(diagnosticsNavButton, diagnostics);
-            if (diagnostics) RefreshDiagnostics();
+            SuspendLayout();
+            try
+            {
+                if (diagnostics && !diagnosticsPageSelected) ShowDiagnosticsDetails(false);
+                diagnosticsPageSelected = diagnostics;
+                diagnosticsPage.Visible = diagnostics;
+                settingsPage.Visible = !diagnostics;
+                pageHeaderTitle.Text = diagnostics ? "诊断信息" : "常规设置";
+                autoSaveStatusLabel.Visible = !diagnostics;
+                StyleNavButton(settingsNavButton, !diagnostics);
+                StyleNavButton(diagnosticsNavButton, diagnostics);
+                if (diagnostics) RefreshDiagnostics();
+            }
+            finally { ResumeLayout(true); }
+            FlushRepaint();
         }
 
         private void RaiseSettingsChanged()
@@ -689,10 +765,21 @@ namespace UsagePeek
 
         private void ShowDiagnosticsDetails(bool expanded)
         {
-            diagnosticsDetailsExpanded = expanded;
-            diagnosticsOverviewCard.Visible = !expanded;
-            diagnosticsReportCard.Visible = expanded;
-            diagnosticsDetailsButton.Text = expanded ? "‹  返回状态概览" : "查看技术详情  ›";
+            diagnosticsPage.SuspendLayout();
+            try
+            {
+                diagnosticsDetailsExpanded = expanded;
+                diagnosticsOverviewCard.Visible = !expanded;
+                diagnosticsReportCard.Visible = expanded;
+                diagnosticsDetailsButton.Text = expanded ? "‹  返回状态概览" : "查看技术详情  ›";
+                if (expanded && diagnosticsText != null)
+                {
+                    diagnosticsText.BackColor = UiColors.Surface;
+                    diagnosticsText.ForeColor = UiColors.Secondary;
+                }
+            }
+            finally { diagnosticsPage.ResumeLayout(true); }
+            if (Visible && diagnosticsPageSelected) FlushRepaint();
         }
 
         private void UpdateDiagnosticsOverview(DiagnosticsSnapshot snapshot)

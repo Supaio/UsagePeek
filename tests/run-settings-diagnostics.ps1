@@ -14,7 +14,7 @@ $outputDirectory = Join-Path $root 'bin'
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 $output = Join-Path $outputDirectory 'SettingsDiagnosticsQa.exe'
 
-& $compiler /nologo /utf8output /target:exe /optimize+ `
+& $compiler /nologo /utf8output /target:exe /optimize+ /define:USAGEPEEK_QA `
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Drawing.dll `

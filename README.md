@@ -32,7 +32,7 @@ Codex 通过本机只读接口和会话元数据获取用量，Claude Code 和 A
 可从 [GitHub Releases](https://github.com/Supaio/UsagePeek/releases) 或
 [GitLab Releases](https://gitlab.com/Supaio/usagepeek/-/releases) 下载同版本单文件版，
 也可以[直接下载最新版 UsagePeek.exe](https://gitlab.com/Supaio/usagepeek/-/releases/permalink/latest/downloads/UsagePeek.exe)。
-也可直接下载 [4.1.0 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v4.1.0/dist/UsagePeek.exe)。
+也可直接下载 [4.1.1 标签内的 EXE](https://gitlab.com/Supaio/usagepeek/-/raw/v4.1.1/dist/UsagePeek.exe)。
 无需安装 UsagePeek，放在个人目录后直接运行。用量同步支持已登录的 Windows 桌面版，Antigravity 也可选用官方 CLI。
 Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈希，诊断技术详情可查看完整值。
 
@@ -40,20 +40,20 @@ Release 页面同时提供 SHA-256；“关于”页可复制当前 EXE 的哈�
 
 ### 多来源用量
 
-在用量详情左侧点击图标切换 Codex、Antigravity 和 Claude Code。中科大校徽对应
+在主面板顶部切换 Codex、Gemini 网页版、Antigravity 和 Claude Code。中科大校徽对应
 待接入的 DeepSeek。Claude Code 和 Google Antigravity 各自显示今天、昨天、近 30 天与本机
 累计 Token。Claude Code 读取 `.claude/projects`
 下的会话与子智能体计数，支持 `CLAUDE_CONFIG_DIR`。Antigravity 读取
 `.gemini/antigravity*/conversations` 下的本机会话数据库，以持久账本记录已采集的 Token 和 API 等价估值。
 
-用量面板在 100% 缩放时宽约 450 像素。Codex、Claude Code 和 Antigravity 的 TPS 图
+用量面板在 100% 缩放时宽约 560 像素。Codex、Claude Code 和 Antigravity 的 TPS 图
 显示最近 30 秒，支持每秒一格的 K 线、柱形和折线，读数采用近 5 秒的本机输出均速。
 5 小时和 7 天额度各有独立图表。近 7 天 Token 图可悬停查看日用量。
 Codex 的图表优先采用官方每日记录，也可显示本机记录。Claude Code 和 Antigravity 的图表使用
 各自的本机记录。
 
 Antigravity 优先从正在运行的 Windows 桌面版读取会员等级、AI Credits，以及 Gemini 和 Claude／GPT 各自的 5 小时和每周额度。
-桌面额度连接不可用时，已安装且用同一 Google 账号登录的官方 Antigravity CLI 可在后台继续采集订阅额度。
+桌面版运行期间使用桌面额度接口，暂时读不到时保留最近一次记录。退出桌面版后，已安装且用同一 Google 账号登录的官方 Antigravity CLI 可继续采集订阅额度。
 启动 UsagePeek、打开 Antigravity 页或手动刷新时会查询 Antigravity 额度，离线时使用已有记录。
 [Antigravity 登录说明](https://antigravity.google/docs/install/)
 
@@ -70,7 +70,7 @@ UsagePeek 从状态栏保存额度、同步时间和可用的网关支出上限�
 
 - 5 小时 Session 与 7 天 Weekly 用量、剩余量和重置倒计时。
 - 按当前消耗速度显示相对匀速的快慢，并预测额度耗尽时间或重置时余量。
-- 可用 Rate Limit Reset 次数、最近一张重置额度的到期时间。
+- 账户卡显示可用重置卡数量和最近到期日期，点击日期可查看完整本地时间。
 - 仅在确认检测到新的重置卡发放时显示托盘通知；首次读取只建立基线，
   卡被使用、过期、刷新失败或旧详情补回时不会误报。
 - 重置卡在到期前 24 小时内的首次成功刷新时提醒，启动时已不足 24 小时也会
@@ -78,9 +78,9 @@ UsagePeek 从状态栏保存额度、同步时间和可用的网关支出上限�
   提醒显示本地到期时间，遇到同时发卡时合并为一条通知。程序需保持运行，
   检查沿用每 5 分钟的刷新；已用完、已过期、缓存或没有到期时间时不提醒。
 - Credits / Extra Usage 余额。
-- 今天、昨天、近 30 天的本机 Token 与 API 等价费用估算。
-- 默认以美元显示费用；点击顶部 `$ USD` 会联网取得最新工作日 USD/CNY
-  参考汇率并切换为人民币，再点一次切回美元。
+- 展开成本卡的「明细」可查看今天、昨天和近 30 天的本机 Token 与 API 等价费用估算。
+- 默认以美元显示费用。点击成本卡的币种按钮可读取 USD/CNY 参考汇率并切换为人民币，
+  再点一次切回美元。
 - **本机累计估值**：首次读取现存 Codex 会话建立持久账本，此后只追加经过
   指纹核对的新用量；Codex 删除、迁移或恢复旧会话时，累计值不会倒退或重复。
 - **累计 Token**：优先显示 Codex 官方返回的账号历史累计；若当前版本或
@@ -283,7 +283,7 @@ cd usagepeek
 
 ```json
 {
-  "version": "4.1.0",
+  "version": "4.1.1",
   "url": "https://example.com/releases/UsagePeek.exe",
   "sha256": "64 位十六进制 SHA-256",
   "notes": "更新说明"

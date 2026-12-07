@@ -80,30 +80,19 @@ namespace UsagePeek
             glow = Color.FromArgb(62, 32, 218, 148);
         }
 
-        public static void DrawRosetteCardEmblem(Graphics g, RectangleF cardRect)
+        public static void DrawChevron(Graphics g, float cx, float cy, bool up, Color color)
         {
-            using (GraphicsPath cardPath = UiDrawing.RoundedRectangleF(cardRect, 8f))
-            using (LinearGradientBrush cardFill = new LinearGradientBrush(
-                cardRect,
-                UiTheme.IsDark ? Color.FromArgb(242, 236, 242, 250) : Color.FromArgb(248, 244, 247, 252),
-                UiTheme.IsDark ? Color.FromArgb(215, 194, 204, 220) : Color.FromArgb(240, 216, 224, 236),
-                35f))
-            using (Pen cardRim = new Pen(UiTheme.IsDark ? Color.FromArgb(148, 255, 255, 255) : Color.FromArgb(42, 15, 23, 42), 0.95f))
+            const float hw = 3.0f;
+            const float hh = 1.6f;
+            using (Pen pen = new Pen(color, 1.35f))
             {
-                g.FillPath(cardFill, cardPath);
-                g.DrawPath(cardRim, cardPath);
-            }
-            float cx = cardRect.X + cardRect.Width * 0.5f;
-            float cy = cardRect.Y + cardRect.Height * 0.5f;
-            using (Pen emblem = new Pen(Color.FromArgb(152, 114, 124, 142), 1.2f))
-            {
-                for (int p = 0; p < 6; p++)
-                {
-                    double a = p * Math.PI / 3d;
-                    float px = cx + (float)Math.Cos(a) * 3.4f;
-                    float py = cy + (float)Math.Sin(a) * 3.4f;
-                    g.DrawEllipse(emblem, px - 2.9f, py - 2.9f, 5.8f, 5.8f);
-                }
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                PointF[] pts = up
+                    ? new[] { new PointF(cx - hw, cy + hh), new PointF(cx, cy - hh), new PointF(cx + hw, cy + hh) }
+                    : new[] { new PointF(cx - hw, cy - hh), new PointF(cx, cy + hh), new PointF(cx + hw, cy - hh) };
+                g.DrawLines(pen, pts);
             }
         }
     }
@@ -130,6 +119,7 @@ namespace UsagePeek
             AccessibleName = "额度与 Token 概览";
         }
 
+#if USAGEPEEK_QA
         internal float PrimaryPercentForTesting
         {
             get { return snapshot != null && snapshot.Primary != null ? (float)UsageCardControl.ResolveRemainingExact(snapshot.Primary) : 0f; }
@@ -139,6 +129,7 @@ namespace UsagePeek
         {
             get { return snapshot != null && snapshot.Secondary != null ? (float)UsageCardControl.ResolveRemainingExact(snapshot.Secondary) : 0f; }
         }
+#endif
 
         public void SetSnapshot(UsageSnapshot value)
         {
@@ -692,10 +683,12 @@ namespace UsagePeek
         public bool ShowPendingSyncOnExpiry { get; set; }
         public string ExpiredSyncHint { get; set; }
 
+#if USAGEPEEK_QA
         internal float DisplayedPercentForTesting
         {
             get { return window == null ? 0f : (float)UsageCardControl.ResolveRemainingExact(window); }
         }
+#endif
 
         public GlassWindowQuotaCard(string title, bool weekly)
         {
@@ -881,15 +874,25 @@ namespace UsagePeek
         }
     }
 
+    internal enum CostCardSourceMode
+    {
+        Codex,
+        Antigravity,
+        ClaudeCode
+    }
+
     internal sealed class GlassAccountCard : Control
     {
         private string planText = "—";
-        private string midLabel = "积分余额";
+        private string midLabel = "Credits";
         private string midValue = "0";
-        private string bottomLabel = "额度重置";
-        private string bottomValue = "0 次";
+        private string bottomLabel = "重置卡";
+        private string bottomValue = "0 张";
         private string extraLabel = string.Empty;
         private string extraValue = string.Empty;
+        private DateTime? nextResetExpiryUtc;
+        private bool expiryDetailExpanded;
+        private bool expiryHovered;
         private UsageSnapshot codexSnapshot;
         private SourceQuotaSnapshot claudeQuota;
         private AntigravityCreditsSnapshot agCredits;
@@ -899,6 +902,22 @@ namespace UsagePeek
         private CurrencyDisplayState currency = new CurrencyDisplayState();
         private bool hovered;
         private SpringFloat hoverBlend = new SpringFloat(0f, 380f, 34f, 0.01f);
+
+        private bool CanToggleExpiryDetail
+        {
+            get { return nextResetExpiryUtc.HasValue; }
+        }
+
+#if USAGEPEEK_QA
+        internal bool ExpiryDetailExpandedForTesting { get { return expiryDetailExpanded; } }
+        internal bool CanToggleExpiryForTesting { get { return CanToggleExpiryDetail; } }
+        internal string ExpiryDisplayTextForTesting { get { return extraValue; } }
+
+        internal void ToggleExpiryDetailForTesting()
+        {
+            ToggleExpiryDetail();
+        }
+#endif
 
         public GlassAccountCard()
         {
@@ -946,10 +965,20 @@ namespace UsagePeek
             Invalidate();
         }
 
+        private void ToggleExpiryDetail()
+        {
+            if (!CanToggleExpiryDetail) return;
+            expiryDetailExpanded = !expiryDetailExpanded;
+            RefreshFields();
+            Invalidate();
+        }
+
         private void RefreshFields()
         {
             if (mode == "antigravity")
             {
+                nextResetExpiryUtc = null;
+                expiryDetailExpanded = false;
                 midLabel = "AI Credits";
                 midValue = agCreditsLoading ? "读取中…"
                     : agCredits != null
@@ -959,7 +988,7 @@ namespace UsagePeek
                 bottomValue = agGroup == AntigravityQuotaGroup.Gemini ? "Gemini" : "Claude / GPT";
                 extraLabel = string.Empty;
                 extraValue = string.Empty;
-                AccessibleDescription = planText + "；" + midLabel + " " + midValue + "；" + bottomLabel + " " + bottomValue;
+                UpdateInteractionAndAccessibility();
                 return;
             }
             if (mode == "claude")
@@ -968,6 +997,8 @@ namespace UsagePeek
                 ClaudeCodeSpendLimit spend = claudeQuota == null ? null : claudeQuota.ClaudeSpendLimit;
                 if (spend != null && spend.LimitUsd.HasValue && spend.LimitUsd.Value > 0m && spend.UsedUsd.HasValue)
                 {
+                    nextResetExpiryUtc = null;
+                    expiryDetailExpanded = false;
                     decimal rem = Math.Max(0m, spend.LimitUsd.Value - spend.UsedUsd.Value);
                     midLabel = "支出余量";
                     midValue = GlassFormatting.FormatMoney(rem, currency);
@@ -977,48 +1008,111 @@ namespace UsagePeek
                         : GlassFormatting.FormatMoney(spend.UsedUsd.Value, currency);
                     extraLabel = "月上限";
                     extraValue = GlassFormatting.FormatMoney(spend.LimitUsd.Value, currency);
+                    UpdateInteractionAndAccessibility();
+                    return;
                 }
-                else
-                {
-                    midLabel = "积分余额";
-                    midValue = FormatCredits(codexSnapshot, currency);
-                    int resets = codexSnapshot == null ? 0
-                        : codexSnapshot.RateLimitResetCreditsAvailable.HasValue ? codexSnapshot.RateLimitResetCreditsAvailable.Value
-                        : codexSnapshot.ResetCredits != null ? codexSnapshot.ResetCredits.Count : 0;
-                    bottomLabel = "额度重置";
-                    bottomValue = resets > 0 ? (resets + " 次") : "0 次";
-                    extraLabel = string.Empty;
-                    extraValue = string.Empty;
-                }
-                AccessibleDescription = planText + "；" + midLabel + " " + midValue + "；" + bottomLabel + " " + bottomValue;
+                RefreshCreditsAndResetFields(codexSnapshot);
+                UpdateInteractionAndAccessibility();
                 return;
             }
             planText = codexSnapshot == null || string.IsNullOrWhiteSpace(codexSnapshot.PlanType) ? "—" : codexSnapshot.PlanType;
-            midLabel = "积分余额";
-            midValue = FormatCredits(codexSnapshot, currency);
-            int codexResets = codexSnapshot == null ? 0
-                : codexSnapshot.RateLimitResetCreditsAvailable.HasValue ? codexSnapshot.RateLimitResetCreditsAvailable.Value
-                : codexSnapshot.ResetCredits != null ? codexSnapshot.ResetCredits.Count : 0;
-            bottomLabel = "额度重置";
-            bottomValue = codexResets > 0 ? (codexResets + " 次") : "0 次";
-            DateTime? nextExpiry = FindNextResetExpiryUtc(codexSnapshot);
-            if (codexResets > 0 && nextExpiry.HasValue)
+            RefreshCreditsAndResetFields(codexSnapshot);
+            UpdateInteractionAndAccessibility();
+        }
+
+        private void RefreshCreditsAndResetFields(UsageSnapshot snapshot)
+        {
+            midLabel = "Credits";
+            midValue = FormatCredits(snapshot, currency);
+            int resets = snapshot == null ? 0
+                : snapshot.RateLimitResetCreditsAvailable.HasValue ? snapshot.RateLimitResetCreditsAvailable.Value
+                : snapshot.ResetCredits != null ? snapshot.ResetCredits.Count : 0;
+            bottomLabel = "重置卡";
+            bottomValue = resets > 0 ? (resets + " 张") : "0 张";
+            DateTime? nextExpiry = snapshot == null ? (DateTime?)null : snapshot.GetNextResetCreditExpiryUtc(DateTime.UtcNow);
+            nextResetExpiryUtc = nextExpiry;
+            if (!nextExpiry.HasValue) expiryDetailExpanded = false;
+            if (nextExpiry.HasValue)
             {
-                extraLabel = "有效期至";
-                extraValue = nextExpiry.Value.ToLocalTime().ToString("MM/dd", CultureInfo.InvariantCulture);
+                DateTime local = nextExpiry.Value.ToLocalTime();
+                extraLabel = "最近到期";
+                extraValue = expiryDetailExpanded
+                    ? local.ToString("yyyy年M月d日 HH:mm", CultureInfo.CurrentCulture)
+                    : local.ToString("MM/dd", CultureInfo.InvariantCulture);
+            }
+            else if (resets > 0)
+            {
+                extraLabel = "最近到期";
+                extraValue = "未返回";
             }
             else
             {
                 extraLabel = string.Empty;
                 extraValue = string.Empty;
             }
-            AccessibleDescription = planText + "；" + midLabel + " " + midValue + "；" + bottomLabel + " " + bottomValue;
+        }
+
+        private void UpdateInteractionAndAccessibility()
+        {
+            TabStop = CanToggleExpiryDetail;
+            Cursor = CanToggleExpiryDetail ? Cursors.Hand : Cursors.Default;
+            if (!CanToggleExpiryDetail) expiryHovered = false;
+            string desc = planText + "；" + midLabel + " " + midValue + "；" + bottomLabel + " " + bottomValue;
+            if (!string.IsNullOrEmpty(extraLabel) && !string.IsNullOrEmpty(extraValue))
+                desc += "；" + extraLabel + " " + extraValue;
+            AccessibleDescription = desc;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (CanToggleExpiryDetail)
+            {
+                ToggleExpiryDetail();
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            bool nextHover = CanToggleExpiryDetail;
+            if (expiryHovered != nextHover)
+            {
+                expiryHovered = nextHover;
+                Invalidate();
+            }
+            Cursor target = CanToggleExpiryDetail ? Cursors.Hand : Cursors.Default;
+            if (Cursor != target) Cursor = target;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (CanToggleExpiryDetail && (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space))
+            {
+                e.SuppressKeyPress = true;
+                ToggleExpiryDetail();
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
         }
 
         protected override void OnMouseEnter(EventArgs e)
         {
             base.OnMouseEnter(e);
             hovered = true;
+            if (CanToggleExpiryDetail) expiryHovered = true;
             if (UiMotion.ShouldAnimate(this)) { hoverBlend.Target = 1f; UiMotionHub.Register(this, this, StepMotion); }
             else { hoverBlend.Snap(1f); Invalidate(); }
         }
@@ -1027,6 +1121,7 @@ namespace UsagePeek
         {
             base.OnMouseLeave(e);
             hovered = false;
+            expiryHovered = false;
             if (UiMotion.ShouldAnimate(this)) { hoverBlend.Target = 0f; UiMotionHub.Register(this, this, StepMotion); }
             else { hoverBlend.Snap(0f); Invalidate(); }
         }
@@ -1064,12 +1159,44 @@ namespace UsagePeek
             float hl = UiMotion.ShouldAnimate(this) ? hoverBlend.Value : (hovered ? 1f : 0f);
             UiDrawing.DrawGlassCard(g, new RectangleF(0.5f, 0.5f, w - 1.5f, h - 1.5f), 16f, hl);
 
-            int pad = 15;
+            int pad = w < 155 ? 12 : 15;
             int dividerY = 78;
-            using (Pen div = new Pen(UiTheme.IsDark
+            bool dark = UiTheme.IsDark;
+            using (Pen div = new Pen(dark
                 ? Color.FromArgb(26, 255, 255, 255)
                 : Color.FromArgb(24, 15, 23, 42), 1f))
                 g.DrawLine(div, pad, dividerY, w - pad, dividerY);
+
+            bool hasExtra = !string.IsNullOrEmpty(extraLabel) && !string.IsNullOrEmpty(extraValue);
+            bool showFullExpiry = expiryDetailExpanded && CanToggleExpiryDetail;
+            if (showFullExpiry)
+            {
+                RectangleF box = new RectangleF(pad - 4f, 128f, Math.Max(20f, w - (pad - 4f) * 2f), 42f);
+                using (GraphicsPath boxPath = UiDrawing.RoundedRectangleF(box, 9f))
+                using (SolidBrush boxFill = new SolidBrush(dark
+                    ? Color.FromArgb(24, 255, 255, 255)
+                    : Color.FromArgb(14, 15, 23, 42)))
+                using (Pen boxRim = new Pen(UiDrawing.WithAlpha(UiColors.Accent, dark ? 110 : 76), 1f))
+                {
+                    g.FillPath(boxFill, boxPath);
+                    g.DrawPath(boxRim, boxPath);
+                }
+                GlassFormatting.DrawChevron(g, w - pad - 4.5f, 139f, true, UiColors.Accent);
+            }
+            else if (CanToggleExpiryDetail)
+            {
+                if (expiryHovered || (Focused && ShowFocusCues))
+                {
+                    RectangleF rowPill = new RectangleF(pad - 4f, 143f, Math.Max(20f, w - (pad - 4f) * 2f), 25f);
+                    using (GraphicsPath pillPath = UiDrawing.RoundedRectangleF(rowPill, 7f))
+                    using (SolidBrush pillFill = new SolidBrush(dark
+                        ? Color.FromArgb(22, 255, 255, 255)
+                        : Color.FromArgb(14, 15, 23, 42)))
+                        g.FillPath(pillFill, pillPath);
+                }
+                GlassFormatting.DrawChevron(g, w - pad - 4.5f, 156.5f, false,
+                    expiryHovered ? UiColors.Accent : UiColors.Secondary);
+            }
 
             g.Restore(state);
 
@@ -1081,45 +1208,61 @@ namespace UsagePeek
             UiDrawing.DrawCrispText(this, g, planText, "Segoe UI", 17.5f, FontStyle.Bold,
                 UiColors.Text, new Rectangle(pad, 37, w - pad * 2, 32), left);
 
-            bool hasExtra = !string.IsNullOrEmpty(extraLabel) && !string.IsNullOrEmpty(extraValue);
+            int innerW = w - pad * 2;
+            int labelColW = Math.Min(64, Math.Max(52, innerW / 2 - 4));
+            float midValPt = midValue.Length > 10 ? 9.2f : midValue.Length > 8 ? 10.0f : 11.0f;
+            float botValPt = bottomValue.Length > 10 ? 9.4f : bottomValue.Length > 8 ? 10.2f : 11.2f;
+
+            if (showFullExpiry)
+            {
+                UiDrawing.DrawCrispText(this, g, midLabel, "Microsoft YaHei UI", 9.0f, FontStyle.Regular,
+                    UiColors.Muted, new Rectangle(pad, 83, labelColW, 20), left);
+                UiDrawing.DrawCrispText(this, g, midValue, "Segoe UI", Math.Min(midValPt, 10.4f), FontStyle.Bold,
+                    UiColors.Text, new Rectangle(pad + labelColW - 4, 82, innerW - labelColW + 4, 21), right);
+
+                UiDrawing.DrawCrispText(this, g, bottomLabel, "Microsoft YaHei UI", 9.0f, FontStyle.Regular,
+                    UiColors.Muted, new Rectangle(pad, 105, labelColW, 20), left);
+                UiDrawing.DrawCrispText(this, g, bottomValue, "Microsoft YaHei UI", Math.Min(botValPt, 10.4f), FontStyle.Bold,
+                    UiColors.Text, new Rectangle(pad + labelColW - 4, 104, innerW - labelColW + 4, 21), right);
+
+                UiDrawing.DrawCrispText(this, g, extraLabel, "Microsoft YaHei UI", 8.0f, FontStyle.Regular,
+                    UiColors.Muted, new Rectangle(pad, 131, innerW - 46, 16), left);
+                UiDrawing.DrawCrispText(this, g, "收起", "Microsoft YaHei UI", 7.8f, FontStyle.Bold,
+                    UiColors.Accent, new Rectangle(pad + innerW - 48, 131, 36, 16), right);
+                float fullPt = w < 158 ? 7.8f : 8.4f;
+                UiDrawing.DrawCrispText(this, g, extraValue, "Microsoft YaHei UI", fullPt, FontStyle.Bold,
+                    UiColors.Text, new Rectangle(pad, 148, innerW, 19), left);
+                return;
+            }
+
             int row1Y = hasExtra ? 88 : 94;
             int row2Y = hasExtra ? 117 : 132;
             int row3Y = 146;
-            int innerW = w - pad * 2;
-            float midValPt = midValue.Length > 10 ? 9.4f : midValue.Length > 8 ? 10.2f : 11.0f;
-            float botValPt = bottomValue.Length > 10 ? 9.6f : bottomValue.Length > 8 ? 10.4f : 11.4f;
 
             UiDrawing.DrawCrispText(this, g, midLabel, "Microsoft YaHei UI", 9.4f, FontStyle.Regular,
-                UiColors.Muted, new Rectangle(pad, row1Y, 68, 22), left);
+                UiColors.Muted, new Rectangle(pad, row1Y, labelColW, 22), left);
             UiDrawing.DrawCrispText(this, g, midValue, "Segoe UI", midValPt, FontStyle.Bold,
-                UiColors.Text, new Rectangle(pad + 60, row1Y - 1, innerW - 60, 24), right);
+                UiColors.Text, new Rectangle(pad + labelColW - 4, row1Y - 1, innerW - labelColW + 4, 24), right);
 
             UiDrawing.DrawCrispText(this, g, bottomLabel, "Microsoft YaHei UI", 9.4f, FontStyle.Regular,
-                UiColors.Muted, new Rectangle(pad, row2Y, 68, 22), left);
+                UiColors.Muted, new Rectangle(pad, row2Y, labelColW, 22), left);
             UiDrawing.DrawCrispText(this, g, bottomValue, "Microsoft YaHei UI", botValPt, FontStyle.Bold,
-                UiColors.Text, new Rectangle(pad + 60, row2Y - 1, innerW - 60, 24), right);
+                UiColors.Text, new Rectangle(pad + labelColW - 4, row2Y - 1, innerW - labelColW + 4, 24), right);
 
             if (hasExtra)
             {
-                float extValPt = extraValue.Length > 10 ? 9.2f : 10.2f;
+                Color extraColor = CanToggleExpiryDetail
+                    ? (expiryHovered ? UiColors.Accent : UiColors.Secondary)
+                    : (extraValue == "未返回" ? UiColors.Muted : UiColors.Secondary);
+                int chevronReserve = CanToggleExpiryDetail ? 12 : 0;
+                float extValPt = extraValue.Length > 10 ? 9.0f : 9.8f;
+                string extraFont = extraValue == "未返回" ? "Microsoft YaHei UI" : "Segoe UI";
                 UiDrawing.DrawCrispText(this, g, extraLabel, "Microsoft YaHei UI", 9.2f, FontStyle.Regular,
-                    UiColors.Muted, new Rectangle(pad, row3Y, 68, 21), left);
-                UiDrawing.DrawCrispText(this, g, extraValue, "Segoe UI", extValPt, FontStyle.Bold,
-                    UiColors.Secondary, new Rectangle(pad + 60, row3Y - 1, innerW - 60, 23), right);
+                    UiColors.Muted, new Rectangle(pad, row3Y, labelColW, 21), left);
+                UiDrawing.DrawCrispText(this, g, extraValue, extraFont, extValPt,
+                    CanToggleExpiryDetail ? FontStyle.Bold : FontStyle.Regular,
+                    extraColor, new Rectangle(pad + labelColW - 4, row3Y - 1, Math.Max(12, innerW - labelColW + 4 - chevronReserve), 23), right);
             }
-        }
-
-        private static DateTime? FindNextResetExpiryUtc(UsageSnapshot s)
-        {
-            if (s == null || s.ResetCredits == null || s.ResetCredits.Count == 0) return null;
-            DateTime? earliest = null;
-            foreach (RateLimitResetCreditSnapshot credit in s.ResetCredits)
-            {
-                if (credit == null || !credit.ExpiresAtUtc.HasValue) continue;
-                if (!earliest.HasValue || credit.ExpiresAtUtc.Value < earliest.Value)
-                    earliest = credit.ExpiresAtUtc.Value;
-            }
-            return earliest;
         }
 
         private static string FormatCredits(UsageSnapshot s, CurrencyDisplayState cur)
@@ -1134,9 +1277,19 @@ namespace UsagePeek
 
     internal sealed class GlassCostSparklineCard : Control
     {
+        internal const int CollapsedHeight = 110;
+        private const int ExpandedBaseHeight = 248;
+        private const int ExtraDetailRowHeight = 24;
         private const int BarCount = 18;
+
+        private CostCardSourceMode sourceMode = CostCardSourceMode.Codex;
         private UsageSnapshot snapshot;
         private CurrencyDisplayState currency = new CurrencyDisplayState();
+        private bool currencyLoading;
+        private AntigravityCreditsSnapshot antigravityCredits;
+        private bool antigravityCreditsLoading;
+        private SourceQuotaSnapshot claudeQuota;
+        private DateTime? ledgerUpdatedAtUtc;
         private readonly Dictionary<DateTime, long> allDailyTokens = new Dictionary<DateTime, long>();
         private readonly long[] sparkValues = new long[BarCount];
         private long sparkMax;
@@ -1147,13 +1300,130 @@ namespace UsagePeek
         private bool hovered;
         private bool scrubberHovered;
         private bool draggingScrubber;
+        private bool auditHovered;
+        private bool currencyHovered;
+        private bool currencyPressed;
+        private bool detailsHovered;
+        private bool detailsPressed;
+        private bool detailsExpanded;
+        private int lastNotifiedHeight = CollapsedHeight;
         private float dragGrabOffsetX;
         private SpringFloat hoverBlend = new SpringFloat(0f, 380f, 34f, 0.01f);
 
+        public CostCardSourceMode SourceMode
+        {
+            get { return sourceMode; }
+            set
+            {
+                if (sourceMode == value) return;
+                sourceMode = value;
+                UpdateAccessibility();
+                NotifyHeightIfChanged();
+                Invalidate();
+            }
+        }
+
+        public bool DetailsExpanded { get { return detailsExpanded; } }
+
+        public int PreferredLogicalHeight
+        {
+            get { return CalculatePreferredHeight(); }
+        }
+
         public event EventHandler CurrencyToggleRequested;
         public event EventHandler EstimateAuditRequested;
+        public event EventHandler DetailsExpandedChanged;
 
+#if USAGEPEEK_QA
         internal int EndOffsetDaysForTesting { get { return endOffsetDays; } }
+        internal bool DetailsExpandedForTesting { get { return detailsExpanded; } }
+
+        internal RectangleF DetailsButtonBoundsForTesting
+        {
+            get
+            {
+                float sparkX, sparkW, scrubY, thumbX, thumbW;
+                RectangleF currencyRect, detailsRect;
+                GetHeaderLayout(Math.Max(320, UiDrawing.LogicalWidth(this)), out sparkX, out sparkW, out scrubY, out thumbX, out thumbW, out currencyRect, out detailsRect);
+                return detailsRect;
+            }
+        }
+
+        internal RectangleF CurrencyButtonBoundsForTesting
+        {
+            get
+            {
+                float sparkX, sparkW, scrubY, thumbX, thumbW;
+                RectangleF currencyRect, detailsRect;
+                GetHeaderLayout(Math.Max(320, UiDrawing.LogicalWidth(this)), out sparkX, out sparkW, out scrubY, out thumbX, out thumbW, out currencyRect, out detailsRect);
+                return currencyRect;
+            }
+        }
+
+        internal void ToggleDetailsForTesting()
+        {
+            ToggleDetails();
+        }
+
+        internal void ClickEstimateAuditForTesting()
+        {
+            EventHandler audit = EstimateAuditRequested;
+            if (audit != null) audit(this, EventArgs.Empty);
+        }
+
+        internal void ClickCurrencyToggleForTesting()
+        {
+            if (currencyLoading) return;
+            EventHandler toggle = CurrencyToggleRequested;
+            if (toggle != null) toggle(this, EventArgs.Empty);
+        }
+
+        internal string DescribeDetailsForTesting()
+        {
+            List<string> parts = new List<string>();
+            parts.Add("expanded:" + (detailsExpanded ? "true" : "false"));
+            parts.Add("currency:" + FormatCurrencyPillText());
+            TokenPeriodSnapshot lifetime = snapshot == null || snapshot.LocalTokenUsage == null
+                ? null : snapshot.LocalTokenUsage.Lifetime;
+            TokenPeriodSnapshot today = snapshot == null || snapshot.LocalTokenUsage == null
+                ? null : snapshot.LocalTokenUsage.Today;
+            TokenPeriodSnapshot yesterday = snapshot == null || snapshot.LocalTokenUsage == null
+                ? null : snapshot.LocalTokenUsage.Yesterday;
+            TokenPeriodSnapshot last30 = snapshot == null || snapshot.LocalTokenUsage == null
+                ? null : snapshot.LocalTokenUsage.Last30Days;
+            parts.Add("lifetime:" + FormatDetailPeriodCost(lifetime, currency) + "|" + FormatLifetimeCostNote(lifetime));
+            parts.Add("today:" + FormatPeriodTokens(today) + "|" + FormatDetailPeriodCost(today, currency));
+            parts.Add("yesterday:" + FormatPeriodTokens(yesterday) + "|" + FormatDetailPeriodCost(yesterday, currency));
+            parts.Add("last30:" + FormatPeriodTokens(last30) + "|" + FormatDetailPeriodCost(last30, currency));
+            parts.Add("scope:" + FormatScopeText());
+            if (lifetime != null && lifetime.HasData && lifetime.TotalTokens > 0)
+            {
+                long unpriced = Math.Max(0L, lifetime.TotalTokens - lifetime.PricedTokens);
+                parts.Add("unpriced:" + unpriced);
+            }
+            else
+            {
+                parts.Add("unpriced:none");
+            }
+            if (sourceMode == CostCardSourceMode.Antigravity)
+            {
+                parts.Add("agyCredits:" + FormatAntigravityCreditsLine());
+            }
+            else if (sourceMode == CostCardSourceMode.ClaudeCode)
+            {
+                if (claudeQuota != null && claudeQuota.ClaudeSpendLimit != null)
+                    parts.Add("spend:" + UsageDetailsControl.FormatClaudeSpendLimit(claudeQuota.ClaudeSpendLimit, currency, DateTime.UtcNow));
+                string planType = ResolveClaudePlanType();
+                if (!string.IsNullOrWhiteSpace(planType))
+                    parts.Add("plan:" + planType);
+                if (HasClaudeCreditBalance())
+                    parts.Add("credits:" + FormatClaudeCreditsText());
+                if (HasClaudeResetCredits())
+                    parts.Add("reset:" + FormatClaudeResetSummary());
+            }
+            return string.Join(";", parts.ToArray());
+        }
+#endif
 
         public GlassCostSparklineCard()
         {
@@ -1167,6 +1437,20 @@ namespace UsagePeek
             AccessibleName = "成本估算与近 18 天趋势";
         }
 
+        public void SetDetailsExpanded(bool expanded)
+        {
+            if (detailsExpanded == expanded) return;
+            detailsExpanded = expanded;
+            UpdateAccessibility();
+            NotifyHeightIfChanged();
+            Invalidate();
+        }
+
+        public void ToggleDetails()
+        {
+            SetDetailsExpanded(!detailsExpanded);
+        }
+
         public void SetSnapshot(UsageSnapshot value)
         {
             snapshot = value;
@@ -1174,14 +1458,69 @@ namespace UsagePeek
             if (endOffsetDays > maxEndOffsetDays) endOffsetDays = maxEndOffsetDays;
             RebuildWindow();
             UpdateAccessibility();
+            NotifyHeightIfChanged();
             Invalidate();
         }
 
         public void SetCurrency(CurrencyDisplayState value)
         {
             currency = value ?? new CurrencyDisplayState();
+            currencyLoading = false;
             UpdateAccessibility();
             Invalidate();
+        }
+
+        public void SetCurrencyLoading(bool loading)
+        {
+            if (currencyLoading == loading) return;
+            currencyLoading = loading;
+            Invalidate();
+        }
+
+        public void SetAntigravityContext(AntigravityCreditsSnapshot credits, bool creditsLoading, DateTime? ledgerObservedUtc)
+        {
+            antigravityCredits = credits;
+            antigravityCreditsLoading = creditsLoading;
+            if (ledgerObservedUtc.HasValue) ledgerUpdatedAtUtc = ledgerObservedUtc;
+            UpdateAccessibility();
+            NotifyHeightIfChanged();
+            Invalidate();
+        }
+
+        public void SetClaudeCodeContext(SourceQuotaSnapshot quota, DateTime? ledgerObservedUtc)
+        {
+            claudeQuota = quota;
+            if (ledgerObservedUtc.HasValue) ledgerUpdatedAtUtc = ledgerObservedUtc;
+            UpdateAccessibility();
+            NotifyHeightIfChanged();
+            Invalidate();
+        }
+
+        private int CalculatePreferredHeight()
+        {
+            if (!detailsExpanded) return CollapsedHeight;
+            int height = ExpandedBaseHeight;
+            if (sourceMode == CostCardSourceMode.Antigravity)
+            {
+                height += ExtraDetailRowHeight;
+            }
+            else if (sourceMode == CostCardSourceMode.ClaudeCode)
+            {
+                if (claudeQuota != null && claudeQuota.ClaudeSpendLimit != null)
+                    height += ExtraDetailRowHeight;
+                if (HasClaudeCreditBalance() || HasClaudeResetCredits())
+                    height += ExtraDetailRowHeight;
+            }
+            return height;
+        }
+
+        private void NotifyHeightIfChanged()
+        {
+            int nextHeight = CalculatePreferredHeight();
+            if (nextHeight == lastNotifiedHeight) return;
+            lastNotifiedHeight = nextHeight;
+            EventHandler handler = DetailsExpandedChanged;
+            if (handler != null) handler(this, EventArgs.Empty);
         }
 
         private void UpdateAccessibility()
@@ -1190,8 +1529,20 @@ namespace UsagePeek
                 ? (snapshot.LocalTokenUsage.Lifetime ?? snapshot.LocalTokenUsage.Last30Days) : null;
             TokenPeriodSnapshot pToday = snapshot != null && snapshot.LocalTokenUsage != null
                 ? snapshot.LocalTokenUsage.Today : null;
-            AccessibleDescription = "累计总估算 " + FormatPeriodCost(pTotal, currency) +
-                "；最近一天 " + FormatPeriodCost(pToday, currency);
+            string desc = "累计总估算 " + FormatPeriodCost(pTotal, currency) +
+                "；最近一天 " + FormatPeriodCost(pToday, currency) +
+                "；币种 " + FormatCurrencyPillText();
+            if (detailsExpanded)
+            {
+                TokenPeriodSnapshot yesterday = snapshot != null && snapshot.LocalTokenUsage != null
+                    ? snapshot.LocalTokenUsage.Yesterday : null;
+                TokenPeriodSnapshot last30 = snapshot != null && snapshot.LocalTokenUsage != null
+                    ? snapshot.LocalTokenUsage.Last30Days : null;
+                desc += "；明细已展开：今天 " + FormatPeriodTokens(pToday) + " " + FormatDetailPeriodCost(pToday, currency) +
+                    "，昨天 " + FormatPeriodTokens(yesterday) + " " + FormatDetailPeriodCost(yesterday, currency) +
+                    "，近 30 天 " + FormatPeriodTokens(last30) + " " + FormatDetailPeriodCost(last30, currency);
+            }
+            AccessibleDescription = desc;
         }
 
         private void RebuildAllDays()
@@ -1253,15 +1604,58 @@ namespace UsagePeek
             if (globalMax > sparkMax) sparkMax = Math.Max(sparkMax, globalMax / 4);
         }
 
-        private void GetSparkGeometry(int w, int h, out float sparkX, out float sparkW, out float scrubY, out float thumbX, out float thumbW)
+        private string FormatCurrencyPillText()
         {
-            sparkX = 176f;
-            sparkW = Math.Max(60f, w - 344f);
-            scrubY = h - 15f;
+            if (currencyLoading) return "汇率…";
+            if (currency != null && currency.ShowCny)
+            {
+                return currency.UsdToCnyRate.HasValue
+                    ? "CNY " + currency.UsdToCnyRate.Value.ToString("0.00", CultureInfo.InvariantCulture)
+                    : "CNY · 换算";
+            }
+            return "USD · 换算";
+        }
+
+        private void GetHeaderLayout(
+            int w,
+            out float sparkX,
+            out float sparkW,
+            out float scrubY,
+            out float thumbX,
+            out float thumbW,
+            out RectangleF currencyRect,
+            out RectangleF detailsRect)
+        {
+            const int pad = 16;
+            if (w >= 500)
+            {
+                sparkX = 176f;
+                sparkW = Math.Max(60f, w - 344f);
+            }
+            else
+            {
+                int leftW = Math.Max(112, Math.Min(154, (int)Math.Round(w * 0.30f)));
+                int rightW = Math.Max(130, Math.Min(154, (int)Math.Round(w * 0.34f)));
+                sparkX = pad + leftW + 6f;
+                sparkW = Math.Max(44f, w - pad * 2 - leftW - rightW - 12f);
+            }
+            scrubY = CollapsedHeight - 15f;
             float ratio = BarCount / (float)(BarCount + Math.Max(1, maxEndOffsetDays));
             thumbW = Math.Max(28f, Math.Min(sparkW * 0.58f, sparkW * Math.Max(0.24f, ratio * 2.2f)));
             float pos = maxEndOffsetDays <= 0 ? 1f : 1f - (endOffsetDays / (float)maxEndOffsetDays);
             thumbX = sparkX + (sparkW - thumbW) * UiMotion.Clamp01(pos);
+
+            const float pillY = 75f;
+            const float pillH = 24f;
+            const float detailW = 54f;
+            float detailX = w - pad - detailW;
+            detailsRect = new RectangleF(detailX, pillY, detailW, pillH);
+
+            string currText = FormatCurrencyPillText();
+            int measuredCurrW = UiDrawing.MeasureCrispText(currText, "Microsoft YaHei UI", 8.2f, FontStyle.Bold).Width + 14;
+            float maxCurrW = Math.Max(52f, detailX - 6f - (sparkX + sparkW + 4f));
+            float currW = Math.Max(54f, Math.Min(maxCurrW, measuredCurrW));
+            currencyRect = new RectangleF(detailX - 6f - currW, pillY, currW, pillH);
         }
 
         private void SetOffsetFromThumbX(float desiredThumbX, float sparkX, float sparkW, float thumbW)
@@ -1293,9 +1687,29 @@ namespace UsagePeek
             float lx, ly;
             ToLogical(e.X, e.Y, out lx, out ly);
             int lw = UiDrawing.LogicalWidth(this);
-            int lh = UiDrawing.LogicalHeight(this);
             float sparkX, sparkW, scrubY, thumbX, thumbW;
-            GetSparkGeometry(lw, lh, out sparkX, out sparkW, out scrubY, out thumbX, out thumbW);
+            RectangleF currencyRect, detailsRect;
+            GetHeaderLayout(lw, out sparkX, out sparkW, out scrubY, out thumbX, out thumbW, out currencyRect, out detailsRect);
+
+            if (detailsRect.Contains(lx, ly))
+            {
+                detailsPressed = true;
+                ToggleDetails();
+                return;
+            }
+            if (currencyRect.Contains(lx, ly))
+            {
+                if (!currencyLoading)
+                {
+                    currencyPressed = true;
+                    Invalidate();
+                    EventHandler toggle = CurrencyToggleRequested;
+                    if (toggle != null) toggle(this, EventArgs.Empty);
+                }
+                return;
+            }
+
+            if (ly > CollapsedHeight) return;
 
             if (lx >= sparkX - 10f && lx <= sparkX + sparkW + 10f && ly >= scrubY - 12f)
             {
@@ -1317,14 +1731,8 @@ namespace UsagePeek
                 EventHandler audit = EstimateAuditRequested;
                 if (audit != null) audit(this, EventArgs.Empty);
             }
-            else if (lx > sparkX + sparkW)
+            else if (lx >= sparkX && lx <= sparkX + sparkW)
             {
-                EventHandler toggle = CurrencyToggleRequested;
-                if (toggle != null) toggle(this, EventArgs.Empty);
-            }
-            else
-            {
-                // Allow dragging directly inside the center sparkline plot to scrub too
                 draggingScrubber = true;
                 Capture = true;
                 dragGrabOffsetX = thumbW * 0.5f;
@@ -1339,9 +1747,9 @@ namespace UsagePeek
             float lx, ly;
             ToLogical(e.X, e.Y, out lx, out ly);
             int lw = UiDrawing.LogicalWidth(this);
-            int lh = UiDrawing.LogicalHeight(this);
             float sparkX, sparkW, scrubY, thumbX, thumbW;
-            GetSparkGeometry(lw, lh, out sparkX, out sparkW, out scrubY, out thumbX, out thumbW);
+            RectangleF currencyRect, detailsRect;
+            GetHeaderLayout(lw, out sparkX, out sparkW, out scrubY, out thumbX, out thumbW, out currencyRect, out detailsRect);
 
             if (draggingScrubber)
             {
@@ -1349,18 +1757,28 @@ namespace UsagePeek
                 return;
             }
 
-            bool onScrub = lx >= sparkX - 8f && lx <= sparkX + sparkW + 8f && ly >= scrubY - 10f;
+            bool onDetails = detailsRect.Contains(lx, ly);
+            bool onCurrency = !onDetails && currencyRect.Contains(lx, ly);
+            bool onScrub = !onDetails && !onCurrency && ly <= CollapsedHeight &&
+                lx >= sparkX - 8f && lx <= sparkX + sparkW + 8f && ly >= scrubY - 10f;
+            bool onAudit = !onDetails && !onCurrency && !onScrub && ly <= CollapsedHeight && lx < sparkX;
             int nextBar = -1;
-            if (!onScrub && lx >= sparkX && lx <= sparkX + sparkW && ly >= 16f && ly <= lh - 24f)
+            if (!onDetails && !onCurrency && !onScrub && lx >= sparkX && lx <= sparkX + sparkW && ly >= 16f && ly <= CollapsedHeight - 24f)
             {
                 float slot = sparkW / BarCount;
                 int idx = (int)Math.Floor((lx - sparkX) / slot);
                 if (idx >= 0 && idx < BarCount) nextBar = idx;
             }
-            bool changed = onScrub != scrubberHovered || nextBar != hoveredBar;
+            bool changed = onScrub != scrubberHovered || nextBar != hoveredBar ||
+                onDetails != detailsHovered || onCurrency != currencyHovered || onAudit != auditHovered;
             scrubberHovered = onScrub;
             hoveredBar = nextBar;
-            Cursor targetCursor = onScrub ? Cursors.SizeWE : Cursors.Hand;
+            detailsHovered = onDetails;
+            currencyHovered = onCurrency;
+            auditHovered = onAudit;
+            Cursor targetCursor = onScrub ? Cursors.SizeWE
+                : (onDetails || (onCurrency && !currencyLoading) || onAudit || nextBar >= 0) ? Cursors.Hand
+                : Cursors.Default;
             if (Cursor != targetCursor) Cursor = targetCursor;
             if (changed) Invalidate();
         }
@@ -1368,12 +1786,15 @@ namespace UsagePeek
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            bool changed = draggingScrubber || detailsPressed || currencyPressed;
             if (draggingScrubber)
             {
                 draggingScrubber = false;
                 Capture = false;
-                Invalidate();
             }
+            detailsPressed = false;
+            currencyPressed = false;
+            if (changed) Invalidate();
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
@@ -1389,6 +1810,13 @@ namespace UsagePeek
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
+            float lx, ly;
+            ToLogical(e.X, e.Y, out lx, out ly);
+            int lw = UiDrawing.LogicalWidth(this);
+            float sparkX, sparkW, scrubY, thumbX, thumbW;
+            RectangleF currencyRect, detailsRect;
+            GetHeaderLayout(lw, out sparkX, out sparkW, out scrubY, out thumbX, out thumbW, out currencyRect, out detailsRect);
+            if (ly > CollapsedHeight || lx < sparkX - 10f || lx > sparkX + sparkW + 10f) return;
             int step = e.Delta > 0 ? -3 : 3;
             int next = Math.Max(0, Math.Min(maxEndOffsetDays, endOffsetDays + step));
             if (next != endOffsetDays)
@@ -1412,8 +1840,13 @@ namespace UsagePeek
             base.OnMouseLeave(e);
             hovered = false;
             scrubberHovered = false;
+            auditHovered = false;
+            currencyHovered = false;
+            detailsHovered = false;
+            currencyPressed = false;
+            detailsPressed = false;
             hoveredBar = -1;
-            if (Cursor != Cursors.Hand) Cursor = Cursors.Hand;
+            if (Cursor != Cursors.Default) Cursor = Cursors.Default;
             if (UiMotion.ShouldAnimate(this)) { hoverBlend.Target = 0f; UiMotionHub.Register(this, this, StepMotion); }
             else { hoverBlend.Snap(0f); Invalidate(); }
         }
@@ -1451,11 +1884,12 @@ namespace UsagePeek
             float hl = UiMotion.ShouldAnimate(this) ? hoverBlend.Value : (hovered ? 1f : 0f);
             UiDrawing.DrawGlassCard(g, new RectangleF(0.5f, 0.5f, w - 1.5f, h - 1.5f), 16f, hl);
 
-            // Center monochrome vertical bar sparkline
+            // Center monochrome vertical bar sparkline (fixed inside top CollapsedHeight band)
             float sparkX, sparkW, scrubY, thumbX, thumbW;
-            GetSparkGeometry(w, h, out sparkX, out sparkW, out scrubY, out thumbX, out thumbW);
+            RectangleF currencyRect, detailsRect;
+            GetHeaderLayout(w, out sparkX, out sparkW, out scrubY, out thumbX, out thumbW, out currencyRect, out detailsRect);
             int sparkTop = 20;
-            int sparkH = h - 46;
+            int sparkH = CollapsedHeight - 46;
             float slot = sparkW / BarCount;
             float barW = Math.Max(3.6f, Math.Min(6.8f, slot * 0.56f));
             bool dark = UiTheme.IsDark;
@@ -1493,6 +1927,28 @@ namespace UsagePeek
                     : (dark ? Color.FromArgb(98, 255, 255, 255) : Color.FromArgb(74, 15, 23, 42))))
                 g.FillPath(thumbBrush, thumbPath);
 
+            // Right-bottom interactive glass capsules: Currency toggle + Details toggle
+            bool showCny = currency != null && currency.ShowCny;
+            UiDrawing.DrawGlassCapsule(g, currencyRect, showCny && !currencyLoading, currencyHovered && !currencyLoading, currencyPressed);
+            UiDrawing.DrawGlassCapsule(g, detailsRect, detailsExpanded, detailsHovered, detailsPressed);
+            Color detailChevronColor = (detailsExpanded || detailsHovered) ? UiColors.Accent : UiColors.Text;
+            GlassFormatting.DrawChevron(g, detailsRect.Right - 10.5f, detailsRect.Top + detailsRect.Height * 0.5f + 0.5f,
+                detailsExpanded, detailChevronColor);
+
+            // Expanded details dividers
+            if (detailsExpanded && h >= CollapsedHeight + 24)
+            {
+                int padLine = 16;
+                using (Pen div = new Pen(dark
+                    ? Color.FromArgb(26, 255, 255, 255)
+                    : Color.FromArgb(24, 15, 23, 42), 1f))
+                {
+                    g.DrawLine(div, padLine, CollapsedHeight, w - padLine, CollapsedHeight);
+                    if (h >= 220)
+                        g.DrawLine(div, padLine, 214, w - padLine, 214);
+                }
+            }
+
             g.Restore(state);
 
             TextFormatFlags left = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
@@ -1522,6 +1978,10 @@ namespace UsagePeek
             }
 
             int pad = 16;
+            int leftW = Math.Max(100, (int)sparkX - pad - 4);
+            int rightX = (int)Math.Ceiling(sparkX + sparkW + 4f);
+            int rightW = Math.Max(100, w - pad - rightX);
+
             TokenPeriodSnapshot pTotal = snapshot != null && snapshot.LocalTokenUsage != null
                 ? (snapshot.LocalTokenUsage.Lifetime ?? snapshot.LocalTokenUsage.Last30Days) : null;
             TokenPeriodSnapshot pToday = snapshot != null && snapshot.LocalTokenUsage != null
@@ -1529,30 +1989,303 @@ namespace UsagePeek
 
             string totalPrice = FormatPeriodCost(pTotal, currency);
             string todayPrice = FormatPeriodCost(pToday, currency);
-            float totalPt = totalPrice.Length >= 13 ? 14.5f : totalPrice.Length >= 11 ? 15.8f : 17.2f;
-            float todayPt = todayPrice.Length >= 13 ? 14.5f : todayPrice.Length >= 11 ? 15.8f : 17.2f;
+            bool totalChinese = totalPrice == "价格待补充";
+            bool todayChinese = todayPrice == "价格待补充";
+            float totalPt = totalChinese ? 13.0f : totalPrice.Length >= 13 ? 14.2f : totalPrice.Length >= 11 ? 15.6f : 17.0f;
+            float todayPt = todayChinese ? 13.0f : todayPrice.Length >= 13 ? 14.2f : todayPrice.Length >= 11 ? 15.6f : 17.0f;
 
-            UiDrawing.DrawCrispText(this, g, "成本估算", "Microsoft YaHei UI", 9.6f, FontStyle.Regular,
-                UiColors.Muted, new Rectangle(pad, 13, 152, 21), left);
-            UiDrawing.DrawCrispText(this, g, totalPrice, "Segoe UI", totalPt, FontStyle.Bold,
-                UiColors.Text, new Rectangle(pad, 39, 158, 34), left);
-            UiDrawing.DrawCrispText(this, g, "累计总估算", "Microsoft YaHei UI", 9.4f, FontStyle.Regular,
-                UiColors.Muted, new Rectangle(pad, 78, 152, 21), left);
+            bool partialTotal = pTotal != null && pTotal.HasData && !pTotal.HasCompleteCostEstimate;
+            string leftFoot = partialTotal ? "部分待补价 · 对账 ›" : "累计总估算 · 对账 ›";
+            Color leftFootColor = auditHovered ? UiColors.Accent : (partialTotal ? UiColors.Warning : UiColors.Muted);
 
-            UiDrawing.DrawCrispText(this, g, "最近一天", "Microsoft YaHei UI", 9.6f, FontStyle.Regular,
-                UiColors.Muted, new Rectangle(w - pad - 150, 13, 150, 21), right);
-            UiDrawing.DrawCrispText(this, g, todayPrice, "Segoe UI", todayPt, FontStyle.Bold,
-                UiColors.Text, new Rectangle(w - pad - 156, 39, 156, 34), right);
-            string foot = currency != null && currency.ShowCny && currency.UsdToCnyRate.HasValue
-                ? "CNY · 估算非账单" : "USD · 估算非账单";
-            UiDrawing.DrawCrispText(this, g, foot, "Microsoft YaHei UI", 9.4f, FontStyle.Regular,
-                UiColors.Muted, new Rectangle(w - pad - 152, 78, 152, 21), right);
+            UiDrawing.DrawCrispText(this, g, "本机成本估算", "Microsoft YaHei UI", 9.4f, FontStyle.Regular,
+                UiColors.Muted, new Rectangle(pad, 13, leftW, 20), left);
+            UiDrawing.DrawCrispText(this, g, totalPrice, totalChinese ? "Microsoft YaHei UI" : "Segoe UI", totalPt, FontStyle.Bold,
+                UiColors.Text, new Rectangle(pad, 37, leftW, 33), left);
+            UiDrawing.DrawCrispText(this, g, leftFoot, "Microsoft YaHei UI", 9.0f,
+                auditHovered ? FontStyle.Bold : FontStyle.Regular,
+                leftFootColor, new Rectangle(pad, 77, leftW, 21), left);
+
+            UiDrawing.DrawCrispText(this, g, "最近一天", "Microsoft YaHei UI", 9.4f, FontStyle.Regular,
+                UiColors.Muted, new Rectangle(rightX, 13, rightW, 20), right);
+            UiDrawing.DrawCrispText(this, g, todayPrice, todayChinese ? "Microsoft YaHei UI" : "Segoe UI", todayPt, FontStyle.Bold,
+                UiColors.Text, new Rectangle(rightX, 37, rightW, 33), right);
+
+            // Pill labels
+            string currLabel = FormatCurrencyPillText();
+            Color currTextColor = currencyLoading ? UiColors.Muted
+                : (showCny || currencyHovered) ? UiColors.Accent : UiColors.Text;
+            UiDrawing.DrawCrispText(this, g, currLabel, "Microsoft YaHei UI", 8.2f, FontStyle.Bold,
+                currTextColor, Rectangle.Round(currencyRect), center);
+
+            string detailLabel = detailsExpanded ? "收起" : "明细";
+            Color detailTextColor = (detailsExpanded || detailsHovered) ? UiColors.Accent : UiColors.Text;
+            Rectangle detailTextRect = Rectangle.Round(new RectangleF(detailsRect.X + 4f, detailsRect.Y, Math.Max(10f, detailsRect.Width - 16f), detailsRect.Height));
+            UiDrawing.DrawCrispText(this, g, detailLabel, "Microsoft YaHei UI", 8.4f, FontStyle.Bold,
+                detailTextColor, detailTextRect, center);
+
+            if (detailsExpanded && h >= CollapsedHeight + 90)
+            {
+                PaintExpandedDetails(g, w, pad, left, right);
+            }
+        }
+
+        private void PaintExpandedDetails(Graphics g, int w, int pad, TextFormatFlags left, TextFormatFlags right)
+        {
+            int contentRight = w - pad;
+            int tokenEnd = Math.Max(pad + 148, (int)Math.Round(w * 0.56f));
+            int labelW = 68;
+            int tokenX = pad + labelW + 4;
+            int tokenW = Math.Max(48, tokenEnd - tokenX);
+            int costX = tokenEnd + 8;
+            int costW = Math.Max(72, contentRight - costX);
+
+            UiDrawing.DrawCrispText(this, g, "本机周期", "Microsoft YaHei UI", 8.4f, FontStyle.Regular,
+                UiColors.Muted, new Rectangle(pad, 118, labelW, 18), left);
+            UiDrawing.DrawCrispText(this, g, "Token", "Segoe UI", 8.4f, FontStyle.Regular,
+                UiColors.Muted, new Rectangle(tokenX, 118, tokenW, 18), right);
+            UiDrawing.DrawCrispText(this, g, "API 等价估值", "Microsoft YaHei UI", 8.4f, FontStyle.Regular,
+                UiColors.Muted, new Rectangle(costX, 118, costW, 18), right);
+
+            TokenPeriodSnapshot today = snapshot != null && snapshot.LocalTokenUsage != null ? snapshot.LocalTokenUsage.Today : null;
+            TokenPeriodSnapshot yesterday = snapshot != null && snapshot.LocalTokenUsage != null ? snapshot.LocalTokenUsage.Yesterday : null;
+            TokenPeriodSnapshot last30 = snapshot != null && snapshot.LocalTokenUsage != null ? snapshot.LocalTokenUsage.Last30Days : null;
+
+            PaintPeriodRow(g, "今天", today, 140, pad, labelW, tokenX, tokenW, costX, costW, left, right);
+            PaintPeriodRow(g, "昨天", yesterday, 164, pad, labelW, tokenX, tokenW, costX, costW, left, right);
+            PaintPeriodRow(g, "近 30 天", last30, 188, pad, labelW, tokenX, tokenW, costX, costW, left, right);
+
+            // Scope & pricing coverage distinction row
+            string scopeText = FormatScopeText();
+            bool coverageWarning;
+            string coverageText = FormatCoverageNote(out coverageWarning);
+            int rightNoteW = Math.Min(210, Math.Max(120, (w - pad * 2) * 44 / 100));
+            int leftScopeW = Math.Max(100, (w - pad * 2) - rightNoteW - 8);
+            UiDrawing.DrawCrispText(this, g, scopeText, "Microsoft YaHei UI", 8.4f, FontStyle.Regular,
+                UiColors.Secondary, new Rectangle(pad, 219, leftScopeW, 19), left);
+            UiDrawing.DrawCrispText(this, g, coverageText, "Microsoft YaHei UI", 8.4f,
+                coverageWarning ? FontStyle.Bold : FontStyle.Regular,
+                coverageWarning ? UiColors.Warning : UiColors.Muted,
+                new Rectangle(contentRight - rightNoteW, 219, rightNoteW, 19), right);
+
+            int extraY = 243;
+            if (sourceMode == CostCardSourceMode.Antigravity)
+            {
+                string creditsText = FormatAntigravityCreditsLine();
+                Color creditsColor = antigravityCredits != null && antigravityCredits.RemainingCredits > 0m
+                    ? UiColors.Success : antigravityCredits != null ? UiColors.Text : UiColors.Muted;
+                UiDrawing.DrawCrispText(this, g, "AGY Credits", "Segoe UI", 8.6f, FontStyle.Regular,
+                    UiColors.Muted, new Rectangle(pad, extraY, 96, 20), left);
+                UiDrawing.DrawCrispText(this, g, creditsText, "Microsoft YaHei UI", 8.6f,
+                    antigravityCredits != null ? FontStyle.Bold : FontStyle.Regular,
+                    creditsColor, new Rectangle(pad + 98, extraY, contentRight - pad - 98, 20), right);
+            }
+            else if (sourceMode == CostCardSourceMode.ClaudeCode)
+            {
+                ClaudeCodeSpendLimit spend = claudeQuota == null ? null : claudeQuota.ClaudeSpendLimit;
+                if (spend != null)
+                {
+                    string spendText = UsageDetailsControl.FormatClaudeSpendLimit(spend, currency, DateTime.UtcNow);
+                    decimal? spendPct = UsageDetailsControl.ResolveSpendPercent(spend);
+                    Color spendColor = !spendPct.HasValue ? UiColors.Text
+                        : spendPct.Value >= 90m ? UiColors.Danger
+                        : spendPct.Value >= 75m ? UiColors.Warning : UiColors.Text;
+                    UiDrawing.DrawCrispText(this, g, "网关支出上限", "Microsoft YaHei UI", 8.6f, FontStyle.Regular,
+                        UiColors.Muted, new Rectangle(pad, extraY, 96, 20), left);
+                    UiDrawing.DrawCrispText(this, g, spendText, "Microsoft YaHei UI", 8.5f, FontStyle.Bold,
+                        spendColor, new Rectangle(pad + 98, extraY, contentRight - pad - 98, 20), right);
+                    extraY += ExtraDetailRowHeight;
+                }
+                if (HasClaudeCreditBalance() || HasClaudeResetCredits())
+                {
+                    string label = HasClaudeCreditBalance() && HasClaudeResetCredits()
+                        ? "充值与重置卡"
+                        : HasClaudeCreditBalance() ? "充值余额" : "重置卡";
+                    string value = FormatClaudeAccountExtrasLine();
+                    Color valColor = snapshot != null && snapshot.RateLimitResetCreditsAvailable.GetValueOrDefault() > 0
+                        ? UiColors.Success : UiColors.Text;
+                    UiDrawing.DrawCrispText(this, g, label, "Microsoft YaHei UI", 8.6f, FontStyle.Regular,
+                        UiColors.Muted, new Rectangle(pad, extraY, 96, 20), left);
+                    UiDrawing.DrawCrispText(this, g, value, "Microsoft YaHei UI", 8.5f, FontStyle.Regular,
+                        valColor, new Rectangle(pad + 98, extraY, contentRight - pad - 98, 20), right);
+                }
+            }
+        }
+
+        private void PaintPeriodRow(
+            Graphics g,
+            string title,
+            TokenPeriodSnapshot period,
+            int y,
+            int pad,
+            int labelW,
+            int tokenX,
+            int tokenW,
+            int costX,
+            int costW,
+            TextFormatFlags left,
+            TextFormatFlags right)
+        {
+            bool hasData = period != null && period.HasData;
+            string tokensText = FormatPeriodTokens(period);
+            string costText = FormatDetailPeriodCost(period, currency);
+            bool partialOrPending = hasData && !period.HasCompleteCostEstimate;
+
+            UiDrawing.DrawCrispText(this, g, title, "Microsoft YaHei UI", 9.0f, FontStyle.Regular,
+                UiColors.Secondary, new Rectangle(pad, y, labelW, 20), left);
+            UiDrawing.DrawCrispText(this, g, tokensText, "Segoe UI", 9.2f, FontStyle.Bold,
+                hasData ? UiColors.Text : UiColors.Muted, new Rectangle(tokenX, y, tokenW, 20), right);
+            UiDrawing.DrawCrispText(this, g, costText,
+                (costText == "暂无数据" || costText == "价格待补充") ? "Microsoft YaHei UI" : "Segoe UI",
+                9.2f, hasData ? FontStyle.Bold : FontStyle.Regular,
+                !hasData ? UiColors.Muted : partialOrPending ? UiColors.Warning : UiColors.Text,
+                new Rectangle(costX, y, costW, 20), right);
+        }
+
+        private string FormatScopeText()
+        {
+            if (sourceMode == CostCardSourceMode.Codex &&
+                snapshot != null && snapshot.AccountTokenUsage != null &&
+                snapshot.AccountTokenUsage.LifetimeTokens.HasValue)
+            {
+                string official = DisplayFormatting.FormatTokens(snapshot.AccountTokenUsage.LifetimeTokens.Value);
+                TokenPeriodSnapshot local = snapshot.LocalTokenUsage == null ? null : snapshot.LocalTokenUsage.Lifetime;
+                string localText = local != null && local.HasData
+                    ? " · 本机 " + DisplayFormatting.FormatTokens(local.TotalTokens)
+                    : " · 本机估算";
+                return "官方累计 " + official + localText;
+            }
+            if (sourceMode == CostCardSourceMode.ClaudeCode &&
+                (snapshot == null || snapshot.LocalTokenUsage == null ||
+                 snapshot.LocalTokenUsage.Lifetime == null || !snapshot.LocalTokenUsage.Lifetime.HasData))
+            {
+                return "暂无本机记录";
+            }
+            return DisplayFormatting.FormatLifetimeScope(snapshot);
+        }
+
+        private string FormatCoverageNote(out bool warning)
+        {
+            TokenPeriodSnapshot lifetime = snapshot != null && snapshot.LocalTokenUsage != null
+                ? snapshot.LocalTokenUsage.Lifetime : null;
+            if (lifetime != null && lifetime.HasData && !lifetime.HasCompleteCostEstimate)
+            {
+                warning = true;
+                long unpriced = Math.Max(0L, lifetime.TotalTokens - lifetime.PricedTokens);
+                return unpriced > 0 ? "待补价 " + DisplayFormatting.FormatTokens(unpriced) : "部分模型待补价";
+            }
+            warning = false;
+            if (currency != null && currency.ShowCny && currency.UsdToCnyRate.HasValue)
+            {
+                return "汇率 1 USD = " + currency.UsdToCnyRate.Value.ToString("0.00", CultureInfo.InvariantCulture) + " CNY";
+            }
+            if (ledgerUpdatedAtUtc.HasValue && (sourceMode == CostCardSourceMode.Antigravity || sourceMode == CostCardSourceMode.ClaudeCode))
+            {
+                return "本机估值更新 " + ledgerUpdatedAtUtc.Value.ToLocalTime().ToString("MM/dd HH:mm", CultureInfo.InvariantCulture);
+            }
+            return "本机 API 等价估值（非账单）";
+        }
+
+        private string FormatAntigravityCreditsLine()
+        {
+            if (antigravityCredits != null)
+            {
+                string amount = antigravityCredits.RemainingCredits.ToString("#,0.##", CultureInfo.CurrentCulture) + " Credits";
+                if (antigravityCredits.ObservedAtUtc != default(DateTime))
+                    return amount + " · " + antigravityCredits.ObservedAtUtc.ToLocalTime().ToString("MM/dd HH:mm", CultureInfo.InvariantCulture);
+                return amount;
+            }
+            return antigravityCreditsLoading ? "读取中…" : "请打开并登录桌面版后刷新";
+        }
+
+#if USAGEPEEK_QA
+        private string ResolveClaudePlanType()
+        {
+            if (claudeQuota != null && !string.IsNullOrWhiteSpace(claudeQuota.PlanType))
+                return claudeQuota.PlanType.Trim();
+            if (snapshot != null && !string.IsNullOrWhiteSpace(snapshot.PlanType))
+                return snapshot.PlanType.Trim();
+            return null;
+        }
+#endif
+
+        private bool HasClaudeCreditBalance()
+        {
+            return snapshot != null &&
+                (snapshot.UnlimitedCredits == true || snapshot.CreditBalance.HasValue || snapshot.HasCredits == true);
+        }
+
+        private bool HasClaudeResetCredits()
+        {
+            return snapshot != null &&
+                (snapshot.RateLimitResetCreditsAvailable.HasValue ||
+                 (snapshot.ResetCredits != null && snapshot.ResetCredits.Count > 0));
+        }
+
+        private string FormatClaudeCreditsText()
+        {
+            if (snapshot == null) return "—";
+            if (snapshot.UnlimitedCredits == true) return "无限额度";
+            if (snapshot.CreditBalance.HasValue)
+                return DisplayFormatting.FormatCreditMoney(snapshot.CreditBalance.Value, currency);
+            return snapshot.HasCredits == true ? "已启用" : "未启用";
+        }
+
+        private string FormatClaudeResetSummary()
+        {
+            int count = snapshot.RateLimitResetCreditsAvailable.HasValue
+                ? snapshot.RateLimitResetCreditsAvailable.Value
+                : (snapshot.ResetCredits == null ? 0 : snapshot.ResetCredits.Count);
+            DateTime? nextExpiry = snapshot.GetNextResetCreditExpiryUtc(DateTime.UtcNow);
+            string baseText = count + " 张可用";
+            if (nextExpiry.HasValue)
+                return baseText + " · " + nextExpiry.Value.ToLocalTime().ToString("yyyy年M月d日 HH:mm", CultureInfo.CurrentCulture) + " 到期";
+            return baseText;
+        }
+
+        private string FormatClaudeAccountExtrasLine()
+        {
+            bool hasCredits = HasClaudeCreditBalance();
+            bool hasReset = HasClaudeResetCredits();
+            if (hasCredits && hasReset)
+                return FormatClaudeCreditsText() + " · " + FormatClaudeResetSummary();
+            if (hasCredits)
+                return FormatClaudeCreditsText();
+            if (hasReset)
+                return FormatClaudeResetSummary();
+            return string.Empty;
+        }
+
+#if USAGEPEEK_QA
+        private static string FormatLifetimeCostNote(TokenPeriodSnapshot lifetime)
+        {
+            return lifetime != null && lifetime.HasData && !lifetime.HasCompleteCostEstimate
+                ? "部分模型待补价"
+                : "API 等价估值";
+        }
+#endif
+
+        private static string FormatPeriodTokens(TokenPeriodSnapshot period)
+        {
+            return period != null && period.HasData
+                ? DisplayFormatting.FormatTokens(period.TotalTokens)
+                : "—";
+        }
+
+        private static string FormatDetailPeriodCost(TokenPeriodSnapshot period, CurrencyDisplayState cur)
+        {
+            if (period == null || !period.HasData) return "暂无数据";
+            if (period.HasCompleteCostEstimate)
+                return DisplayFormatting.FormatEstimatedMoney(period.EstimatedCostUsd, cur);
+            if (period.PricedTokens > 0 || period.EstimatedCostUsd > 0m)
+                return DisplayFormatting.FormatPartialEstimatedMoney(period.EstimatedCostUsd, cur);
+            return "价格待补充";
         }
 
         private static string FormatPeriodCost(TokenPeriodSnapshot period, CurrencyDisplayState cur)
         {
             if (period == null || !period.HasData) return "—";
-            if (!period.HasCompleteCostEstimate && period.PricedTokens <= 0 && period.EstimatedCostUsd <= 0m) return "待补价";
+            if (!period.HasCompleteCostEstimate && period.PricedTokens <= 0 && period.EstimatedCostUsd <= 0m) return "价格待补充";
             string prefix = period.HasCompleteCostEstimate ? string.Empty : "≥";
             return GlassFormatting.FormatMoney(period.EstimatedCostUsd, cur, prefix);
         }
@@ -1574,7 +2307,9 @@ namespace UsagePeek
         private bool draggingScrubber;
         private float dragGrabOffsetX;
 
+#if USAGEPEEK_QA
         internal int EndWeekOffsetForTesting { get { return endWeekOffset; } }
+#endif
 
         public GlassHeatmapControl()
         {

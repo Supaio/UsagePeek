@@ -58,8 +58,12 @@ namespace UsagePeek
         public static Color WeeklyIndigo { get { return UiTheme.IsDark ? Color.FromArgb(94, 92, 230) : Color.FromArgb(88, 86, 214); } }
         public static Color Sidebar { get { return UiTheme.IsDark ? Color.FromArgb(17, 18, 22) : Color.FromArgb(236, 239, 245); } }
         public static Color SegmentActive { get { return UiTheme.IsDark ? Color.FromArgb(62, 66, 80) : Color.White; } }
+#if USAGEPEEK_QA
         internal static Color? GlassShellTintOverrideForTesting { get; set; }
         public static Color GlassShellTint { get { return GlassShellTintOverrideForTesting ?? (UiTheme.IsDark ? Color.FromArgb(200, 7, 8, 13) : Color.FromArgb(0, 0, 0, 0)); } }
+#else
+        public static Color GlassShellTint { get { return UiTheme.IsDark ? Color.FromArgb(200, 7, 8, 13) : Color.FromArgb(0, 0, 0, 0); } }
+#endif
         public static Color GlassCardFill { get { return UiTheme.IsDark ? Color.FromArgb(145, 9, 11, 17) : Color.FromArgb(92, 255, 255, 255); } }
         public static Color GlassCardHoverFill { get { return UiTheme.IsDark ? Color.FromArgb(168, 16, 19, 28) : Color.FromArgb(132, 255, 255, 255); } }
         public static Color GlassCardRimTop { get { return UiTheme.IsDark ? Color.FromArgb(66, 255, 255, 255) : Color.FromArgb(245, 255, 255, 255); } }
@@ -71,7 +75,6 @@ namespace UsagePeek
         public static Color GlassNeonGreenStart { get { return UiTheme.IsDark ? Color.FromArgb(20, 202, 84) : Color.FromArgb(22, 186, 78); } }
         public static Color GlassNeonGreenEnd { get { return UiTheme.IsDark ? Color.FromArgb(66, 246, 126) : Color.FromArgb(46, 214, 102); } }
         public static Color GlassNeonGreenGlow { get { return UiTheme.IsDark ? Color.FromArgb(72, 36, 228, 106) : Color.FromArgb(48, 30, 190, 86); } }
-        public static Color GlassHeatEmpty { get { return UiTheme.IsDark ? Color.FromArgb(14, 255, 255, 255) : Color.FromArgb(18, 15, 23, 42); } }
         public static Color GlassDivider { get { return UiTheme.IsDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(34, 15, 23, 42); } }
 
         internal static Color Map(Color value, bool wasDark)

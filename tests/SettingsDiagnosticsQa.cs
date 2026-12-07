@@ -282,8 +282,8 @@ internal static class SettingsDiagnosticsQa
             form.PrepareForDisplay();
             Check(form.VisibleControlsReadyForTesting,
                 "settings controls are created before the window is shown");
-            Check(form.UsesCompositedPaintingForTesting,
-                "settings window composes child controls into one frame");
+            Check(!form.IsGlassBackdropActive && !form.UsesCompositedPaintingForTesting,
+                "settings uses solid painting with its native input controls");
             form.PrepareForDisplay();
             Check(form.VisibleControlsReadyForTesting,
                 "preparing an already warmed settings window is harmless");

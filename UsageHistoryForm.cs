@@ -114,7 +114,9 @@ namespace UsagePeek
         private bool rankCurrencyCny;
         private decimal? rankExchangeRate;
         private bool systemRoundedCorners;
+#if USAGEPEEK_QA
         private Func<DateTime, DateTime, List<QuotaHistorySample>> geminiWebHistoryReader;
+#endif
 
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
@@ -406,10 +408,12 @@ namespace UsagePeek
 
         internal UsageSource CurrentSource { get { return historySource; } }
 
+#if USAGEPEEK_QA
         internal void SetGeminiWebHistoryReaderForTesting(Func<DateTime, DateTime, List<QuotaHistorySample>> reader)
         {
             geminiWebHistoryReader = reader;
         }
+#endif
 
         internal void SetSource(UsageSource source, AntigravityQuotaGroup group = AntigravityQuotaGroup.Gemini)
         {
@@ -514,7 +518,9 @@ namespace UsagePeek
         {
             DateTime fromUtc = readDay.AddDays(-QuotaHistory.Days).ToUniversalTime();
             DateTime untilUtc = readDay.AddDays(1).ToUniversalTime();
+#if USAGEPEEK_QA
             Func<DateTime, DateTime, List<QuotaHistorySample>> geminiReader = geminiWebHistoryReader;
+#endif
             Task<List<QuotaHistorySample>> quotaTask = Task.Run(delegate
             {
                 if (source == UsageSource.Antigravity)
@@ -522,9 +528,13 @@ namespace UsagePeek
                 if (source == UsageSource.ClaudeCode)
                     return SourceQuotaStatusLine.ReadClaudeCodeHistory(fromUtc, untilUtc);
                 if (source == UsageSource.GeminiWeb)
+#if USAGEPEEK_QA
                     return geminiReader != null
                         ? geminiReader(fromUtc, untilUtc)
                         : GeminiWebQuota.Default.ReadHistory(fromUtc, untilUtc);
+#else
+                    return GeminiWebQuota.Default.ReadHistory(fromUtc, untilUtc);
+#endif
                 return quotaHistory.Read(fromUtc, untilUtc);
             });
             Task<Dictionary<DateTime, LocalUsageDay>> ledgerTask = (readLedger && source != UsageSource.GeminiWeb) ? Task.Run(delegate
