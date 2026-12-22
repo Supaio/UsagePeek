@@ -553,24 +553,16 @@ internal static class PetModeQa
                 {
                     form.ApplyDpiForTesting(dpi);
                     form.SetScalePercent(percent);
-                    form.Location = new Point(workArea.Left + 16, workArea.Top + 120);
-                    RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 162, 44));
-                    Rectangle tooltip = form.StaleTooltipBoundsForTesting;
-                    int capsuleTop = form.Top + PointerPoint(form, 0, 18).Y;
-                    Check(form.StaleTooltipVisibleForTesting && workArea.Contains(tooltip) && tooltip.Bottom < capsuleTop,
-                        "the pending tooltip fits above the bubble at " + dpi + " DPI and " + percent + "% pet size");
-
-                    form.Location = workArea.Location;
-                    RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 162, 44));
-                    Point bubbleStart = PointerPoint(form, 32, 18);
-                    Point bubbleEnd = PointerPoint(form, 188, 70);
-                    Rectangle bubbleAtEdge = Rectangle.FromLTRB(form.Left + bubbleStart.X, form.Top + bubbleStart.Y,
-                        form.Left + bubbleEnd.X, form.Top + bubbleEnd.Y);
-                    Rectangle tooltipAtEdge = form.StaleTooltipBoundsForTesting;
-                    Check(form.StaleTooltipVisibleForTesting && workArea.Contains(tooltipAtEdge) &&
-                            !tooltipAtEdge.IntersectsWith(bubbleAtEdge),
-                        "the pending tooltip stays clear of the bubble at the top edge at " + dpi + " DPI and " + percent + "% pet size");
+                    VerifyTooltipPlacement(form, workArea, dpi + " DPI and " + percent + "% pet size");
                 }
+
+            // A short Windows desktop can cap only the height of the requested 880 x 1240 window.
+            form.ClientSize = new Size(880, 720);
+            VerifyTooltipPlacement(form, workArea, "192 DPI and 200% pet size with constrained height");
+            int codexRefreshes = 0;
+            form.RefreshRequested += delegate { codexRefreshes++; };
+            ClickPointer(form, MouseButtons.Left, PointerPoint(form, 162, 44));
+            Check(codexRefreshes == 1, "the constrained-height probe hits the refresh circle itself");
 
             form.ApplyDpiForTesting(96);
             form.SetScalePercent(100);
@@ -584,6 +576,27 @@ internal static class PetModeQa
             form.Hide();
             Check(!form.StaleTooltipVisibleForTesting, "hiding the desktop pet clears the pending tooltip");
         }
+    }
+
+    private static void VerifyTooltipPlacement(PetForm form, Rectangle workArea, string scenario)
+    {
+        form.Location = new Point(workArea.Left + 16, workArea.Top + 120);
+        RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 162, 44));
+        Rectangle tooltip = form.StaleTooltipBoundsForTesting;
+        int capsuleTop = form.Top + PointerPoint(form, 0, 18).Y;
+        Check(form.StaleTooltipVisibleForTesting && workArea.Contains(tooltip) && tooltip.Bottom < capsuleTop,
+            "the pending tooltip fits above the bubble at " + scenario);
+
+        form.Location = workArea.Location;
+        RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 162, 44));
+        Point bubbleStart = PointerPoint(form, 32, 18);
+        Point bubbleEnd = PointerPoint(form, 188, 70);
+        Rectangle bubbleAtEdge = Rectangle.FromLTRB(form.Left + bubbleStart.X, form.Top + bubbleStart.Y,
+            form.Left + bubbleEnd.X, form.Top + bubbleEnd.Y);
+        Rectangle tooltipAtEdge = form.StaleTooltipBoundsForTesting;
+        Check(form.StaleTooltipVisibleForTesting && workArea.Contains(tooltipAtEdge) &&
+                !tooltipAtEdge.IntersectsWith(bubbleAtEdge),
+            "the pending tooltip stays clear of the bubble at the top edge at " + scenario);
     }
 
     private static void VerifyQuotaCircleClicks()
@@ -785,8 +798,10 @@ internal static class PetModeQa
 
     private static Point PointerPoint(PetForm form, int designX, int designY)
     {
-        return new Point((int)Math.Round(form.ClientSize.Width * designX / 220d),
-            (int)Math.Round(form.ClientSize.Height * designY / 310d));
+        // The artwork and capsule scale uniformly from the actual height, centered horizontally.
+        double scale = form.ClientSize.Height / 310d;
+        return new Point((int)Math.Round(form.ClientSize.Width / 2d + (designX - 110) * scale),
+            (int)Math.Round(designY * scale));
     }
 
     private static void VerifyRefreshSpinnerRendering()
