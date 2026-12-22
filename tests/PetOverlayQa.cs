@@ -20,6 +20,7 @@ internal static class PetOverlayQa
         Type appearanceType = assembly.GetType("UsagePeek.PetAppearance", true);
         foreach (object appearance in Enum.GetValues(appearanceType))
         {
+            string name = appearance.ToString();
             using (Form form = (Form)Activator.CreateInstance(petType, true))
             {
                 Invoke(form, "SetAppearance", appearance);
@@ -34,7 +35,7 @@ internal static class PetOverlayQa
                     {
                         PointF sweat = ReadPoint(form, "SweatAnchorForTesting");
                         PointF head = ReadPoint(form, "HeadAnchorForTesting");
-                        if (appearance.ToString() == "MilkFrog")
+                        if (name == "MilkFrog")
                         {
                             float scale = size / 100f;
                             Check(sweat.Y > head.Y + 4f * scale && sweat.Y < head.Y + 25f * scale,
@@ -43,8 +44,10 @@ internal static class PetOverlayQa
                         SetUsage(assembly, form, 96);
                         using (Bitmap nervous = Render(form))
                         {
-                            Check(BlueChangesNear(calm, nervous, sweat, size / 100f) > 20,
-                                "sweat is painted at its calibrated head anchor: " + appearance + " " + size + "%");
+                            // Clawd shows its own nervous GIF, which PetModeQa verifies.
+                            if (name != "Clawd")
+                                Check(BlueChangesNear(calm, nervous, sweat, size / 100f) > 20,
+                                    "sweat is painted at its calibrated head anchor: " + name + " " + size + "%");
                             SetUsage(assembly, form, 30);
                             Invoke(form, "SetPettingProgressForTesting", (float?)0.5f);
                             using (Bitmap petted = Render(form))
@@ -52,7 +55,7 @@ internal static class PetOverlayQa
                                 PointF contact = ReadPoint(form, "HeadAnchorForTesting");
                                 Check(contact.Y < form.Height * .65f && contact.X > 0 && contact.X < form.Width,
                                     "petting follows the crown rather than the body center: " + appearance + " " + size + "%");
-                                if (size == 200) SavePreview(output, appearance.ToString(), calm, nervous, petted);
+                                if (size == 200) SavePreview(output, name, calm, nervous, petted);
                             }
                             Invoke(form, "SetPettingProgressForTesting", new object[] { null });
                         }
@@ -68,7 +71,7 @@ internal static class PetOverlayQa
                         }
                     }
                 }
-                VerifyMovingAnchors(form, appearance.ToString());
+                VerifyMovingAnchors(form, name);
             }
         }
         Console.WriteLine(failures == 0 ? "Pet overlay alignment QA passed." : "Pet overlay alignment QA failed: " + failures);
@@ -96,10 +99,12 @@ internal static class PetOverlayQa
             {
                 PointF headNow = ReadPoint(form, "HeadAnchorForTesting");
                 PointF sweatNow = ReadPoint(form, "SweatAnchorForTesting");
-                PointF expectedHead = Affine(head, form, angle, .65f);
-                PointF expectedSweat = Affine(sweat, form, angle, .65f);
+                bool pixelArt = appearance == "Clawd";
+                PointF expectedHead = pixelArt ? head : Affine(head, form, angle, .65f);
+                PointF expectedSweat = pixelArt ? sweat : Affine(sweat, form, angle, .65f);
                 Check(Distance(headNow, expectedHead) < .02f && Distance(sweatNow, expectedSweat) < .02f,
-                    "overlay anchors follow tilt and subpixel motion at 144 DPI / 200%: " + appearance + " angle=" + angle);
+                    (pixelArt ? "pixel-art anchors stay on their grid" : "overlay anchors follow tilt and subpixel motion") +
+                    " at 144 DPI / 200%: " + appearance + " angle=" + angle);
             }
         }
     }

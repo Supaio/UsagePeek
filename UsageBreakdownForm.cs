@@ -28,6 +28,7 @@ namespace UsagePeek
             DoubleBuffered = true;
             EnableModalEntrance = true;
             UseGlassBackdrop = true;
+            AtomicFirstPaint = true;
 
             AddLabel(this, title, new Rectangle(22, 16, 360, 34), 15f, UiColors.Text, true);
             AddLabel(this, subtitle, new Rectangle(23, 51, 475, 23), 9f, UiColors.Text);

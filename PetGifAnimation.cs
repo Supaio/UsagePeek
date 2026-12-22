@@ -15,6 +15,7 @@ namespace UsagePeek
         private readonly Bitmap[] frames;
         private readonly int[] frameEnds;
 
+        internal readonly string FileName;
         internal readonly float DesignScale;
         internal readonly int CenterX;
         internal readonly int GroundY;
@@ -23,6 +24,7 @@ namespace UsagePeek
         internal PetGifAnimation(string file, float designScale, int centerX, int groundY,
             bool facesLeft = false)
         {
+            FileName = file;
             DesignScale = designScale;
             CenterX = centerX;
             GroundY = groundY;
@@ -70,12 +72,27 @@ namespace UsagePeek
             }
         }
 
-        // The returned frame remains owned by this animation.
-        internal Bitmap FrameAt(double seconds)
+        internal int FrameCount
+        {
+            get { return frames.Length; }
+        }
+
+        internal int DurationMilliseconds
+        {
+            get { return frameEnds[frameEnds.Length - 1]; }
+        }
+
+        internal int FrameIndexAt(double seconds)
         {
             int milliseconds = (int)(Math.Max(0d, seconds) * 1000d % frameEnds[frameEnds.Length - 1]);
             int index = Array.BinarySearch(frameEnds, milliseconds + 1);
-            return frames[index >= 0 ? index : ~index];
+            return index >= 0 ? index : ~index;
+        }
+
+        // The returned frame remains owned by this animation.
+        internal Bitmap FrameAt(double seconds)
+        {
+            return frames[FrameIndexAt(seconds)];
         }
 
         public void Dispose()

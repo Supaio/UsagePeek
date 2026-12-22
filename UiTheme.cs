@@ -300,6 +300,38 @@ namespace UsagePeek
             catch (EntryPointNotFoundException) { }
         }
 
+        public static bool TrySetCloaked(Form form, bool cloaked)
+        {
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return false;
+            return TrySetCloaked(form.Handle, cloaked);
+        }
+
+        internal static bool TrySetCloaked(IntPtr handle, bool cloaked)
+        {
+            if (handle == IntPtr.Zero) return false;
+            try
+            {
+                int value = cloaked ? 1 : 0; // DWMWA_CLOAK
+                return DwmSetWindowAttribute(handle, 13, ref value, sizeof(int)) == 0;
+            }
+            catch (DllNotFoundException) { return false; }
+            catch (EntryPointNotFoundException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+        }
+
+        public static void TryDisableTransitions(Form form)
+        {
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+            try
+            {
+                int disableTransitions = 1; // DWMWA_TRANSITIONS_FORCEDISABLED
+                DwmSetWindowAttribute(form.Handle, 3, ref disableTransitions, sizeof(int));
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            catch (System.Security.SecurityException) { }
+        }
+
         public static void TryApplyPopupChrome(Control popup)
         {
             if (popup == null || popup.IsDisposed || !popup.IsHandleCreated) return;

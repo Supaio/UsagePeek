@@ -1,11 +1,50 @@
 using System;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace UsagePeek
 {
     internal sealed class DiagnosticsSnapshot
     {
+        [DllImport("user32.dll")]
+        private static extern uint GetGuiResources(IntPtr process, uint kind);
+
+        // WinForms can show an exception dialog without leaving a Windows crash report.
+        // Observe only the first memory failure. Never handle it or copy messages, arguments or paths.
+        internal static void WatchMemoryFailure(string directory)
+        {
+            int recorded = 0;
+            AppDomain.CurrentDomain.FirstChanceException += (sender, args) =>
+            {
+                if (!(args.Exception is OutOfMemoryException) || Interlocked.Exchange(ref recorded, 1) != 0) return;
+                try
+                {
+                    var report = new StringBuilder(1024);
+                    report.AppendLine(DateTime.UtcNow.ToString("O"));
+                    using (Process process = Process.GetCurrentProcess())
+                    {
+                        report.AppendLine("Private bytes: " + process.PrivateMemorySize64);
+                        report.AppendLine("Managed bytes: " + GC.GetTotalMemory(false));
+                        report.AppendLine("GDI objects: " + GetGuiResources(process.Handle, 0));
+                        report.AppendLine("USER objects: " + GetGuiResources(process.Handle, 1));
+                    }
+                    var trace = new StackTrace(1, false);
+                    for (int i = 0; i < Math.Min(16, trace.FrameCount); ++i)
+                    {
+                        var method = trace.GetFrame(i).GetMethod();
+                        if (method == null || method.DeclaringType == null) continue;
+                        report.AppendLine(method.DeclaringType.Name + "." + method.Name);
+                    }
+                    Directory.CreateDirectory(directory);
+                    File.WriteAllText(Path.Combine(directory, "last-memory-error.txt"), report.ToString());
+                }
+                catch (Exception) { } // Low memory must not trigger a second diagnostic failure.
+            };
+        }
+
         public DateTime GeneratedAtUtc { get; set; }
         public string AppVersion { get; set; }
         public string OperatingSystem { get; set; }
@@ -37,6 +76,11 @@ namespace UsagePeek
         public bool? HasCompletePriceCoverage { get; set; }
         public int? PriceCoveragePercent { get; set; }
         public int? UnpricedModelCount { get; set; }
+
+        internal string AutoRefreshIntervalText
+        {
+            get { return "每 " + UsageRefreshPolicy.IntervalMinutes + " 分钟"; }
+        }
 
         internal string CodexSourceDisplay
         {
@@ -99,7 +143,7 @@ namespace UsagePeek
             text.AppendLine("快照时间: " + FormatTime(SnapshotFetchedAtUtc));
             text.AppendLine("最近尝试: " + FormatTime(LastRefreshAttemptUtc));
             text.AppendLine("最近成功: " + FormatTime(LastRefreshSuccessUtc));
-            text.AppendLine("自动刷新: 每 5 分钟");
+            text.AppendLine("自动刷新: " + AutoRefreshIntervalText);
             text.AppendLine("扫描文件数: " +
                 (LocalFilesScanned.HasValue
                     ? LocalFilesScanned.Value.ToString()

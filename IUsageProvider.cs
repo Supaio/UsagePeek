@@ -1,3 +1,4 @@
+using System;
 using System.Threading.Tasks;
 
 namespace UsagePeek
@@ -6,6 +7,6 @@ namespace UsagePeek
     {
         string Id { get; }
         string DisplayName { get; }
-        Task<UsageSnapshot> FetchAsync();
+        Task<UsageSnapshot> FetchAsync(Action<UsageSnapshot> quotaReady = null);
     }
 }

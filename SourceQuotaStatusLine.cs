@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net.NetworkInformation;
@@ -58,7 +59,7 @@ namespace UsagePeek
             };
         }
 
-        public UsageSnapshot GetAntigravityGroup(AntigravityQuotaGroup group)
+        public UsageSnapshot GetAntigravityGroup(AntigravityQuotaGroup group, bool isStale = false)
         {
             bool gemini = group == AntigravityQuotaGroup.Gemini;
             UsageWindowSnapshot session = ToUsageWindow(FindWindow(gemini
@@ -71,7 +72,8 @@ namespace UsagePeek
                 ProviderName = gemini ? "Antigravity · Gemini" : "Antigravity · Claude / GPT",
                 Primary = session,
                 Secondary = weekly,
-                FetchedAtUtc = ObservedAtUtc
+                FetchedAtUtc = ObservedAtUtc,
+                IsStale = isStale
             };
         }
 
@@ -123,12 +125,73 @@ namespace UsagePeek
         }
     }
 
+    // Only the Windows connection state is checked between quota requests.
+    // Startup, reconnect and the timer reserve a single refresh for all sources.
+    internal sealed class UsageRefreshSchedule
+    {
+        internal const int NetworkCheckMilliseconds = 15000;
+        private readonly Func<long> elapsedMilliseconds;
+        private long nextPoll;
+
+        internal UsageRefreshSchedule(Func<long> clock)
+        {
+            elapsedMilliseconds = clock;
+        }
+
+        internal void RecordAttempt()
+        {
+            Interlocked.Exchange(ref nextPoll, elapsedMilliseconds() + UsageRefreshPolicy.IntervalMilliseconds);
+        }
+
+        internal void Pause()
+        {
+            Interlocked.Exchange(ref nextPoll, 0);
+        }
+
+        internal long DeadlineMilliseconds { get { return Interlocked.Read(ref nextPoll); } }
+
+        internal bool IsCurrentCycle(long deadline)
+        {
+            return deadline > elapsedMilliseconds() && deadline == DeadlineMilliseconds;
+        }
+
+        internal bool TryBeginPoll(bool online)
+        {
+            if (!online)
+            {
+                Pause();
+                return false;
+            }
+            long due = DeadlineMilliseconds;
+            long now = elapsedMilliseconds();
+            return now >= due && Interlocked.CompareExchange(ref nextPoll,
+                now + UsageRefreshPolicy.IntervalMilliseconds, due) == due;
+        }
+
+        internal int NextCheckMilliseconds
+        {
+            get
+            {
+                long due = DeadlineMilliseconds;
+                return due == 0 ? NetworkCheckMilliseconds :
+                    (int)Math.Max(1000, Math.Min(NetworkCheckMilliseconds, due - elapsedMilliseconds()));
+            }
+        }
+    }
+
     internal static class SourceQuotaStatusLine
     {
         private const string CaptureArgument = "--capture-source-quota";
         private const int MaximumPayloadLength = 128 * 1024;
         private const int MaximumQuotaWindows = 40;
         private static readonly SemaphoreSlim AntigravityRefresh = new SemaphoreSlim(1, 1);
+        private static readonly Stopwatch QuotaClock = Stopwatch.StartNew();
+        internal static readonly UsageRefreshSchedule RefreshSchedule =
+            new UsageRefreshSchedule(() => QuotaClock.ElapsedMilliseconds);
+        private static CancellationTokenSource activeAntigravityRead;
+        private static int antigravityQuotaGeneration;
+        private static SourceQuotaSnapshot lastAntigravityResult;
+        private static long liveAntigravityObservationMilliseconds;
         private static readonly Lazy<QuotaHistory> GeminiHistory = new Lazy<QuotaHistory>(
             () => new QuotaHistory(AntigravityHistoryDirectory(AntigravityQuotaGroup.Gemini)));
         private static readonly Lazy<QuotaHistory> ClaudeGptHistory = new Lazy<QuotaHistory>(
@@ -137,6 +200,7 @@ namespace UsagePeek
             () => new QuotaHistory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "UsagePeek", "claude-code-quota-history")));
         private static volatile AntigravityCreditsSnapshot antigravityCredits;
+        private static long creditsDeadline;
 
         public static bool TryRun(string[] arguments)
         {
@@ -379,40 +443,78 @@ namespace UsagePeek
         public static Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation)
         {
             return RefreshAntigravityAsync(cancellation,
-                () => ReadAntigravityQuota(HasInternetConnection,
-                    () => AntigravityDesktopStatus.Read(cancellation),
+                token => ReadAntigravityQuota(CheckAntigravityConnection,
+                    () => AntigravityDesktopStatus.Read(token),
                     AntigravityDesktopStatus.IsRunning,
-                    () => AntigravityCliQuota.Read(cancellation)),
+                    () => AntigravityCliQuota.Read(token)),
                 () => Load(AdditionalUsageSource.Antigravity),
                 snapshot => Save(AdditionalUsageSource.Antigravity, snapshot));
         }
 
-        internal static async Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation,
-            Func<SourceQuotaSnapshot> readQuota, Func<SourceQuotaSnapshot> loadQuota, Action<SourceQuotaSnapshot> saveQuota)
+        internal static bool IsAntigravityQuotaStale(DateTime observedAtUtc)
         {
-            DateTime requestedAtUtc = DateTime.UtcNow;
-            bool waited = !await AntigravityRefresh.WaitAsync(0, cancellation).ConfigureAwait(false);
-            if (waited) await AntigravityRefresh.WaitAsync(cancellation).ConfigureAwait(false);
+            // The JSON cache stores timestamps at millisecond precision.
+            long milliseconds = observedAtUtc.Ticks / TimeSpan.TicksPerMillisecond;
+            return milliseconds == 0 || milliseconds != Interlocked.Read(ref liveAntigravityObservationMilliseconds);
+        }
+
+        internal static async Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation,
+            Func<CancellationToken, SourceQuotaSnapshot> readQuota, Func<SourceQuotaSnapshot> loadQuota, Action<SourceQuotaSnapshot> saveQuota)
+        {
+            int generation = Volatile.Read(ref antigravityQuotaGeneration);
+            await AntigravityRefresh.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
                 cancellation.ThrowIfCancellationRequested();
-                return await Task.Run(delegate
+                // Share a completed quota attempt, including a failure or plan-only reply.
+                // Credits and canceled reads do not satisfy a waiting quota request.
+                if (generation != antigravityQuotaGeneration) return lastAntigravityResult;
+                SourceQuotaSnapshot result = null;
+                long liveObservationMilliseconds = 0;
+                try
                 {
-                    if (waited)
+                    result = await Task.Run(delegate
                     {
-                        SourceQuotaSnapshot refreshed = loadQuota();
-                        if (refreshed != null && refreshed.ObservedAtUtc >= requestedAtUtc) return refreshed;
-                    }
-                    SourceQuotaSnapshot snapshot = readQuota();
-                    if (snapshot == null) return null;
-                    saveQuota(snapshot);
-                    return loadQuota() ?? snapshot;
-                }, cancellation).ConfigureAwait(false);
+                        SourceQuotaSnapshot snapshot = ReadWhileConnected(cancellation, readQuota);
+                        cancellation.ThrowIfCancellationRequested();
+                        if (snapshot == null) return null;
+                        saveQuota(snapshot);
+                        SourceQuotaSnapshot resolved = loadQuota() ?? snapshot;
+                        // A plan-only reply must not confirm an older merged quota.
+                        liveObservationMilliseconds = snapshot.ObservedAtUtc.Ticks / TimeSpan.TicksPerMillisecond;
+                        return resolved;
+                    }, cancellation).ConfigureAwait(false);
+                }
+                catch (Win32Exception) { }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                Interlocked.Exchange(ref liveAntigravityObservationMilliseconds, liveObservationMilliseconds);
+                lastAntigravityResult = result;
+                Interlocked.Increment(ref antigravityQuotaGeneration);
+                return result;
             }
-            catch (Win32Exception) { return null; }
-            catch (IOException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
             finally { AntigravityRefresh.Release(); }
+        }
+
+        // AntigravityRefresh serializes the reader, including requests owned by the panel.
+        private static SourceQuotaSnapshot ReadWhileConnected(CancellationToken cancellation,
+            Func<CancellationToken, SourceQuotaSnapshot> readQuota)
+        {
+            using (var request = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
+            {
+                Interlocked.Exchange(ref activeAntigravityRead, request);
+                try
+                {
+                    SourceQuotaSnapshot result = readQuota(request.Token);
+                    return request.IsCancellationRequested ? null : result;
+                }
+                catch (OperationCanceledException)
+                {
+                    if (cancellation.IsCancellationRequested || !request.IsCancellationRequested) throw;
+                    return null;
+                }
+                finally { Interlocked.CompareExchange(ref activeAntigravityRead, null, request); }
+            }
         }
 
         internal static SourceQuotaSnapshot ReadAntigravityQuota(Func<bool> isOnline,
@@ -425,41 +527,71 @@ namespace UsagePeek
             return !isOnline() || isDesktopRunning() ? desktop : readCli() ?? desktop;
         }
 
-        private static bool HasInternetConnection()
+        private static bool CheckAntigravityConnection()
         {
-            if (!NetworkInterface.GetIsNetworkAvailable()) return false;
+            bool connected = HasInternetConnection();
+            if (!connected) MarkAntigravityOffline();
+            return connected;
+        }
+
+        internal static void MarkAntigravityOffline()
+        {
+            RefreshSchedule.Pause();
+            Interlocked.Exchange(ref liveAntigravityObservationMilliseconds, 0);
+            CancellationTokenSource request = Volatile.Read(ref activeAntigravityRead);
+            if (request == null) return;
+            try { request.Cancel(); }
+            catch (ObjectDisposedException) { } // Reader finished as the network went away.
+        }
+
+        internal static bool HasInternetConnection(bool assumeOnlineIfUnknown = true)
+        {
             object manager = null;
             try
             {
+                if (!NetworkInterface.GetIsNetworkAvailable()) return false;
                 Type managerType = Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"));
                 manager = Activator.CreateInstance(managerType);
                 object connected = managerType.InvokeMember("IsConnectedToInternet", BindingFlags.GetProperty,
                     null, manager, null);
-                return !false.Equals(connected);
+                return connected is bool ? (bool)connected : assumeOnlineIfUnknown;
             }
-            catch (COMException) { return true; }
-            catch (TargetInvocationException) { return true; }
-            catch (MissingMemberException) { return true; }
+            catch (NetworkInformationException) { return false; }
+            catch (COMException) { return assumeOnlineIfUnknown; }
+            catch (TargetInvocationException) { return assumeOnlineIfUnknown; }
+            catch (MissingMemberException) { return assumeOnlineIfUnknown; }
+            catch (UnauthorizedAccessException) { return false; }
             finally
             {
                 if (manager != null) Marshal.ReleaseComObject(manager);
             }
         }
 
+        private static bool CreditsAreCurrent(AntigravityCreditsSnapshot cached)
+        {
+            // Use the shared deadline, not the response time. A slow read must not skip the next cycle.
+            return cached != null && RefreshSchedule.IsCurrentCycle(Interlocked.Read(ref creditsDeadline));
+        }
+
         public static async Task<AntigravityCreditsSnapshot> RefreshAntigravityCreditsAsync(CancellationToken cancellation)
         {
             AntigravityCreditsSnapshot cached = antigravityCredits;
-            if (cached != null && DateTime.UtcNow - cached.ObservedAtUtc < TimeSpan.FromMinutes(5)) return cached;
+            if (CreditsAreCurrent(cached)) return cached;
             await AntigravityRefresh.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
                 cancellation.ThrowIfCancellationRequested();
                 cached = antigravityCredits;
-                if (cached != null && DateTime.UtcNow - cached.ObservedAtUtc < TimeSpan.FromMinutes(5)) return cached;
+                if (CreditsAreCurrent(cached)) return cached;
+                long deadline = RefreshSchedule.DeadlineMilliseconds;
                 AntigravityCreditsSnapshot snapshot = await Task.Run(
                     () => HasInternetConnection() ? AntigravityDesktopStatus.ReadCredits(cancellation) : null, cancellation)
                     .ConfigureAwait(false);
-                if (snapshot != null) antigravityCredits = snapshot;
+                if (snapshot != null)
+                {
+                    antigravityCredits = snapshot;
+                    Interlocked.Exchange(ref creditsDeadline, deadline);
+                }
                 return snapshot ?? cached;
             }
             catch (Win32Exception) { return cached; }

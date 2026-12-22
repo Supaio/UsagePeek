@@ -4,6 +4,8 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace UsagePeek
@@ -35,7 +37,12 @@ namespace UsagePeek
         private readonly GlassLabel characterDescription;
         private readonly GlassLinkLabel clawdCredit;
         private readonly GlassLabel footerLabel;
+        private readonly Func<string, CancellationToken, Task<string>> sha256Provider;
+        private CancellationTokenSource sha256Cts;
+        private Task sha256LoadTask;
         private bool systemRoundedCorners;
+        private Size lastRoundedSize;
+        private bool lastRoundedSystem;
 
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
@@ -53,7 +60,13 @@ namespace UsagePeek
         private const uint RdwUpdateNow = 0x0100u;
 
         public AboutForm()
+            : this(null)
         {
+        }
+
+        internal AboutForm(Func<string, CancellationToken, Task<string>> hashProvider)
+        {
+            sha256Provider = hashProvider;
             SetStyle(ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw |
@@ -72,6 +85,7 @@ namespace UsagePeek
             EnableModalEntrance = false;
             DisablePopoverEntrance = true;
             UseGlassBackdrop = false;
+            AtomicFirstPaint = true;
 
             brandMark = new BrandMarkControl();
             brandMark.BackColor = UiColors.Background;
@@ -99,15 +113,6 @@ namespace UsagePeek
                 "版本 " + ReadVersion(), new Point(16, 8),
                 new Size(170, 24), 9.3f, FontStyle.Bold,
                 UiColors.Text, true);
-            try
-            {
-                ExecutableSha256 = ExecutableIntegrity.ComputeSha256(
-                    Application.ExecutablePath);
-            }
-            catch
-            {
-                ExecutableSha256 = null;
-            }
             hashLabel = new GlassLinkLabel();
             hashLabel.CardSurface = true;
             hashLabel.AutoSize = false;
@@ -119,9 +124,10 @@ namespace UsagePeek
             hashLabel.ActiveLinkColor = UiColors.Accent;
             hashLabel.Location = new Point(190, 9);
             hashLabel.Size = new Size(144, 22);
-            hashLabel.Text = ExecutableSha256 == null ? "校验值不可用" : "复制 SHA-256";
+            hashLabel.Text = "正在校验…";
             hashLabel.TextAlign = ContentAlignment.MiddleRight;
-            hashLabel.Enabled = ExecutableSha256 != null;
+            hashLabel.LinkArea = new LinkArea(0, 0);
+            hashLabel.Enabled = false;
             hashLabel.LinkClicked += delegate
             {
                 CopySha256();
@@ -274,15 +280,150 @@ namespace UsagePeek
             }
         }
 
+        protected override void OnBeforeAtomicShow()
+        {
+            CreateChildHandles(this);
+            UiTheme.ApplyTitleBar(this);
+            SyncThemeColors();
+            UpdateRoundedRegion(false);
+            PerformLayout();
+        }
+
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (Visible && IsHandleCreated)
+            if (Visible && IsHandleCreated && !IsAtomicPresenting)
             {
                 UiTheme.ApplyTitleBar(this);
                 SyncThemeColors();
                 UpdateRoundedRegion();
                 FlushRepaint();
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            EnsureSha256LoadStarted();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (!e.Cancel)
+            {
+                CancelSha256Computation();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                CancelSha256Computation();
+            }
+            base.Dispose(disposing);
+        }
+
+#if USAGEPEEK_QA
+        internal string HashLabelTextForTesting
+        {
+            get { return hashLabel.Text; }
+        }
+
+        internal bool HashCopyEnabledForTesting
+        {
+            get { return hashLabel.Enabled; }
+        }
+
+        internal Task LoadSha256ForTestingAsync()
+        {
+            return EnsureSha256LoadStarted();
+        }
+#endif
+
+        private Task EnsureSha256LoadStarted()
+        {
+            if (sha256LoadTask != null) return sha256LoadTask;
+            if (IsDisposed || Disposing) return Task.FromResult(0);
+            sha256LoadTask = LoadSha256Async();
+            return sha256LoadTask;
+        }
+
+        private async Task LoadSha256Async()
+        {
+            if (IsDisposed || Disposing) return;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            sha256Cts = cts;
+            CancellationToken token = cts.Token;
+            try
+            {
+                string path = Application.ExecutablePath;
+                Task<string> task = sha256Provider == null
+                    ? ExecutableIntegrity.ComputeSha256Async(path, token)
+                    : sha256Provider(path, token);
+                string hash = task == null ? null : await task;
+                if (IsDisposed || Disposing || token.IsCancellationRequested)
+                {
+                    return;
+                }
+                if (!string.IsNullOrWhiteSpace(hash))
+                {
+                    ExecutableSha256 = hash;
+                    hashLabel.Text = "复制 SHA-256";
+                    hashLabel.LinkArea = new LinkArea(0, hashLabel.Text.Length);
+                    hashLabel.Enabled = true;
+                    hashLabel.Invalidate();
+                }
+                else
+                {
+                    ApplySha256Unavailable();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (IsDisposed || Disposing || token.IsCancellationRequested)
+                {
+                    return;
+                }
+                ApplySha256Unavailable();
+            }
+            catch
+            {
+                if (IsDisposed || Disposing || token.IsCancellationRequested)
+                {
+                    return;
+                }
+                ApplySha256Unavailable();
+            }
+            finally
+            {
+                if (ReferenceEquals(sha256Cts, cts))
+                {
+                    sha256Cts = null;
+                }
+                try { cts.Dispose(); }
+                catch { }
+            }
+        }
+
+        private void ApplySha256Unavailable()
+        {
+            ExecutableSha256 = null;
+            hashLabel.Text = "校验值不可用";
+            hashLabel.LinkArea = new LinkArea(0, 0);
+            hashLabel.Enabled = false;
+            hashLabel.Invalidate();
+        }
+
+        private void CancelSha256Computation()
+        {
+            CancellationTokenSource cts = sha256Cts;
+            sha256Cts = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); }
+                catch { }
             }
         }
 
@@ -297,8 +438,8 @@ namespace UsagePeek
         protected override void OnDpiScaleChanged()
         {
             base.OnDpiScaleChanged();
-            UpdateRoundedRegion();
-            FlushRepaint();
+            UpdateRoundedRegion(!IsAtomicPresenting);
+            if (!IsAtomicPresenting) FlushRepaint();
         }
 
         private void SyncThemeColors()
@@ -450,7 +591,7 @@ namespace UsagePeek
 
         private void CopySha256()
         {
-            if (ExecutableSha256 == null)
+            if (!hashLabel.Enabled || string.IsNullOrWhiteSpace(ExecutableSha256))
             {
                 return;
             }
@@ -459,6 +600,8 @@ namespace UsagePeek
             {
                 Clipboard.SetText(ExecutableSha256);
                 hashLabel.Text = "校验值已复制";
+                hashLabel.LinkArea = new LinkArea(0, hashLabel.Text.Length);
+                hashLabel.Invalidate();
             }
             catch (Exception ex)
             {
@@ -480,7 +623,7 @@ namespace UsagePeek
                 new IntPtr(HtCaption), IntPtr.Zero);
         }
 
-        private void UpdateRoundedRegion()
+        private void UpdateRoundedRegion(bool invalidate = true)
         {
             if (Width <= 0 || Height <= 0)
             {
@@ -488,13 +631,20 @@ namespace UsagePeek
             }
             if (systemRoundedCorners)
             {
-                Region previousRegion = Region;
-                if (previousRegion != null)
+                bool hadRegion = Region != null;
+                if (hadRegion)
                 {
+                    Region previousRegion = Region;
                     Region = null;
                     previousRegion.Dispose();
                 }
-                Invalidate();
+                lastRoundedSize = Size;
+                lastRoundedSystem = true;
+                if (invalidate && Visible && hadRegion) Invalidate();
+                return;
+            }
+            if (Region != null && !lastRoundedSystem && lastRoundedSize == Size)
+            {
                 return;
             }
 
@@ -508,7 +658,9 @@ namespace UsagePeek
                     previous.Dispose();
                 }
             }
-            Invalidate();
+            lastRoundedSize = Size;
+            lastRoundedSystem = false;
+            if (invalidate && Visible) Invalidate();
         }
 
         private static GraphicsPath RoundedRectangle(

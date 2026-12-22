@@ -212,7 +212,8 @@ namespace UsagePeek
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
             WebClient client = new WebClient();
             client.Encoding = Encoding.UTF8;
-            client.Headers[HttpRequestHeader.UserAgent] = "UsagePeek/2.0.8";
+            client.Headers[HttpRequestHeader.UserAgent] =
+                "UsagePeek/" + typeof(UpdateService).Assembly.GetName().Version.ToString(3);
             return client;
         }
 

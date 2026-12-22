@@ -37,8 +37,6 @@ namespace UsagePeek
     internal class PublishedModelPrices
     {
         protected const int MaximumDocumentLength = 512 * 1024;
-        private static readonly TimeSpan RefreshInterval = TimeSpan.FromDays(1);
-        private static readonly TimeSpan RetryInterval = TimeSpan.FromMinutes(15);
         private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(false);
 
         private readonly object sync = new object();
@@ -88,7 +86,7 @@ namespace UsagePeek
                     if (parsed.Count > 0)
                     {
                         DateTime savedAtUtc = File.GetLastWriteTimeUtc(cachePath);
-                        nextAttemptUtc = (savedAtUtc < DateTime.UtcNow ? savedAtUtc : DateTime.UtcNow) + RefreshInterval;
+                        nextAttemptUtc = (savedAtUtc < DateTime.UtcNow ? savedAtUtc : DateTime.UtcNow) + UsageRefreshPolicy.Interval;
                         return parsed;
                     }
                 }
@@ -115,7 +113,7 @@ namespace UsagePeek
             {
                 bool succeeded = parsed != null && parsed.Count > 0;
                 if (succeeded) current = parsed;
-                nextAttemptUtc = DateTime.UtcNow + (succeeded ? RefreshInterval : RetryInterval);
+                nextAttemptUtc = DateTime.UtcNow + UsageRefreshPolicy.Interval;
                 return succeeded;
             }
         }

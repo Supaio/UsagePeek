@@ -2,16 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using CancellationToken = System.Threading.CancellationToken;
 
 namespace UsagePeek
 {
     internal sealed class TrayApplicationContext : ApplicationContext
     {
-        private const int RefreshIntervalMilliseconds = 5 * 60 * 1000;
-
         private readonly IUsageProvider provider;
         private readonly UsageCache cache;
         private readonly EstimateAudit estimateAudit;
@@ -20,7 +20,7 @@ namespace UsagePeek
         private readonly AntigravityTpsMonitor antigravityTpsMonitor = new AntigravityTpsMonitor(
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini"));
         private readonly ClaudeCodeTpsMonitor claudeCodeTpsMonitor = new ClaudeCodeTpsMonitor();
-        private readonly System.Threading.CancellationTokenSource antigravityLifetime = new System.Threading.CancellationTokenSource();
+        private System.Threading.CancellationTokenSource antigravityRequest;
         private readonly ResetCreditNotificationTracker resetCreditNotificationTracker;
         private readonly ExchangeRateService exchangeRateService;
         private readonly CurrencyDisplayState currencyState;
@@ -47,9 +47,11 @@ namespace UsagePeek
         private UsageHistoryForm historyDialog;
         private UsageBreakdownForm estimateDialog;
         private UsageSnapshot lastSnapshot;
+        private SourceQuotaSnapshot lastAntigravityPetQuota;
         private bool refreshing;
         private bool pollingTps;
-        private bool refreshingAntigravity;
+        private bool checkingNetwork;
+        private bool refreshingAllSources;
         private bool exiting;
         private bool checkingUpdate;
         private DateTime? lastRefreshAttemptUtc;
@@ -93,7 +95,7 @@ namespace UsagePeek
             form.FormClosed += delegate { ExitApplication(); };
             petForm.DetailsRequested += delegate { ShowDetails(); };
             petForm.RefreshRequested += async delegate { await RefreshAllSourcesAsync(); };
-            petForm.AntigravityRefreshRequested += async delegate { await RefreshAntigravityQuotaAsync(true); };
+            petForm.AntigravityRefreshRequested += async delegate { await RefreshAntigravityQuotaAsync(); };
             petForm.LocationCommitted += delegate
             {
                 displayPreference.SetPetLocation(petForm.Location);
@@ -203,10 +205,12 @@ namespace UsagePeek
             taskbarCreatedListener =
                 new TaskbarCreatedListener(ReRegisterTrayIcon);
 
-            refreshTimer = new Timer();
-            refreshTimer.Interval = RefreshIntervalMilliseconds;
-            refreshTimer.Tick += async delegate { await RefreshAsync(); };
+            // Only check Windows connectivity between deadlines, including when both windows are hidden.
+            refreshTimer = new Timer { Interval = UsageRefreshSchedule.NetworkCheckMilliseconds };
+            refreshTimer.Tick += async delegate { await CheckUsageScheduleAsync(); };
             refreshTimer.Start();
+            try { NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged; }
+            catch (NetworkInformationException) { } // Local connectivity checks still run.
 
             tpsTimer = new Timer { Interval = 1000 };
             tpsTimer.Tick += async delegate { await PollCodexTpsAsync(); };
@@ -218,8 +222,8 @@ namespace UsagePeek
             initialRefreshTimer.Tick += async delegate
             {
                 initialRefreshTimer.Stop();
-                await RefreshAllSourcesAsync();
-                if (updateService.IsConfigured)
+                await CheckUsageScheduleAsync();
+                if (!exiting && updateService.IsConfigured)
                 {
                     await CheckForUpdatesAsync(true);
                 }
@@ -275,18 +279,22 @@ namespace UsagePeek
             Application.Idle += WarmMainWindowOnIdle;
         }
 
-        private async Task RefreshAllSourcesAsync()
+        private async Task RefreshAllSourcesAsync(bool automatic = false)
         {
-            if (exiting) return;
-            await Task.WhenAll(
-                RefreshAsync(),
-                RefreshAntigravityQuotaAsync(false),
-                form.RefreshAdditionalSourcesAsync());
+            if (exiting || refreshingAllSources) return;
+            refreshingAllSources = true;
+            try
+            {
+                if (!automatic) SourceQuotaStatusLine.RefreshSchedule.RecordAttempt();
+                // The panel refresh includes AGY. The pet reads the result from the same cache.
+                await Task.WhenAll(RefreshAsync(), form.RefreshAdditionalSourcesAsync());
+            }
+            finally { refreshingAllSources = false; }
         }
 
         private async Task RefreshAsync()
         {
-            if (refreshing)
+            if (exiting || refreshing)
             {
                 return;
             }
@@ -296,37 +304,30 @@ namespace UsagePeek
             form.SetLoading(true);
             petForm.SetRefreshing(true);
 
+            Task historyWrite = null;
             try
             {
-                UsageSnapshot snapshot = await provider.FetchAsync();
+                UsageSnapshot snapshot = await provider.FetchAsync(delegate(UsageSnapshot quota)
+                {
+                    if (exiting) return;
+                    ShowLiveQuota(quota);
+                    historyWrite = Task.Run(delegate { quotaHistory.Record(quota); });
+                });
                 if (exiting) return;
-                snapshot.IsStale = false;
-                await Task.Run(delegate { quotaHistory.Record(snapshot); });
-                if (exiting) return;
-                ResetCreditGrantNotification resetCreditGrant =
-                    resetCreditNotificationTracker.Observe(snapshot);
-                ResetCreditExpiryNotification resetCreditExpiry =
-                    resetCreditNotificationTracker.ObserveExpiry(snapshot, DateTime.UtcNow);
-                lastSnapshot = snapshot;
-                lastRefreshSuccessUtc = DateTime.UtcNow;
-                lastRefreshErrorCode = null;
-                estimateAudit.RecordLedger(snapshot.LocalTokenUsage, currencyState, lastRefreshSuccessUtc.Value);
+                if (snapshot.LocalTokenUsage == null && lastSnapshot != null)
+                    snapshot.LocalTokenUsage = lastSnapshot.LocalTokenUsage;
+                estimateAudit.RecordLedger(snapshot.LocalTokenUsage, currencyState, DateTime.UtcNow);
                 snapshot.EstimateAudit = estimateAudit;
+                lastSnapshot = snapshot;
                 cache.Save(snapshot);
+                if (historyWrite != null) await historyWrite;
+                if (exiting) return;
                 form.ShowSnapshot(snapshot, null);
-                petForm.SetLiveUsage(snapshot);
-                if (historyDialog != null && historyDialog.CurrentSource == UsageSource.Codex) historyDialog.SetUsage(snapshot);
-                UpdateTrayText(snapshot, false);
-                if (resetCreditExpiry != null)
-                {
-                    ShowResetCreditExpiry(resetCreditExpiry, resetCreditGrant);
-                }
-                else
-                {
-                    ShowResetCreditGrant(resetCreditGrant);
-                }
                 if (historyDialog != null && historyDialog.CurrentSource == UsageSource.Codex)
+                {
+                    historyDialog.SetUsage(snapshot);
                     await historyDialog.LoadHistoryAsync();
+                }
             }
             catch (Exception ex)
             {
@@ -359,6 +360,27 @@ namespace UsagePeek
             }
         }
 
+        private void ShowLiveQuota(UsageSnapshot quota)
+        {
+            UsageSnapshot previous = lastSnapshot;
+            // Keep the last totals on screen while the account and local ledger catch up.
+            lastSnapshot = quota.WithTokenUsage(
+                previous != null && previous.PlanType == quota.PlanType ? previous.AccountTokenUsage : null,
+                previous == null ? null : previous.LocalTokenUsage);
+            lastSnapshot.EstimateAudit = estimateAudit;
+            lastRefreshSuccessUtc = DateTime.UtcNow;
+            lastRefreshErrorCode = null;
+            form.ShowSnapshot(lastSnapshot, null);
+            petForm.SetRefreshing(false);
+            petForm.SetLiveUsage(lastSnapshot);
+            UpdateTrayText(lastSnapshot, false);
+
+            ResetCreditGrantNotification grant = resetCreditNotificationTracker.Observe(quota);
+            ResetCreditExpiryNotification expiry = resetCreditNotificationTracker.ObserveExpiry(quota, DateTime.UtcNow);
+            if (expiry != null) ShowResetCreditExpiry(expiry, grant);
+            else ShowResetCreditGrant(grant);
+        }
+
         private void UpdateTpsPolling()
         {
             tpsTimer.Enabled = !exiting && (petForm.Visible || form.IsLiveChartVisible ||
@@ -373,6 +395,7 @@ namespace UsagePeek
             try
             {
                 DateTime observedAtUtc = DateTime.UtcNow;
+                bool sampleCodex = petForm.Visible || form.IsLiveChartVisible;
                 bool sampleAntigravity = petForm.Visible || form.IsAntigravityLiveChartVisible;
                 bool sampleClaudeCode = form.IsClaudeCodeLiveChartVisible;
                 double? antigravityRate = null;
@@ -380,7 +403,7 @@ namespace UsagePeek
                 SourceQuotaSnapshot antigravityQuota = null;
                 CodexTpsReading reading = await Task.Run(delegate
                 {
-                    CodexTpsReading codex = tpsMonitor.Poll(observedAtUtc);
+                    CodexTpsReading codex = sampleCodex ? tpsMonitor.Poll(observedAtUtc) : null;
                     if (sampleAntigravity)
                     {
                         antigravityRate = antigravityTpsMonitor.Poll(observedAtUtc);
@@ -393,7 +416,7 @@ namespace UsagePeek
                     return codex;
                 });
                 if (exiting) return;
-                form.SetLiveTps(observedAtUtc, tpsMonitor.LiveTokensPerSecond);
+                if (sampleCodex) form.SetLiveTps(observedAtUtc, tpsMonitor.LiveTokensPerSecond);
                 if (sampleAntigravity)
                 {
                     form.SetAntigravityLiveTps(observedAtUtc, antigravityRate);
@@ -403,7 +426,7 @@ namespace UsagePeek
                 {
                     form.SetClaudeCodeLiveTps(observedAtUtc, claudeCodeRate);
                 }
-                if (petForm.Visible && sampleAntigravity)
+                if (petForm.Visible && sampleCodex && sampleAntigravity)
                 {
                     bool codexActive = reading != null;
                     bool antigravityActive = antigravityRate.GetValueOrDefault() > 0;
@@ -415,32 +438,81 @@ namespace UsagePeek
             finally { pollingTps = false; }
         }
 
-        private async Task RefreshAntigravityQuotaAsync(bool fromPet)
+        private void OnNetworkAvailabilityChanged(object sender, NetworkAvailabilityEventArgs args)
         {
-            if (exiting) return;
-            if (fromPet) petForm.SetAntigravityRefreshInProgress(true);
-            if (refreshingAntigravity) return;
-            refreshingAntigravity = true;
+            if (!args.IsAvailable) SourceQuotaStatusLine.MarkAntigravityOffline();
+            if (!form.IsHandleCreated) return;
             try
             {
-                SourceQuotaSnapshot quota = await SourceQuotaStatusLine.RefreshAntigravityAsync(antigravityLifetime.Token);
-                if (!exiting && quota != null) ApplyAntigravityPetQuota(quota);
+                form.BeginInvoke(new MethodInvoker(async delegate
+                {
+                    if (exiting) return;
+                    if (!args.IsAvailable) PauseUsageRefresh();
+                    else await CheckUsageScheduleAsync();
+                }));
+            }
+            catch (InvalidOperationException) { } // The form may be closing.
+        }
+
+        private void PauseUsageRefresh()
+        {
+            SourceQuotaStatusLine.MarkAntigravityOffline();
+            if (antigravityRequest != null) antigravityRequest.Cancel();
+            ApplyAntigravityPetQuota(null);
+            if (lastSnapshot == null || lastSnapshot.IsStale) return;
+            lastSnapshot.IsStale = true;
+            form.ShowSnapshot(lastSnapshot, null);
+            petForm.SetUsage(lastSnapshot);
+            UpdateTrayText(lastSnapshot, true);
+            if (settingsDialog != null && !settingsDialog.IsDisposed)
+                settingsDialog.RefreshDiagnosticsIfVisible();
+        }
+
+        private async Task CheckUsageScheduleAsync()
+        {
+            if (exiting || checkingNetwork) return;
+            checkingNetwork = true;
+            bool online;
+            try { online = await Task.Run(() => SourceQuotaStatusLine.HasInternetConnection(false)); }
+            finally { checkingNetwork = false; }
+            if (exiting) return;
+            if (!online) PauseUsageRefresh();
+            else if (!refreshingAllSources && SourceQuotaStatusLine.RefreshSchedule.TryBeginPoll(online))
+                await RefreshAllSourcesAsync(true);
+            if (!exiting) refreshTimer.Interval = SourceQuotaStatusLine.RefreshSchedule.NextCheckMilliseconds;
+        }
+
+        private async Task RefreshAntigravityQuotaAsync()
+        {
+            if (exiting || antigravityRequest != null) return;
+            petForm.SetAntigravityRefreshInProgress(true);
+            antigravityRequest = new System.Threading.CancellationTokenSource();
+            try
+            {
+                SourceQuotaSnapshot quota = await SourceQuotaStatusLine.RefreshAntigravityAsync(antigravityRequest.Token);
+                if (!exiting && !antigravityRequest.IsCancellationRequested) ApplyAntigravityPetQuota(quota);
             }
             catch (OperationCanceledException) { }
             finally
             {
-                refreshingAntigravity = false;
-                if (exiting) antigravityLifetime.Dispose();
-                else petForm.SetAntigravityRefreshInProgress(false);
+                antigravityRequest.Dispose();
+                antigravityRequest = null;
+                if (!exiting) petForm.SetAntigravityRefreshInProgress(false);
             }
         }
 
         private void ApplyAntigravityPetQuota(SourceQuotaSnapshot quota)
         {
-            if (quota == null) return;
-            form.ReceiveAntigravityQuota(quota);
-            petForm.SetAntigravityQuotas(quota.GetAntigravityGroup(AntigravityQuotaGroup.Gemini),
-                quota.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt));
+            if (quota != null)
+            {
+                form.ReceiveAntigravityQuota(quota);
+                if (lastAntigravityPetQuota == null || quota.ObservedAtUtc > lastAntigravityPetQuota.ObservedAtUtc)
+                    lastAntigravityPetQuota = quota;
+            }
+            if (lastAntigravityPetQuota == null) return;
+            bool stale = SourceQuotaStatusLine.IsAntigravityQuotaStale(lastAntigravityPetQuota.ObservedAtUtc);
+            petForm.SetAntigravityQuotas(lastAntigravityPetQuota.GetAntigravityGroup(AntigravityQuotaGroup.Gemini, stale),
+                lastAntigravityPetQuota.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt, stale));
         }
 
         private async Task ToggleCurrencyAsync()
@@ -809,19 +881,23 @@ namespace UsagePeek
         {
             secondaryWarmTimer.Stop();
             if (exiting) return;
-            if (form != null && !form.IsDisposed && form.Visible)
+            if ((form != null && !form.IsDisposed && form.Visible) ||
+                (secondaryWarmStage == 1 && refreshing))
             {
-                // Never stall the UI thread while the user is actively viewing the main panel.
+                // Wait for the first scan's daily summary instead of loading a second copy of the ledger.
                 secondaryWarmTimer.Interval = 2500;
                 secondaryWarmTimer.Start();
                 return;
             }
+            Screen screen = petForm != null && !petForm.IsDisposed && petForm.Visible
+                ? Screen.FromControl(petForm)
+                : Screen.FromPoint(Cursor.Position);
             if (secondaryWarmStage == 0)
             {
                 secondaryWarmStage = 1;
                 try
                 {
-                    if (settingsDialog == null) EnsureSettingsDialog();
+                    if (settingsDialog == null) EnsureSettingsDialog(screen, true);
                 }
                 catch
                 {
@@ -844,9 +920,6 @@ namespace UsagePeek
                 try
                 {
                     if (historyDialog != null) return;
-                    Screen screen = petForm != null && petForm.Visible
-                        ? Screen.FromControl(petForm)
-                        : form.Visible ? Screen.FromControl(form) : Screen.FromPoint(Cursor.Position);
                     UsageHistoryForm dialog = EnsureHistoryWindow(screen);
                     dialog.SetUsage(lastSnapshot);
                     await dialog.LoadHistoryAsync();
@@ -949,29 +1022,30 @@ namespace UsagePeek
 
         private void ShowSettingsDialog()
         {
-            SettingsForm dialog = EnsureSettingsDialog();
-            if (dialog.Visible)
+            if (settingsDialog != null && !settingsDialog.IsDisposed && settingsDialog.Visible)
             {
-                dialog.BringToForeground();
+                settingsDialog.BringToForeground();
                 return;
             }
 
+            Screen targetScreen = Screen.FromPoint(Cursor.Position);
+            SettingsForm dialog = EnsureSettingsDialog(targetScreen, false);
             dialog.SetSelection(ReadSettingsSelection());
             dialog.ShowGeneralSettings();
             dialog.PlaceNearCursor();
             dialog.BringToForeground();
         }
 
-        private SettingsForm EnsureSettingsDialog()
+        private SettingsForm EnsureSettingsDialog(Screen screen = null, bool warmPaint = true)
         {
             if (settingsDialog != null && !settingsDialog.IsDisposed)
             {
-                settingsDialog.PrepareForDisplay();
+                settingsDialog.PrepareForDisplayOnScreen(screen, warmPaint);
                 return settingsDialog;
             }
 
             settingsDialog = new SettingsForm(
-                ReadSettingsSelection(), BuildDiagnosticsSnapshot);
+                ReadSettingsSelection(), BuildDiagnosticsSnapshotAsync);
             settingsDialog.SettingsChanged += delegate
             {
                 ApplySettingsChange(settingsDialog);
@@ -997,7 +1071,7 @@ namespace UsagePeek
                     }
                 }
             };
-            settingsDialog.PrepareForDisplay();
+            settingsDialog.PrepareForDisplayOnScreen(screen, warmPaint);
             return settingsDialog;
         }
 
@@ -1151,7 +1225,18 @@ namespace UsagePeek
             UiTheme.TryApplyPopupChrome(menu);
         }
 
-        private DiagnosticsSnapshot BuildDiagnosticsSnapshot()
+        private Task<DiagnosticsSnapshot> BuildDiagnosticsSnapshotAsync(CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            DiagnosticsSnapshot diagnostics = CaptureDiagnosticsSnapshot();
+            return Task.Run(delegate
+            {
+                return CompleteDiagnosticsSnapshot(diagnostics, cancellation);
+            }, cancellation);
+        }
+
+        // Capture WinForms state and the current usage snapshot on the UI thread.
+        private DiagnosticsSnapshot CaptureDiagnosticsSnapshot()
         {
             DiagnosticsSnapshot diagnostics = new DiagnosticsSnapshot();
             diagnostics.GeneratedAtUtc = DateTime.UtcNow;
@@ -1164,16 +1249,6 @@ namespace UsagePeek
                 ? "64 位"
                 : "32 位";
             diagnostics.ExecutablePath = Application.ExecutablePath;
-            try
-            {
-                diagnostics.ExecutableSha256 =
-                    ExecutableIntegrity.ComputeSha256(
-                        Application.ExecutablePath);
-            }
-            catch
-            {
-                diagnostics.ExecutableSha256 = null;
-            }
             diagnostics.DisplayCount = Screen.AllScreens.Length;
             diagnostics.CurrentDpi = settingsDialog != null && settingsDialog.Visible
                 ? settingsDialog.CurrentDpi : petForm.Visible
@@ -1203,32 +1278,10 @@ namespace UsagePeek
                 displayPreference.GetPetScalePercent();
             diagnostics.PetAlwaysOnTop =
                 displayPreference.GetPetAlwaysOnTop();
-            diagnostics.StartupEnabled = startupManager.IsEnabled();
             diagnostics.UpdateConfigured = updateService.IsConfigured;
             diagnostics.LastRefreshAttemptUtc = lastRefreshAttemptUtc;
             diagnostics.LastRefreshSuccessUtc = lastRefreshSuccessUtc;
             diagnostics.LastRefreshError = lastRefreshErrorCode;
-
-            try
-            {
-                List<CodexLaunchSpec> candidates =
-                    CodexExecutableLocator.FindAll();
-                diagnostics.CodexCandidateCount = candidates.Count;
-                if (candidates.Count > 0)
-                {
-                    diagnostics.CodexStatus = "已找到本地组件";
-                    diagnostics.CodexSource = candidates[0].SourceName;
-                    diagnostics.CodexPath = candidates[0].FilePath;
-                }
-                else
-                {
-                    diagnostics.CodexStatus = "未找到本地组件";
-                }
-            }
-            catch
-            {
-                diagnostics.CodexStatus = "桌面组件检测失败";
-            }
 
             UsageSnapshot snapshot = lastSnapshot;
             if (snapshot == null)
@@ -1269,6 +1322,45 @@ namespace UsagePeek
             }
             else diagnostics.HasLocalUsage = false;
             diagnostics.PriceCoverage = DescribePriceCoverage(snapshot);
+            return diagnostics;
+        }
+
+        private DiagnosticsSnapshot CompleteDiagnosticsSnapshot(
+            DiagnosticsSnapshot diagnostics, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            try
+            {
+                diagnostics.ExecutableSha256 =
+                    ExecutableIntegrity.ComputeSha256(diagnostics.ExecutablePath);
+            }
+            catch
+            {
+                diagnostics.ExecutableSha256 = null;
+            }
+
+            cancellation.ThrowIfCancellationRequested();
+            diagnostics.StartupEnabled = startupManager.IsEnabled();
+            try
+            {
+                List<CodexLaunchSpec> candidates = CodexExecutableLocator.FindAll();
+                diagnostics.CodexCandidateCount = candidates.Count;
+                if (candidates.Count > 0)
+                {
+                    diagnostics.CodexStatus = "已找到本地组件";
+                    diagnostics.CodexSource = candidates[0].SourceName;
+                    diagnostics.CodexPath = candidates[0].FilePath;
+                }
+                else
+                {
+                    diagnostics.CodexStatus = "未找到本地组件";
+                }
+            }
+            catch
+            {
+                diagnostics.CodexStatus = "桌面组件检测失败";
+            }
+            cancellation.ThrowIfCancellationRequested();
             return diagnostics;
         }
 
@@ -1484,9 +1576,11 @@ namespace UsagePeek
             Application.Idle -= WarmMainWindowOnIdle;
             UiTheme.Changed -= HandleThemeChanged;
             refreshTimer.Stop();
+            refreshTimer.Dispose();
             tpsTimer.Stop();
-            antigravityLifetime.Cancel();
-            if (!refreshingAntigravity) antigravityLifetime.Dispose();
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            SourceQuotaStatusLine.MarkAntigravityOffline();
+            if (antigravityRequest != null) antigravityRequest.Cancel();
             initialRefreshTimer.Stop();
             initialRefreshTimer.Dispose();
             secondaryWarmTimer.Stop();

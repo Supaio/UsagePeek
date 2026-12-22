@@ -3,11 +3,23 @@ using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace UsagePeek
 {
     internal static class ExecutableIntegrity
     {
+        public static Task<string> ComputeSha256Async(string path, CancellationToken cancellation)
+        {
+            return Task.Run(delegate
+            {
+                string hash = ComputeSha256(path);
+                cancellation.ThrowIfCancellationRequested();
+                return hash;
+            }, cancellation);
+        }
+
         public static string ComputeSha256(string path)
         {
             if (string.IsNullOrWhiteSpace(path))

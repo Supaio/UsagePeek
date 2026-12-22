@@ -30,9 +30,18 @@ namespace UsagePeek
         private Rectangle lastFittedWorkingArea;
         private int lastFittedDpi;
         private Size lastFittedClientSize;
+        private bool atomicPresenting;
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmFlush();
+
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(
+            IntPtr handle, IntPtr updateRect, IntPtr updateRegion, uint flags);
+
+        private const uint RdwInvalidate = 0x0001u;
+        private const uint RdwAllChildren = 0x0080u;
+        private const uint RdwUpdateNow = 0x0100u;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateWaitableTimerEx(
@@ -73,6 +82,8 @@ namespace UsagePeek
         protected bool EnableModalEntrance { get; set; }
         protected bool DisablePopoverEntrance { get; set; }
         protected bool UseGlassBackdrop { get; set; }
+        protected bool AtomicFirstPaint { get; set; }
+        protected bool IsAtomicPresenting { get { return atomicPresenting; } }
         protected virtual bool DrawGlassOuterRim { get { return true; } }
         internal bool IsGlassBackdropActive { get; private set; }
 
@@ -366,6 +377,65 @@ namespace UsagePeek
         }
 #endif
 
+        protected virtual void OnBeforeAtomicShow()
+        {
+            CreateChildHandles(this);
+            PerformLayout();
+        }
+
+        protected void FlushAtomicPaint()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated || !Visible) return;
+            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RdwInvalidate | RdwAllChildren | RdwUpdateNow);
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (AtomicFirstPaint && value && !Visible && !IsDisposed && !Disposing && !atomicPresenting)
+            {
+                atomicPresenting = true;
+                bool cloaked = false;
+                IntPtr cloakedHandle = IntPtr.Zero;
+                try
+                {
+                    OnBeforeAtomicShow();
+                    if (!IsHandleCreated)
+                    {
+                        IntPtr unused = Handle;
+                    }
+                    if (IsHandleCreated)
+                    {
+                        cloakedHandle = Handle;
+                        cloaked = UiTheme.TrySetCloaked(this, true);
+                    }
+                    base.SetVisibleCore(true);
+                    if (!IsDisposed && !Disposing && IsHandleCreated && Visible)
+                    {
+                        FlushAtomicPaint();
+                    }
+                }
+                finally
+                {
+                    atomicPresenting = false;
+                    if (cloaked)
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            UiTheme.TrySetCloaked(this, false);
+                            if (cloakedHandle != IntPtr.Zero && cloakedHandle != Handle)
+                                UiTheme.TrySetCloaked(cloakedHandle, false);
+                        }
+                        else if (cloakedHandle != IntPtr.Zero)
+                        {
+                            UiTheme.TrySetCloaked(cloakedHandle, false);
+                        }
+                    }
+                }
+                return;
+            }
+            base.SetVisibleCore(value);
+        }
+
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
@@ -380,6 +450,7 @@ namespace UsagePeek
             }
             UiTheme.ApplyTitleBar(this);
             if (UseGlassBackdrop) IsGlassBackdropActive = UiTheme.TryApplyGlassBackdrop(this);
+            else if (AtomicFirstPaint && FormBorderStyle == FormBorderStyle.None) UiTheme.TryDisableTransitions(this);
         }
 
         protected override void OnLoad(EventArgs e)

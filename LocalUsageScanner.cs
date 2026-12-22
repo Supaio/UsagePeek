@@ -8,6 +8,77 @@ using System.Web.Script.Serialization;
 
 namespace UsagePeek
 {
+    // StreamReader.ReadLine builds the entire string before a length check can reject it.
+    // Bound the retained part and drain long attachment lines using the same small buffer.
+    internal sealed class UsageLogReader : IDisposable
+    {
+        private readonly StreamReader input;
+        private readonly int limit;
+        private readonly char[] buffer = new char[16384];
+        private int position;
+        private int count;
+
+        internal UsageLogReader(Stream stream, int limit)
+        {
+            input = new StreamReader(stream, Encoding.UTF8, true, 16384, true);
+            this.limit = limit;
+        }
+
+        internal bool HasContinuation { get; private set; }
+        internal bool AtEnd { get { return position == count && input.Peek() < 0; } }
+
+        private bool Available()
+        {
+            if (position < count) return true;
+            position = 0;
+            count = input.Read(buffer, 0, buffer.Length);
+            return count > 0;
+        }
+
+        internal string ReadLine()
+        {
+            if (HasContinuation) ReadPart(true);
+            return ReadPart(false);
+        }
+
+        internal string ReadPart(bool discard)
+        {
+            HasContinuation = false;
+            if (!Available()) return null;
+            StringBuilder parts = null;
+            int left = discard ? int.MaxValue : limit;
+            do
+            {
+                int start = position;
+                int end = start + Math.Min(count - start, left);
+                while (position < end && buffer[position] != '\r' && buffer[position] != '\n') position++;
+                int length = position - start;
+                if (!discard)
+                {
+                    left -= length;
+                    if (parts == null && position < count && buffer[position] == '\n')
+                    {
+                        position++;
+                        return new string(buffer, start, length);
+                    }
+                    if (parts == null) parts = new StringBuilder();
+                    parts.Append(buffer, start, length);
+                }
+                if (!Available()) break;
+                if (buffer[position] == '\r' || buffer[position] == '\n')
+                {
+                    if (buffer[position++] == '\r' && Available() && buffer[position] == '\n') position++;
+                    break;
+                }
+                if (left == 0) { HasContinuation = true; break; }
+            }
+            while (true);
+            return discard ? string.Empty : parts.ToString();
+        }
+
+        public void Dispose() { input.Dispose(); }
+    }
+
     internal sealed class LocalUsageScanner
     {
         private const int MaximumMetadataLineLength = 512 * 1024;
@@ -26,6 +97,13 @@ namespace UsagePeek
         private readonly JavaScriptSerializer ledgerSerializer;
         private readonly OpenAiModelPrices officialPrices;
         private readonly AntigravityModelPrices additionalPrices;
+        private Dictionary<string, RolloutCursor> rollouts;
+        private UsageLedgerState committedLedger;
+        private FileInfo committedFile;
+
+#if USAGEPEEK_QA
+        internal long RolloutBytesParsed { get; private set; }
+#endif
 
         public LocalUsageScanner()
             : this(ResolveCodexHome(), ResolveLedgerPath(),
@@ -57,6 +135,13 @@ namespace UsagePeek
 
         public LocalTokenUsageSnapshot Scan()
         {
+            // Checkpoints belong to one successfully saved ledger. A restart, repair,
+            // external edit or failed commit requires a full reconciliation.
+            UsageLedgerState resume = TakeCommittedLedger();
+            var nextRollouts = new Dictionary<string, RolloutCursor>(StringComparer.OrdinalIgnoreCase);
+#if USAGEPEEK_QA
+            RolloutBytesParsed = 0;
+#endif
             PricingCatalog pricing = new PricingCatalog(officialPrices == null ? null : officialPrices.GetCached());
             UsageAccumulator today = new UsageAccumulator();
             UsageAccumulator yesterday = new UsageAccumulator();
@@ -74,11 +159,14 @@ namespace UsagePeek
 
             foreach (string path in FindRolloutFiles())
             {
+                RolloutCursor cursor = null;
+                if (resume != null) rollouts.TryGetValue(path, out cursor);
                 if (ScanFile(path, localToday, last30Start,
                     today, yesterday, last30Days, lifetime, modelTokens,
-                    observedEvents, sessionParents, pricing, ref firstSeen))
+                    observedEvents, sessionParents, pricing, ref firstSeen, ref cursor))
                 {
                     filesScanned++;
+                    if (cursor != null) nextRollouts.Add(path, cursor);
                 }
             }
 
@@ -90,7 +178,21 @@ namespace UsagePeek
             snapshot.ModelUsage = BuildModelUsage(modelTokens, pricing);
             snapshot.FirstSeenAtUtc = firstSeen;
             snapshot.FilesScanned = filesScanned;
-            return MergeWithPersistentLedger(snapshot, observedEvents.Values, sessionParents, pricing, localToday);
+            LocalTokenUsageSnapshot result = MergeWithPersistentLedger(snapshot, observedEvents.Values,
+                sessionParents, pricing, localToday, null, resume);
+            rollouts = committedLedger != null ? nextRollouts : null;
+            return result;
+        }
+
+        private UsageLedgerState TakeCommittedLedger()
+        {
+            UsageLedgerState previous = committedLedger;
+            committedLedger = null;
+            if (previous == null || committedFile == null) return null;
+            var file = new FileInfo(ledgerPath);
+            return file.Exists && file.Length == committedFile.Length &&
+                file.LastWriteTimeUtc == committedFile.LastWriteTimeUtc &&
+                file.CreationTimeUtc == committedFile.CreationTimeUtc ? previous : null;
         }
 
         internal static LocalTokenUsageSnapshot ReconcileAntigravity(string path,
@@ -202,6 +304,44 @@ namespace UsagePeek
                 conversation.AddSubagent(item.SessionId, conversations.FindTitle(item.SessionId), item.TotalTokens);
         }
 
+        private sealed class RolloutCursor
+        {
+            public FileInfo File;
+            public byte[] Boundary;
+            public string Model;
+            public TokenVector Previous;
+            public long? HistoryBoundaryOrdinal;
+            public LocalUsageCategory Category;
+            public DateTime? StartedAtUtc;
+            public string SessionId;
+            public bool FoundSessionMeta;
+
+            // A larger file can be a replacement. Check both ends of the old prefix
+            // without retaining any log text. Never resume inside a partial JSON line.
+            public static byte[] ReadBoundary(FileStream stream, long end)
+            {
+                if (end == 0) return null;
+                int startLength = (int)Math.Min(2048L, end);
+                int tailLength = (int)Math.Min(2048L, end - startLength);
+                byte[] bytes = new byte[startLength + tailLength];
+                stream.Position = 0;
+                if (stream.Read(bytes, 0, startLength) != startLength) return null;
+                stream.Position = end - tailLength;
+                if (tailLength > 0 && stream.Read(bytes, startLength, tailLength) != tailLength) return null;
+                byte last = bytes[bytes.Length - 1];
+                if (last != 10 && last != 13) return null;
+                using (var hash = System.Security.Cryptography.SHA256.Create())
+                    return hash.ComputeHash(bytes);
+            }
+
+            public bool CanAppend(FileStream stream, FileInfo file)
+            {
+                return Boundary != null && file.Length > File.Length && file.CreationTimeUtc == File.CreationTimeUtc &&
+                    System.Collections.StructuralComparisons.StructuralEqualityComparer.Equals(
+                        Boundary, ReadBoundary(stream, File.Length));
+            }
+        }
+
         private bool ScanFile(
             string path,
             DateTime localToday,
@@ -214,23 +354,33 @@ namespace UsagePeek
             IDictionary<string, UsageLedgerEvent> observedEvents,
             IDictionary<string, string> sessionParents,
             PricingCatalog pricing,
-            ref DateTime? firstSeen)
+            ref DateTime? firstSeen,
+            ref RolloutCursor cursor)
         {
             try
             {
+                var file = new FileInfo(path);
+                if (!file.Exists) return false;
+                if (cursor != null && file.Length == cursor.File.Length &&
+                    file.LastWriteTimeUtc == cursor.File.LastWriteTimeUtc &&
+                    file.CreationTimeUtc == cursor.File.CreationTimeUtc) return true;
                 using (FileStream stream = new FileStream(path, FileMode.Open,
                     FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8,
-                    true, 65536))
                 {
-                    string model = null;
-                    TokenVector previous = null;
-                    long? historyBoundaryOrdinal = null;
-                    LocalUsageCategory sessionCategory = LocalUsageCategory.Unknown;
-                    DateTime? sessionStartedAtUtc = null;
-                    string sessionId = null;
-                    bool foundSessionMeta = false;
+                    if (cursor == null || !cursor.CanAppend(stream, file)) cursor = new RolloutCursor();
+                    stream.Position = cursor.File == null ? 0 : cursor.File.Length;
+#if USAGEPEEK_QA
+                    RolloutBytesParsed += stream.Length - stream.Position;
+#endif
+                    string model = cursor.Model;
+                    TokenVector previous = cursor.Previous;
+                    long? historyBoundaryOrdinal = cursor.HistoryBoundaryOrdinal;
+                    LocalUsageCategory sessionCategory = cursor.Category;
+                    DateTime? sessionStartedAtUtc = cursor.StartedAtUtc;
+                    string sessionId = cursor.SessionId;
+                    bool foundSessionMeta = cursor.FoundSessionMeta;
                     string line;
+                    using (UsageLogReader reader = new UsageLogReader(stream, MaximumMetadataLineLength))
                     while ((line = reader.ReadLine()) != null)
                     {
                         if (line.Length == 0)
@@ -241,14 +391,18 @@ namespace UsagePeek
                         if (line.IndexOf("\"type\":\"session_meta\"",
                             StringComparison.Ordinal) >= 0)
                         {
-                            long parsedBoundary;
-                            if (TryReadJsonLong(line,
-                                "subagent_history_start_ordinal",
-                                0, line.Length, out parsedBoundary))
+                            bool oversized = reader.HasContinuation;
+                            // A large session header can place the replay boundary after instructions.
+                            // Retain overlap for a field or integer split across two chunks.
+                            for (;;)
                             {
-                                historyBoundaryOrdinal = parsedBoundary;
+                                long parsedBoundary;
+                                if (TryReadJsonLong(line, "subagent_history_start_ordinal", 0, line.Length, out parsedBoundary))
+                                    historyBoundaryOrdinal = parsedBoundary;
+                                if (!reader.HasContinuation) break;
+                                line = line.Substring(line.Length - 96) + reader.ReadPart(false);
                             }
-                            if (!foundSessionMeta && line.Length <= MaximumMetadataLineLength)
+                            if (!foundSessionMeta && !oversized)
                             {
                                 string parentId;
                                 sessionCategory = ReadSessionCategory(line, out sessionStartedAtUtc, out sessionId, out parentId);
@@ -259,7 +413,7 @@ namespace UsagePeek
                             continue;
                         }
 
-                        if (line.Length > MaximumMetadataLineLength)
+                        if (reader.HasContinuation)
                         {
                             continue;
                         }
@@ -283,6 +437,9 @@ namespace UsagePeek
                             continue;
                         }
 
+                        // The cumulative object can be complete while its enclosing
+                        // JSONL event is still being written. Only validate the tail.
+                        if (reader.AtEnd && ReadMetadataObject(line) == null) continue;
                         TokenEvent tokenEvent = TryReadTokenEvent(line);
                         if (tokenEvent == null || tokenEvent.Cumulative == null)
                         {
@@ -353,6 +510,21 @@ namespace UsagePeek
                             yesterday.Add(delta.TotalTokens, cost);
                         }
                     }
+                    var after = new FileInfo(path);
+                    bool stable = after.Exists && file.Length == stream.Length && file.Length == after.Length &&
+                        file.LastWriteTimeUtc == after.LastWriteTimeUtc && file.CreationTimeUtc == after.CreationTimeUtc;
+                    byte[] boundary = stable ? RolloutCursor.ReadBoundary(stream, file.Length) : null;
+                    // If a writer is still appending, keep the last verified checkpoint.
+                    if (boundary != null || (stable && cursor.File == null))
+                    {
+                        cursor = new RolloutCursor
+                        {
+                            File = file, Boundary = boundary, Model = model, Previous = previous,
+                            HistoryBoundaryOrdinal = historyBoundaryOrdinal, Category = sessionCategory,
+                            StartedAtUtc = sessionStartedAtUtc, SessionId = sessionId, FoundSessionMeta = foundSessionMeta
+                        };
+                    }
+                    else if (cursor.File == null) cursor = null;
                 }
 
                 return true;
@@ -373,11 +545,12 @@ namespace UsagePeek
             Dictionary<string, string> sessionParents,
             PricingCatalog pricing,
             DateTime localToday,
-            List<Task<bool>> priceRefreshes = null)
+            List<Task<bool>> priceRefreshes = null,
+            UsageLedgerState resume = null)
         {
-            bool repairFromBackup;
-            bool unreadableLedger;
-            UsageLedgerState state = LoadLedger(
+            bool repairFromBackup = false;
+            bool unreadableLedger = false;
+            UsageLedgerState state = resume ?? LoadLedger(
                 out repairFromBackup, out unreadableLedger);
             if (unreadableLedger)
             {
@@ -397,7 +570,7 @@ namespace UsagePeek
             }
             else
             {
-                changed = NormalizeLedgerState(state) || changed;
+                if (resume == null) changed = NormalizeLedgerState(state) || changed;
                 if (state.EstimateTotals == null || !state.EstimateTotals.IsValid)
                 {
                     state.EstimateTotals = new EstimateLedgerTotals { LedgerId = Guid.NewGuid().ToString("N") };
@@ -406,9 +579,10 @@ namespace UsagePeek
                 changed = UpgradeMissingPriceEstimates(state, pricing) || changed;
                 Dictionary<string, UsageLedgerEvent> known =
                     new Dictionary<string, UsageLedgerEvent>(StringComparer.Ordinal);
-                foreach (UsageLedgerEvent item in state.Events)
+                if (observedEvents.Count > 0)
                 {
-                    known.Add(item.Fingerprint, item);
+                    foreach (UsageLedgerEvent item in state.Events)
+                        known.Add(item.Fingerprint, item);
                 }
 
                 foreach (UsageLedgerEvent item in observedEvents)
@@ -451,7 +625,14 @@ namespace UsagePeek
                 ledgerSaved = TrySaveLedger(state, repairFromBackup);
             }
 
-            return BuildLedgerSnapshot(state, current.FilesScanned, ledgerSaved, pricing, localToday, priceRefreshes);
+            LocalTokenUsageSnapshot result = BuildLedgerSnapshot(state, current.FilesScanned, ledgerSaved,
+                pricing, localToday, priceRefreshes);
+            if (ledgerSaved && codexHome != null)
+            {
+                if (changed || resume == null) committedFile = new FileInfo(ledgerPath);
+                if (committedFile.Exists) committedLedger = state;
+            }
+            return result;
         }
 
         private static bool UpdateClaudeCodeEvent(UsageLedgerEvent saved, UsageLedgerEvent observed,
@@ -750,7 +931,7 @@ namespace UsagePeek
                 FirstSeenAtUtc = firstSeen,
                 FilesScanned = filesScanned,
                 DailyHistory = dailyHistory,
-                EstimateTotals = includeDailyHistory ? state.EstimateTotals : null
+                EstimateTotals = includeDailyHistory ? state.EstimateTotals.Copy() : null
             };
         }
 
@@ -1053,12 +1234,12 @@ namespace UsagePeek
             {
                 using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                using (UsageLogReader reader = new UsageLogReader(stream, MaximumMetadataLineLength))
                 {
                     string line;
                     while ((line = reader.ReadLine()) != null)
                     {
-                        if (line.Length == 0 || line.Length > MaximumMetadataLineLength) continue;
+                        if (line.Length == 0 || reader.HasContinuation) continue;
                         IDictionary<string, object> row = ReadMetadataObject(line);
                         string id = ReadSessionId(row, "id");
                         string title = ReadMetadataString(row, "thread_name");

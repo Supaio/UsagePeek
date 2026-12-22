@@ -219,6 +219,8 @@ class ReleaseReplacementTests(unittest.TestCase):
                           ("UsagePeek.exe", "update.json", "SHA256SUMS.txt")})
         self.assertEqual(self.server.release["tag_name"], TAG)
         self.assertEqual(self.server.release["commit"]["id"], COMMIT)
+        self.assertIn(f"[MITNC-1.0]({PROJECT_URL}/-/blob/{TAG}/LICENSE)",
+                      self.server.release["description"])
 
     def test_bad_public_asset_leaves_original_release_intact(self):
         self.server.bad_public_file = NEW_PACKAGE_ROOT + "UsagePeek.exe"

@@ -27,12 +27,38 @@ namespace UsagePeek
             get { return "ChatGPT / Codex"; }
         }
 
-        public Task<UsageSnapshot> FetchAsync()
+        public Task<UsageSnapshot> FetchAsync(Action<UsageSnapshot> quotaReady = null)
         {
-            return Task.Run(new Func<UsageSnapshot>(Fetch));
+            return FetchInStagesAsync(Fetch, localUsageScanner.Scan, quotaReady);
         }
 
-        private UsageSnapshot Fetch()
+        internal static async Task<UsageSnapshot> FetchInStagesAsync(
+            Func<Action<UsageSnapshot>, AccountTokenUsageSnapshot> readDesktop,
+            Func<LocalTokenUsageSnapshot> readLocal, Action<UsageSnapshot> quotaReady)
+        {
+            var ready = new TaskCompletionSource<UsageSnapshot>();
+            Task<AccountTokenUsageSnapshot> account = Task.Run(delegate
+            {
+                try { return readDesktop(snapshot => ready.TrySetResult(snapshot)); }
+                catch (Exception ex)
+                {
+                    // A failure after the rate-limit reply only affects optional account statistics.
+                    ready.TrySetException(ex);
+                    return null;
+                }
+                finally { ready.TrySetResult(null); }
+            });
+            UsageSnapshot quota = await ready.Task;
+            if (quota == null) throw new InvalidOperationException("未读取到 Codex 额度。");
+            // Resume on the caller's context before either optional statistic can delay display.
+            if (quotaReady != null) quotaReady(quota);
+            LocalTokenUsageSnapshot local = null;
+            try { local = await Task.Run(readLocal); }
+            catch (Exception) { /* A damaged local rollout cannot invalidate live limits. */ }
+            return quota.WithTokenUsage(await account, local);
+        }
+
+        private AccountTokenUsageSnapshot Fetch(Action<UsageSnapshot> quotaReady)
         {
             List<CodexLaunchSpec> candidates = CodexExecutableLocator.FindAll();
             if (candidates.Count == 0)
@@ -52,7 +78,7 @@ namespace UsagePeek
                     continue;
                 }
 
-                try { return FetchFrom(process); }
+                try { return FetchFrom(process, quotaReady); }
                 catch (Exception ex)
                 {
                     if (!(ex is InvalidOperationException) && !(ex is IOException) &&
@@ -73,7 +99,7 @@ namespace UsagePeek
                 "无法启动 Codex Windows 桌面版的本地组件。请更新桌面版后重试。", lastStartError);
         }
 
-        private UsageSnapshot FetchFrom(Process launched)
+        private AccountTokenUsageSnapshot FetchFrom(Process launched, Action<UsageSnapshot> quotaReady)
         {
             using (Process process = launched)
             {
@@ -83,7 +109,8 @@ namespace UsagePeek
                 {
                     WriteMessage(process,
                         "{\"id\":1,\"method\":\"initialize\",\"params\":{" +
-                        "\"clientInfo\":{\"name\":\"usagepeek\",\"version\":\"2.0.8\"}," +
+                        "\"clientInfo\":{\"name\":\"usagepeek\",\"version\":\"" +
+                        typeof(CodexUsageProvider).Assembly.GetName().Version.ToString(3) + "\"}," +
                         "\"capabilities\":{\"experimentalApi\":true}}}");
 
                     IDictionary<string, object> initializeReply = ReadReply(process, 1);
@@ -97,32 +124,21 @@ namespace UsagePeek
                     ThrowIfProtocolError(usageReply, "读取 Codex 额度失败");
                     UsageSnapshot snapshot =
                         CodexResponseParser.ParseRateLimitReply(usageReply);
+                    quotaReady(snapshot);
 
-                    WriteMessage(process,
-                        "{\"id\":3,\"method\":\"account/usage/read\",\"params\":null}");
                     try
                     {
+                        WriteMessage(process,
+                            "{\"id\":3,\"method\":\"account/usage/read\",\"params\":null}");
                         IDictionary<string, object> accountUsageReply = ReadReply(process, 3);
-                        snapshot.AccountTokenUsage =
-                            CodexResponseParser.ParseAccountUsageReply(accountUsageReply);
+                        return CodexResponseParser.ParseAccountUsageReply(accountUsageReply);
                     }
                     catch
                     {
                         // Older Codex builds and API-key-only accounts may not expose
                         // account activity. Live rate-limit data must still be usable.
+                        return null;
                     }
-
-                    try
-                    {
-                        snapshot.LocalTokenUsage = localUsageScanner.Scan();
-                    }
-                    catch
-                    {
-                        // Local history is an optional enhancement. Never fail the
-                        // authoritative quota refresh because one rollout is unreadable.
-                    }
-
-                    return snapshot;
                 }
                 catch (Exception ex)
                 {

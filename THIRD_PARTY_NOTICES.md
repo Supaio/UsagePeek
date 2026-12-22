@@ -1,5 +1,10 @@
 # Third-party notices
 
+The [MITNC-1.0 license](LICENSE) covers UsagePeek's own source code and
+documentation in this revision. Third-party material retains its own terms.
+The [original MIT license](licenses/UsagePeek-through-v4.1.2.txt) applies to
+UsagePeek releases through v4.1.2.
+
 ## OpenUsage
 
 UsagePeek is a Windows-oriented adaptation and independent C# reimplementation
@@ -57,9 +62,8 @@ credit: **ZipZipPipe**.
 The Phoebe Chibi desktop pet artwork embedded as
 `assets/pet-phoebe-chibi.png` was supplied by a tester for use in UsagePeek.
 
-Both artworks are separate from the MIT-licensed source code and are not
-relicensed under the repository's MIT License. Copyright and other artwork
-rights remain with their respective rights holders.
+The project license does not cover either artwork. Copyright and other
+artwork rights remain with their respective rights holders.
 
 The ChatGPT-girl desktop pet artwork embedded as
 `assets/pet-chatgpt-girl.png` was generated for UsagePeek with the built-in
@@ -76,7 +80,7 @@ The five early frame-animation studies in `assets/animations/` were generated wi
 the built-in imagegen tool using the existing character artwork as references.
 Their prompt set and packing details are recorded in `assets/animations/PROMPTS.md`.
 The whale-maid and Phoebe character credits and artwork rights above also apply
-to their derived animation frames; those frames are not relicensed under MIT.
+to their derived animation frames. The project license excludes those frames.
 These studies are kept as design references and are not embedded in the current
 executable. The continuous 2D rig uses the original character PNGs as textures;
 their existing artwork credits and rights continue to apply.

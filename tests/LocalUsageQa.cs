@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using UsagePeek;
 
 internal static class LocalUsageQa
@@ -16,6 +18,10 @@ internal static class LocalUsageQa
         try
         {
             VerifiesDeltaAccountingAndForkDeduplication(root);
+            VerifiesIncrementalScan(Path.Combine(root, "incremental"));
+            VerifiesLargeRolloutLines(Path.Combine(root, "large-lines"));
+            VerifiesBoundedLogReader();
+            VerifiesStagedQuotaRefresh();
             VerifiesNewModelAndPartialPricing(Path.Combine(root, "pricing"));
             VerifiesPersistentLedgerAndDuplicateProtection(
                 Path.Combine(root, "persistent"));
@@ -49,6 +55,171 @@ internal static class LocalUsageQa
         }
 
         Console.WriteLine("Local usage QA passed.");
+    }
+
+    private static void VerifiesStagedQuotaRefresh()
+    {
+        var quota = new UsageSnapshot { FetchedAtUtc = DateTime.UtcNow, Primary = new UsageWindowSnapshot { UsedPercent = 31 } };
+        var local = new LocalTokenUsageSnapshot { FilesScanned = 2 };
+        var account = new AccountTokenUsageSnapshot { LifetimeTokens = 100 };
+        int published = 0;
+        using (var scanning = new ManualResetEventSlim(false))
+        using (var release = new ManualResetEventSlim(false))
+        {
+            Task<UsageSnapshot> pending = CodexUsageProvider.FetchInStagesAsync(notify =>
+            {
+                notify(quota);
+                release.Wait(5000);
+                return account;
+            }, delegate
+            {
+                scanning.Set();
+                release.Wait(5000);
+                return local;
+            }, snapshot => { if (snapshot == quota) Interlocked.Increment(ref published); });
+            bool early = scanning.Wait(3000) && published == 1 && !pending.IsCompleted;
+            release.Set();
+            UsageSnapshot result = pending.GetAwaiter().GetResult();
+            Check(early && published == 1, "Codex publishes limits once before account and ledger reads finish");
+            Check(result != quota && quota.LocalTokenUsage == null && quota.AccountTokenUsage == null &&
+                result.LocalTokenUsage == local && result.AccountTokenUsage == account &&
+                result.FetchedAtUtc == quota.FetchedAtUtc && result.Primary.UsedPercent == 31,
+                "statistics complete in a separate snapshot without changing the quota time");
+        }
+        UsageSnapshot partial = CodexUsageProvider.FetchInStagesAsync(notify =>
+        {
+            notify(quota);
+            throw new IOException();
+        }, delegate { throw new IOException(); }, null).GetAwaiter().GetResult();
+        Check(!partial.IsStale && partial.Primary.UsedPercent == 31 && partial.LocalTokenUsage == null &&
+            partial.AccountTokenUsage == null, "optional failures leave a confirmed quota live");
+        bool failed = false;
+        bool scanned = false;
+        try
+        {
+            CodexUsageProvider.FetchInStagesAsync(notify => { throw new IOException(); },
+                delegate { scanned = true; return local; }, snapshot => published++).GetAwaiter().GetResult();
+        }
+        catch (IOException) { failed = true; }
+        Check(failed && !scanned && published == 1, "failed quota reads never publish or start a ledger scan");
+    }
+
+    private static void VerifiesIncrementalScan(string root)
+    {
+        string sessions = Path.Combine(root, "sessions");
+        Directory.CreateDirectory(sessions);
+        string path = Path.Combine(sessions, "rollout-test.jsonl");
+        string ledger = Path.Combine(root, "usage-ledger.json");
+        DateTime at = DateTime.Today.AddHours(8);
+        string sessionId = Guid.NewGuid().ToString("D");
+        string start = SourceMeta(at, "\"vscode\"", id: sessionId) + "\n" +
+            Context("gpt-6-sol") + "\n" + Token(Stamp(at), 100, 10, 10, 110) + "\n";
+        File.WriteAllText(path, start);
+        var scanner = new LocalUsageScanner(root);
+        LocalTokenUsageSnapshot first = scanner.Scan();
+        LocalTokenUsageSnapshot unchanged = scanner.Scan();
+        Check(scanner.RolloutBytesParsed == 0 && unchanged.FilesScanned == 1 && unchanged.Lifetime.TotalTokens == 110,
+            "unchanged logs are counted without reparsing their contents");
+
+        string appended = Token(Stamp(at.AddSeconds(1)), 10, 0, 1, 11) + "\n" +
+            Token(Stamp(at.AddSeconds(2)), 150, 20, 20, 170) + "\n";
+        File.AppendAllText(path, appended);
+        LocalTokenUsageSnapshot delta = scanner.Scan();
+        Check(scanner.RolloutBytesParsed == Encoding.UTF8.GetByteCount(appended) &&
+            delta.Lifetime.TotalTokens == 170 && delta.Lifetime.PricedTokens == 170 &&
+            delta.DailyHistory[at.Date].Conversations[sessionId].TotalTokens == 170 &&
+            delta.DailyHistory[at.Date].CategoryTokens[LocalUsageCategory.Conversation] == 170,
+            "appended bytes retain model, cumulative high-water mark, category and session identity");
+        Check(first.EstimateTotals.AddedTokens == 0 && delta.EstimateTotals.AddedTokens == 60,
+            "a warm ledger cannot mutate a previous estimate audit point");
+
+        string next = Token(Stamp(at.AddSeconds(3)), 180, 20, 20, 200);
+        File.AppendAllText(path, next.Substring(0, next.Length - 2));
+        Check(scanner.Scan().Lifetime.TotalTokens == 170, "a partially written token event is not posted prematurely");
+        File.AppendAllText(path, next.Substring(next.Length - 2) + "\n");
+        Check(scanner.Scan().Lifetime.TotalTokens == 200 &&
+            scanner.RolloutBytesParsed == Encoding.UTF8.GetByteCount(next + "\n") &&
+            scanner.Scan().Lifetime.TotalTokens == 200,
+            "finishing an interrupted record charges the delta exactly once");
+
+        string child = Path.Combine(sessions, "rollout-child.jsonl");
+        File.WriteAllLines(child, new[] { SessionMeta(10), Context("gpt-6-sol"),
+            TokenWithOrdinal(3, Stamp(at.AddSeconds(4)), 900, 0, 100, 1000) });
+        scanner.Scan();
+        File.AppendAllLines(child, new[] { TokenWithOrdinal(5, Stamp(at.AddSeconds(5)), 910, 0, 100, 1010),
+            TokenWithOrdinal(11, Stamp(at.AddSeconds(6)), 930, 0, 100, 1030) });
+        Check(scanner.Scan().Lifetime.TotalTokens == 220, "incremental subagent reads preserve their replay boundary");
+
+        File.WriteAllText(path, Context("gpt-6-luna") + "\n" + Token(Stamp(at.AddSeconds(7)), 20, 0, 5, 25) + "\n");
+        Check(scanner.Scan().Lifetime.TotalTokens == 245 && scanner.RolloutBytesParsed == new FileInfo(path).Length,
+            "truncated rollouts restart their cumulative counters");
+        File.WriteAllText(path, Context("gpt-6-sol") + "\n" + Token(Stamp(at.AddSeconds(8)), 40, 0, 5, 45) +
+            "\n" + new string(' ', 8000) + "\n");
+        Check(scanner.Scan().Lifetime.TotalTokens == 290 && scanner.RolloutBytesParsed == new FileInfo(path).Length,
+            "a larger replacement with a different prefix is not treated as an append");
+        File.WriteAllText(ledger, "{interrupted");
+        Check(scanner.Scan().Lifetime.TotalTokens == 290 && scanner.RolloutBytesParsed > 0 &&
+            new LocalUsageScanner(root).Scan().Lifetime.TotalTokens == 290,
+            "restoring the ledger backup invalidates all cursors and recovers the missing event");
+
+        using (File.Open(ledger, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            File.AppendAllLines(path, new[] { Token(Stamp(at.AddSeconds(9)), 50, 0, 10, 60) });
+            LocalTokenUsageSnapshot pending = scanner.Scan();
+            Check(pending.EstimateTotals == null && pending.Lifetime.TotalTokens == 305,
+                "a refused ledger replacement does not commit the cursor");
+        }
+        Check(scanner.Scan().Lifetime.TotalTokens == 305 && scanner.RolloutBytesParsed > 0 &&
+            new LocalUsageScanner(root).Scan().Lifetime.TotalTokens == 305,
+            "an interrupted write is durably retried without duplicate billing");
+    }
+
+    private static void VerifiesLargeRolloutLines(string root)
+    {
+        string directory = Path.Combine(root, "sessions");
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, "oversized.jsonl");
+        DateTime at = DateTime.Today.AddHours(8);
+        string block = new string('a', 8192);
+        using (StreamWriter writer = new StreamWriter(path, false, Encoding.UTF8))
+        {
+            writer.Write("{\"type\":\"session_meta\",\"payload\":{\"instructions\":\"");
+            for (int i = 0; i < 80; ++i) writer.Write(block);
+            writer.WriteLine("\",\"subagent_history_start_ordinal\":10}}");
+            writer.WriteLine(Context("gpt-6-sol"));
+            writer.WriteLine(TokenWithOrdinal(1, Stamp(at), 90, 0, 10, 100));
+            writer.Write("{\"type\":\"response_item\",\"payload\":\"");
+            for (int i = 0; i < 2048; ++i) writer.Write(block);
+            writer.WriteLine("\"}");
+            writer.WriteLine(TokenWithOrdinal(10, Stamp(at.AddSeconds(1)), 120, 0, 20, 140));
+        }
+        AppDomain.MonitoringIsEnabled = true;
+        var scanner = new LocalUsageScanner(root);
+        long before = AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize;
+        LocalTokenUsageSnapshot usage = scanner.Scan();
+        long allocated = AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize - before;
+        Console.WriteLine("Large rollout scan allocated {0:N0} bytes", allocated);
+        Check(allocated < 12 * 1024 * 1024, "a 16 MiB attachment is skipped without allocating a full line");
+        Check(usage.Lifetime.TotalTokens == 40 && usage.Lifetime.PricedTokens == 40,
+            "an oversized header retains the subagent replay boundary and the next record is priced");
+        File.AppendAllText(path, TokenWithOrdinal(11, Stamp(at.AddSeconds(2)), 130, 0, 20, 150) + "\n");
+        Check(scanner.Scan().Lifetime.TotalTokens == 50 && scanner.Scan().Lifetime.TotalTokens == 50,
+            "appending after a large attachment bills the delta exactly once");
+    }
+
+    private static void VerifiesBoundedLogReader()
+    {
+        string exact = new string('x', 16383);
+        string text = exact + "\r\n" + "中文\n\n" + exact + "more\rfinal";
+        using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(text)))
+        using (var reader = new UsageLogReader(stream, exact.Length))
+        {
+            Check(reader.ReadLine() == exact && !reader.HasContinuation && reader.ReadLine() == "中文" &&
+                reader.ReadLine() == "", "bounded logs retain an exact-limit record, split CRLF, Unicode and empty lines");
+            Check(reader.ReadLine() == exact && reader.HasContinuation && reader.ReadLine() == "final" &&
+                reader.AtEnd && reader.ReadLine() == null,
+                "a truncated log record cannot bleed into the next record or lose the final unterminated line");
+        }
     }
 
     private static void VerifiesLiveTps(string root)
@@ -380,11 +551,17 @@ internal static class LocalUsageQa
             backfilled.EstimateTotals.BackfilledUsd == 2.6475m && downloads == 1,
             "published long-context price backfills an old event once even when its original log is gone");
 
-        File.SetLastWriteTimeUtc(pricePath, DateTime.UtcNow.AddDays(-2));
-        OpenAiModelPrices offline = new OpenAiModelPrices(pricePath, delegate { return "<html>unavailable</html>"; });
+        File.SetLastWriteTimeUtc(pricePath, DateTime.UtcNow.AddMinutes(-9));
+        int attempts = 0;
+        Func<string> unavailable = delegate { attempts++; return "<html>unavailable</html>"; };
+        new OpenAiModelPrices(pricePath, unavailable).RefreshIfDueAsync().GetAwaiter().GetResult();
+        Check(attempts == 0, "automatic price lookup reuses a cache younger than ten minutes");
+        File.SetLastWriteTimeUtc(pricePath, DateTime.UtcNow.AddMinutes(-11));
+        OpenAiModelPrices offline = new OpenAiModelPrices(pricePath, unavailable);
         offline.RefreshIfDueAsync().GetAwaiter().GetResult();
-        Check(offline.GetCached().ContainsKey("gpt-priced-fixture"),
-            "an unrecognized pricing response leaves the last validated cache available");
+        offline.RefreshIfDueAsync().GetAwaiter().GetResult();
+        Check(attempts == 1 && offline.GetCached().ContainsKey("gpt-priced-fixture"),
+            "an unrecognized pricing response leaves the last validated cache available without retrying immediately");
         LocalTokenUsageSnapshot restarted = new LocalUsageScanner(root, ledgerPath, null, offline).Scan();
         Check(restarted.Lifetime.EstimatedCostUsd == 2.6475m && restarted.EstimateTotals.BackfilledUsd == 2.6475m &&
             restarted.EstimateTotals.BackfilledTokens == 350000 && restarted.ModelUsage[0].HasPriceEstimate == true,

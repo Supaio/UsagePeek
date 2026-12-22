@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
@@ -21,6 +22,7 @@ internal static class PetModeQa
             VerifyLayeredWindowRendering();
             VerifyResetDatesAndBubbleThemes();
             VerifyStatusHudLayout();
+            VerifyStaleQuotaTooltip();
             VerifyQuotaCircleClicks();
             VerifyDragResponsiveness();
             VerifyRefreshSpinnerRendering();
@@ -40,10 +42,12 @@ internal static class PetModeQa
             VerifyNewPets();
             VerifyFrogGlance();
             VerifyClawd();
+            VerifyClawdPixelEdges();
             VerifyContinuousAnimations();
             VerifyDesktopActivity();
             VerifyAutoMovementSwitch();
             VerifyArtworkDirection();
+            VerifyTravelDirectionAcrossAppearances();
             VerifyMoodStates();
         }
         finally
@@ -477,6 +481,108 @@ internal static class PetModeQa
                         "the integrated capsule retains transparent rounded corners at " + percent + "%");
                 }
             }
+        }
+    }
+
+    private static void VerifyStaleQuotaTooltip()
+    {
+        DateTime codexAt = new DateTime(2026, 12, 8, 15, 42, 0,
+            DateTimeKind.Local).ToUniversalTime();
+        DateTime reset = codexAt.AddDays(2);
+        UsageSnapshot codex = Snapshot(12, 22, reset.AddHours(-2), reset);
+        codex.FetchedAtUtc = codexAt;
+        codex.IsStale = true;
+        UsageSnapshot gemini = Snapshot(20, 30, reset.AddHours(-1), reset);
+        gemini.FetchedAtUtc = codexAt.AddMinutes(15);
+        gemini.IsStale = true;
+        UsageSnapshot claude = Snapshot(35, 42, reset.AddHours(-1), reset);
+        claude.FetchedAtUtc = codexAt.AddMinutes(22);
+        claude.IsStale = true;
+
+        using (PetForm form = new PetForm())
+        {
+            form.ApplyDpiForTesting(96);
+            form.SetUsage(codex);
+            form.SetAntigravityQuotas(gemini, claude);
+            form.SetTotalTps(true, 20d, 30d);
+            form.UpdateTpsPage(0);
+            Point bubble = PointerPoint(form, 162, 44);
+            using (Bitmap before = form.RenderImageForTesting())
+            {
+                RaisePointer(form, "OnMouseMove", MouseButtons.None, bubble);
+                using (Bitmap after = form.RenderImageForTesting())
+                using (Bitmap tooltip = form.RenderStaleTooltipForTesting())
+                {
+                    Check(form.StaleTooltipTextForTesting == "上次同步 15:42 · 待同步" &&
+                            tooltip != null && tooltip.Width > tooltip.Height &&
+                            tooltip.GetPixel(0, 0).A == 0 && CountChangedPixels(before, after) == 0,
+                        "the Codex cache shows its local sync time on a separate surface");
+                }
+            }
+
+            form.UpdateTpsPage(3000);
+            Check(form.StaleTooltipTextForTesting == "上次同步 15:57 · 待同步",
+                "the Gemini quota page uses the selected group's last observation");
+            form.UpdateTpsPage(6000);
+            Check(form.StaleTooltipTextForTesting == "上次同步 16:04 · 待同步",
+                "the Claude/GPT quota page uses the selected group's last observation");
+            int refreshes = 0;
+            form.AntigravityRefreshRequested += delegate { refreshes++; };
+            ClickPointer(form, MouseButtons.Left, bubble);
+            Check(refreshes == 1, "a pending Antigravity tooltip preserves the circle refresh action");
+            RaisePointer(form, "OnMouseMove", MouseButtons.None, bubble);
+            form.UpdateTpsPage(9000);
+            Check(!form.StaleTooltipVisibleForTesting, "the TPS page hides the pending quota tooltip");
+
+            form.UpdateTpsPage(3000);
+            UsageSnapshot freshGemini = Snapshot(20, 30, reset.AddHours(-1), reset);
+            freshGemini.FetchedAtUtc = gemini.FetchedAtUtc;
+            form.SetAntigravityQuotas(freshGemini, claude);
+            form.UpdateTpsPage(3000);
+            Check(!form.StaleTooltipVisibleForTesting,
+                "a live refresh at the same timestamp clears the Antigravity pending tooltip");
+            form.UpdateTpsPage(6000);
+            RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 110, 200));
+            Check(!form.StaleTooltipVisibleForTesting, "leaving the bubble hides the pending tooltip");
+
+            Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
+            form.Location = new Point(workArea.Left + 16, workArea.Top + 120);
+            form.UpdateTpsPage(0);
+            foreach (int dpi in new[] { 96, 144, 192 })
+                foreach (int percent in new[] { 50, 100, 200 })
+                {
+                    form.ApplyDpiForTesting(dpi);
+                    form.SetScalePercent(percent);
+                    form.Location = new Point(workArea.Left + 16, workArea.Top + 120);
+                    RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 162, 44));
+                    Rectangle tooltip = form.StaleTooltipBoundsForTesting;
+                    int capsuleTop = form.Top + PointerPoint(form, 0, 18).Y;
+                    Check(form.StaleTooltipVisibleForTesting && workArea.Contains(tooltip) && tooltip.Bottom < capsuleTop,
+                        "the pending tooltip fits above the bubble at " + dpi + " DPI and " + percent + "% pet size");
+
+                    form.Location = workArea.Location;
+                    RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 162, 44));
+                    Point bubbleStart = PointerPoint(form, 32, 18);
+                    Point bubbleEnd = PointerPoint(form, 188, 70);
+                    Rectangle bubbleAtEdge = Rectangle.FromLTRB(form.Left + bubbleStart.X, form.Top + bubbleStart.Y,
+                        form.Left + bubbleEnd.X, form.Top + bubbleEnd.Y);
+                    Rectangle tooltipAtEdge = form.StaleTooltipBoundsForTesting;
+                    Check(form.StaleTooltipVisibleForTesting && workArea.Contains(tooltipAtEdge) &&
+                            !tooltipAtEdge.IntersectsWith(bubbleAtEdge),
+                        "the pending tooltip stays clear of the bubble at the top edge at " + dpi + " DPI and " + percent + "% pet size");
+                }
+
+            form.ApplyDpiForTesting(96);
+            form.SetScalePercent(100);
+            form.Location = new Point(workArea.Left + 16, workArea.Top + 120);
+            form.SetAlwaysOnTop(true);
+            form.Show();
+            form.UpdateTpsPage(0);
+            RaisePointer(form, "OnMouseMove", MouseButtons.None, PointerPoint(form, 162, 44));
+            Check(form.StaleTooltipLayeredAppliedForTesting, "Windows applies the pending tooltip's layered image");
+            form.SetAlwaysOnTop(false);
+            form.Hide();
+            Check(!form.StaleTooltipVisibleForTesting, "hiding the desktop pet clears the pending tooltip");
         }
     }
 
@@ -1239,6 +1345,8 @@ internal static class PetModeQa
             Rectangle numberArea = new Rectangle(152, 33, 20, 17);
             Rectangle captionArea = new Rectangle(152, 26, 20, 6);
             Rectangle capsuleArea = new Rectangle(32, 18, 108, 52);
+            Rectangle proTitle = new Rectangle(48, 32, 84, 8);
+            Rectangle proDate = new Rectangle(48, 44, 84, 10);
             UsageSnapshot pro = WeeklyProSnapshot(20, secondary);
             form.SetUsage(pro);
             Check(form.UsageSummaryForTesting == "7d 已用 20%" &&
@@ -1258,15 +1366,16 @@ internal static class PetModeQa
                             CountChangedPixels(initial, twoWindows, numberArea) == 0,
                         "the Pro ring has no rim text while Plus retains its 5-hour caption");
                     Color background = initial.GetPixel(40, 44);
-                    Rectangle upperRow = new Rectangle(48, 31, 84, 7);
-                    Rectangle lowerRow = new Rectangle(48, 52, 84, 7);
-                    Check(CountContrastingPixels(initial, upperRow, background) == 0 &&
-                            CountContrastingPixels(initial, lowerRow, background) == 0 &&
-                            CountContrastingPixels(initial,
-                            new Rectangle(48, 38, 84, 13), background) > 20 &&
-                            CountContrastingPixels(twoWindows, upperRow, background) > 10 &&
-                            CountContrastingPixels(twoWindows, lowerRow, background) > 10,
-                        "the Pro capsule has one centered date row with neither of the two Plus date rows left behind");
+                    Rectangle plusTitle = new Rectangle(48, 24, 84, 7);
+                    Rectangle plusSessionDate = new Rectangle(48, 37, 84, 8);
+                    Rectangle plusWeeklyDate = new Rectangle(48, 54, 84, 9);
+                    Check(CountContrastingPixels(initial, proTitle, background) > 10 &&
+                            CountContrastingPixels(initial, proDate, background) > 10 &&
+                            CountContrastingPixels(initial, plusWeeklyDate, background) == 0 &&
+                            CountContrastingPixels(twoWindows, plusTitle, background) > 10 &&
+                            CountContrastingPixels(twoWindows, plusSessionDate, background) > 10 &&
+                            CountContrastingPixels(twoWindows, plusWeeklyDate, background) > 10,
+                        "Codex titles appear above one weekly date for Pro and both dates for Plus");
                 }
 
                 form.SetUsage(WeeklyProSnapshot(75, secondary));
@@ -1308,15 +1417,12 @@ internal static class PetModeQa
                 form.SetUsage(WeeklyProSnapshot(20, secondary.AddDays(2)));
                 using (Bitmap resetChanged = form.RenderImageForTesting())
                 {
-                    Check(CountChangedPixels(initial, resetChanged,
-                            new Rectangle(48, 38, 84, 13)) > 3 &&
-                            CountChangedPixels(initial, resetChanged,
-                            new Rectangle(48, 31, 84, 7)) == 0 &&
-                            CountChangedPixels(initial, resetChanged,
-                            new Rectangle(48, 52, 84, 7)) == 0 &&
+                    int changedDatePixels = CountChangedPixels(initial, resetChanged, proDate);
+                    Check(changedDatePixels > 3 &&
+                            changedDatePixels == CountChangedPixels(initial, resetChanged, capsuleArea) &&
                             CountChangedPixels(initial, resetChanged,
                             new Rectangle(140, 22, 44, 44)) == 0,
-                        "the only Pro reset date updates a vertically centered capsule row without changing the circle");
+                        "updating the Pro reset date preserves the title and ring");
                 }
 
                 form.SetUsage(WeeklyProSnapshot(20, secondary));
@@ -1927,14 +2033,24 @@ internal static class PetModeQa
                 Check(form.ActivityForTesting == PetActivity.Walking &&
                     form.ArtworkMirroredForTesting != form.FacingLeftForTesting,
                     "Clawd faces the direction of travel when the walk GIF plays");
+                Check(form.ClawdAnimationNameForTesting == "clawd-crab-walking.gif" &&
+                    form.ClawdFrameIndexForTesting == 0,
+                    "Clawd enters the walk clip at its first frame");
                 using (Bitmap walking = form.RenderImageForTesting())
                     Check(CountChangedPixels(idle, walking, character) > 1000,
                         "Clawd uses a visibly distinct walk loop");
+                form.AdvanceDesktopMotionForTesting(true, cursor, area, .079d, false);
+                Check(form.ClawdFrameIndexForTesting == 0, "Clawd holds the first walking frame for its GIF delay");
+                form.AdvanceDesktopMotionForTesting(true, cursor, area, .002d, false);
+                Check(form.ClawdFrameIndexForTesting == 1, "Clawd advances the walking GIF when its frame delay ends");
                 form.SetCodexTps(true, 25d, false);
                 Point stopped = form.Location;
                 form.AdvanceDesktopMotionForTesting(true, cursor, area, .1d, false);
                 Check(form.Location == stopped && form.ActivityForTesting == PetActivity.Watching,
                     "Clawd pauses roaming when Codex is running");
+                Check(form.ClawdAnimationNameForTesting == "clawd-working-typing.gif" &&
+                    form.ClawdFrameIndexForTesting == 0,
+                    "Clawd switches from walking to the first typing frame during a real turn");
                 using (Bitmap typing = form.RenderImageForTesting())
                     Check(CountChangedPixels(idle, typing, character) > 1000,
                         "Clawd types during an active Codex turn");
@@ -1952,6 +2068,12 @@ internal static class PetModeQa
                         "Clawd supports the existing petting gesture");
             }
             form.SetPettingProgressForTesting(null);
+            form.SetMoodForTesting(PetMood.Normal, 0f);
+            form.SetCodexTps(false, null, false);
+            form.AdvanceDesktopMotionForTesting(false, cursor, area, .1d, false);
+            Check(form.ClawdAnimationNameForTesting == "clawd-idle-living.gif" &&
+                form.ClawdFrameIndexForTesting == 0,
+                "Clawd returns to the first idle frame after a turn");
             form.SetScalePercent(150);
             Check(form.ClientSize == new Size(330, 380),
                 "the compact Clawd surface honors the custom zoom");
@@ -2013,6 +2135,72 @@ internal static class PetModeQa
                 using (Bitmap large = form.RenderImageForTesting())
                     Check(large.Width == 440 && large.Height == 620,
                         "continuous animation honors custom scaling: " + appearance);
+            }
+        }
+    }
+
+    private static void VerifyClawdPixelEdges()
+    {
+        using (PetGifAnimation idle = new PetGifAnimation("clawd-idle-living.gif", 1.34f, 64, 84))
+        using (PetForm form = new PetForm())
+        {
+            Bitmap source = idle.FrameAt(0d);
+            HashSet<int> palette = new HashSet<int>();
+            for (int y = 0; y < source.Height; y++)
+                for (int x = 0; x < source.Width; x++)
+                    palette.Add(source.GetPixel(x, y).ToArgb());
+
+            form.SetAppearance(PetAppearance.Clawd);
+            foreach (int dpi in new[] { 96, 120, 144, 192 })
+            {
+                form.ApplyDpiForTesting(dpi);
+                foreach (int scale in new[] { 50, 100, 150, 200 })
+                {
+                    form.SetScalePercent(scale);
+                    using (Bitmap image = form.RenderImageForTesting())
+                    {
+                        int painted = 0, blended = 0;
+                        // The idle sprite is below the quota bubble at every DPI.
+                        for (int y = image.Height / 3; y < image.Height; y++)
+                            for (int x = 0; x < image.Width; x++)
+                            {
+                                Color pixel = image.GetPixel(x, y);
+                                if (pixel.A == 0) continue;
+                                painted++;
+                                if (!palette.Contains(pixel.ToArgb())) blended++;
+                            }
+                        Check(painted > 0 && blended == 0,
+                            "Clawd retains the GIF palette at " + dpi + " DPI / " + scale +
+                            "%, blended pixels=" + blended);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void VerifyTravelDirectionAcrossAppearances()
+    {
+        Rectangle workArea = new Rectangle(0, 0, 1920, 1080);
+        foreach (PetAppearance appearance in (PetAppearance[])Enum.GetValues(typeof(PetAppearance)))
+        {
+            foreach (bool walkLeft in new[] { false, true })
+            {
+                using (PetForm form = new PetForm())
+                {
+                    form.SetAppearance(appearance);
+                    int edge = walkLeft ? workArea.Right - form.Width - 8 : workArea.Left + 8;
+                    form.Location = new Point(edge, 400);
+                    for (int tick = 0; tick < 6; tick++)
+                        form.AdvanceDesktopMotionForTesting(true, Point.Empty, workArea, 0.04d, false);
+
+                    bool sourceFacesLeft = appearance == PetAppearance.ClaudeGirl ||
+                        appearance == PetAppearance.Clawd;
+                    Check(form.ActivityForTesting == PetActivity.Walking &&
+                            form.FacingLeftForTesting == walkLeft &&
+                            Math.Sign(form.Left - edge) == (walkLeft ? -1 : 1) &&
+                            form.ArtworkMirroredForTesting == (walkLeft != sourceFacesLeft),
+                        appearance + " moves and faces " + (walkLeft ? "left" : "right") + " when leaving the edge");
+                }
             }
         }
     }

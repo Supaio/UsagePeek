@@ -47,7 +47,7 @@ internal static class RenderQa
                 ThemeMode = UiTheme.Mode
             };
             using (SettingsForm settingsForm = new SettingsForm(
-                selection, delegate { return CreateDiagnosticsPreview(mode); }))
+                selection, delegate { return System.Threading.Tasks.Task.FromResult(CreateDiagnosticsPreview(mode)); }))
             {
                 if (mode.StartsWith("diagnostics", StringComparison.OrdinalIgnoreCase))
                 {

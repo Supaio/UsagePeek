@@ -1,6 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using UsagePeek;
 
@@ -22,6 +25,8 @@ internal static class SettingsDiagnosticsQa
         VerifyModernInputs();
         VerifySelectorPopupLifecycle();
         VerifyDiagnosticsOverview();
+        VerifyAsyncDiagnostics();
+        VerifyMemoryFailureReport();
 
         if (failures > 0)
         {
@@ -32,6 +37,35 @@ internal static class SettingsDiagnosticsQa
 
         Console.WriteLine("Settings/diagnostics QA passed.");
         return 0;
+    }
+
+    private static void VerifyMemoryFailureReport()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "UsagePeekMemory-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(directory, "last-memory-error.txt");
+        try
+        {
+            DiagnosticsSnapshot.WatchMemoryFailure(directory);
+            try { throw new InvalidOperationException("DO_NOT_RECORD"); }
+            catch (InvalidOperationException) { }
+            Check(!File.Exists(path), "non-memory failures do not create a memory report");
+            bool propagated = false;
+            try { throw new OutOfMemoryException("DO_NOT_RECORD"); }
+            catch (OutOfMemoryException) { propagated = true; }
+            string report = File.Exists(path) ? File.ReadAllText(path) : "";
+            Check(propagated && report.Contains("Private bytes: ") && report.Contains("GDI objects: ") &&
+                report.Contains("SettingsDiagnosticsQa.") && !report.Contains("DO_NOT_RECORD") &&
+                !report.Contains(directory), "memory diagnostics preserve exception behavior and omit messages and paths");
+            try { throw new OutOfMemoryException(); }
+            catch (OutOfMemoryException) { }
+            Check(File.Exists(path) && File.ReadAllText(path) == report,
+                "repeated memory failures do not create a logging loop");
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+            if (Directory.Exists(directory)) Directory.Delete(directory);
+        }
     }
 
     private static void VerifySafeReport()
@@ -48,6 +82,9 @@ internal static class SettingsDiagnosticsQa
             "Authorization: Bearer DO_NOT_COPY?access_token=SECRET";
 
         string report = snapshot.BuildReport();
+        Check(snapshot.AutoRefreshIntervalText == "每 10 分钟" &&
+            report.Contains("自动刷新: " + snapshot.AutoRefreshIntervalText),
+            "diagnostic report uses the shared ten-minute refresh interval");
         Check(report.Contains("%USERPROFILE%"),
             "known user path is normalized");
         Check(!report.Contains(profile),
@@ -84,9 +121,11 @@ internal static class SettingsDiagnosticsQa
     private static void VerifyDiagnosticsOverview()
     {
         DiagnosticsSnapshot snapshot = CreateDiagnostics();
-        using (SettingsForm form = new SettingsForm(null, delegate { return snapshot; }))
+        using (SettingsForm form = new SettingsForm(null, delegate { return Task.FromResult(snapshot); }))
         {
-            form.ShowDiagnosticsForTesting();
+            FinishDiagnosticsRefresh(form.ShowDiagnosticsForTestingAsync());
+            Check(form.DiagnosticsOverviewForTesting.Contains(snapshot.AutoRefreshIntervalText + "自动刷新"),
+                "the live settings subtitle follows the actual refresh interval");
             Check(!form.DiagnosticsDetailsExpandedForTesting &&
                 form.DiagnosticsOverviewForTesting.Contains("实时用量已同步") &&
                 form.DiagnosticsOverviewForTesting.Contains("完整覆盖"),
@@ -95,7 +134,7 @@ internal static class SettingsDiagnosticsQa
             snapshot.HasCompletePriceCoverage = false;
             snapshot.PriceCoveragePercent = 82;
             snapshot.UnpricedModelCount = 2;
-            form.RefreshDiagnostics();
+            FinishDiagnosticsRefresh(form.RefreshDiagnosticsAsync());
             Check(form.DiagnosticsOverviewForTesting.Contains("缓存数据") &&
                 form.DiagnosticsOverviewForTesting.Contains("已覆盖 82%") &&
                 form.DiagnosticsOverviewForTesting.Contains("2 个模型待补价"),
@@ -112,7 +151,7 @@ internal static class SettingsDiagnosticsQa
             snapshot.LastRefreshError = "UP-CX-004 Codex 登录状态不可用";
             snapshot.HasLocalUsage = false;
             snapshot.CodexCandidateCount = 0;
-            form.RefreshDiagnostics();
+            FinishDiagnosticsRefresh(form.RefreshDiagnosticsAsync());
             Check(form.DiagnosticsOverviewForTesting.Contains("请先完成 Codex 登录") &&
                 form.DiagnosticsOverviewForTesting.Contains("尚无统计"),
                 "offline diagnostics suggests the next step without claiming pricing failure");
@@ -122,11 +161,82 @@ internal static class SettingsDiagnosticsQa
             throw new InvalidOperationException("DO_NOT_COPY private provider details");
         }))
         {
-            unavailable.ShowDiagnosticsForTesting();
+            FinishDiagnosticsRefresh(unavailable.ShowDiagnosticsForTestingAsync());
             Check(unavailable.DiagnosticsOverviewForTesting.Contains("暂时无法检查") &&
                 !unavailable.DiagnosticsTextForTesting.Contains("DO_NOT_COPY"),
                 "provider failure produces a readable safe state without an error dialog");
         }
+    }
+
+    private static void VerifyAsyncDiagnostics()
+    {
+        TaskCompletionSource<DiagnosticsSnapshot>[] probes =
+        {
+            new TaskCompletionSource<DiagnosticsSnapshot>(),
+            new TaskCompletionSource<DiagnosticsSnapshot>(),
+            new TaskCompletionSource<DiagnosticsSnapshot>()
+        };
+        CancellationToken[] cancellations = new CancellationToken[probes.Length];
+        int uiThread = Thread.CurrentThread.ManagedThreadId;
+        bool providerRunsOnUi = true;
+        int requested = 0;
+        using (SettingsForm form = new SettingsForm(null, delegate(CancellationToken cancellation)
+        {
+            providerRunsOnUi &= Thread.CurrentThread.ManagedThreadId == uiThread;
+            cancellations[requested] = cancellation;
+            return probes[requested++].Task;
+        }))
+        {
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(-10000, -10000);
+            form.Opacity = 0d;
+            form.Show();
+
+            Task first = form.ShowDiagnosticsForTestingAsync();
+            Check(requested == 1 && providerRunsOnUi && form.DiagnosticsPageVisibleForTesting && !first.IsCompleted &&
+                form.DiagnosticsLoadingForTesting && !form.CopyDiagnosticsEnabledForTesting,
+                "the diagnostics page is visible before its probe finishes and captures state on the UI thread");
+            form.ShowGeneralSettings();
+            Check(cancellations[0].IsCancellationRequested,
+                "leaving diagnostics cancels the pending probe");
+
+            Task second = form.ShowDiagnosticsForTestingAsync();
+            DiagnosticsSnapshot newest = CreateDiagnostics();
+            newest.AppVersion = "v9.0.2";
+            Task.Run(delegate { probes[1].SetResult(newest); });
+            FinishDiagnosticsRefresh(second);
+            Check(form.DiagnosticsTextForTesting.Contains("v9.0.2") && !form.DiagnosticsLoadingForTesting &&
+                form.CopyDiagnosticsEnabledForTesting,
+                "the current probe fills the report without reopening the page");
+
+            DiagnosticsSnapshot older = CreateDiagnostics();
+            older.AppVersion = "v9.0.1";
+            probes[0].SetResult(older);
+            FinishDiagnosticsRefresh(first);
+            Check(form.DiagnosticsTextForTesting.Contains("v9.0.2") &&
+                !form.DiagnosticsTextForTesting.Contains("v9.0.1"),
+                "a late canceled probe cannot replace the current diagnostic report");
+
+            Task closing = form.RefreshDiagnosticsAsync();
+            form.Dispose();
+            Check(cancellations[2].IsCancellationRequested,
+                "disposing settings cancels a running diagnostic probe");
+            probes[2].SetResult(older);
+            FinishDiagnosticsRefresh(closing);
+        }
+    }
+
+    private static void FinishDiagnosticsRefresh(Task task)
+    {
+        Stopwatch elapsed = Stopwatch.StartNew();
+        while (!task.IsCompleted && elapsed.ElapsedMilliseconds < 3000)
+        {
+            Application.DoEvents();
+            Thread.Sleep(5);
+        }
+        if (!task.IsCompleted)
+            throw new TimeoutException("Diagnostic refresh did not complete.");
+        if (!task.IsCanceled) task.GetAwaiter().GetResult();
     }
 
     private static void VerifySwitchRepaint()
@@ -243,7 +353,7 @@ internal static class SettingsDiagnosticsQa
 
     private static void VerifySettingsSelection()
     {
-        using (SettingsForm defaults = new SettingsForm(null, CreateDiagnostics))
+        using (SettingsForm defaults = new SettingsForm(null, CreateDiagnosticsAsync))
         {
             Check(defaults.Selection.PetUsageDisplayMode == PetUsageDisplayMode.Remaining,
                 "settings defaults to remaining percentages");
@@ -259,7 +369,7 @@ internal static class SettingsDiagnosticsQa
             StartupEnabled = true
         };
         using (SettingsForm form = new SettingsForm(initial,
-            CreateDiagnostics))
+            CreateDiagnosticsAsync))
         {
             int settingsChanges = 0;
             form.SettingsChanged += delegate { settingsChanges++; };
@@ -338,7 +448,7 @@ internal static class SettingsDiagnosticsQa
         }
 
         initial.PetAppearance = PetAppearance.ChatGptGirl;
-        using (SettingsForm form = new SettingsForm(initial, CreateDiagnostics))
+        using (SettingsForm form = new SettingsForm(initial, CreateDiagnosticsAsync))
         {
             Check(form.Selection.PetAppearance == PetAppearance.ChatGptGirl,
                 "settings opens with the ChatGPT girl selected");
@@ -357,7 +467,7 @@ internal static class SettingsDiagnosticsQa
         })
         {
             initial.PetAppearance = appearance;
-            using (SettingsForm form = new SettingsForm(initial, CreateDiagnostics))
+            using (SettingsForm form = new SettingsForm(initial, CreateDiagnosticsAsync))
             {
                 Check(form.Selection.PetAppearance == appearance,
                     "settings retains the new appearance: " + appearance);
@@ -424,6 +534,11 @@ internal static class SettingsDiagnosticsQa
             {
             }
         }
+    }
+
+    private static Task<DiagnosticsSnapshot> CreateDiagnosticsAsync(CancellationToken cancellation)
+    {
+        return Task.FromResult(CreateDiagnostics());
     }
 
     private static DiagnosticsSnapshot CreateDiagnostics()

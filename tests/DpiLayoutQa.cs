@@ -2098,15 +2098,27 @@ internal static class DpiLayoutQa
             AssertEqual(designSize, form.ClientSize,
                 "about form returns exactly to 100 percent");
 
-            LinkLabel hash = FindControl<LinkLabel>(form, "复制 SHA-256");
-            LinkLabel openUsage = FindControl<LinkLabel>(form, "OpenUsage");
-            LinkLabel clawd = FindControl<LinkLabel>(form, "Clawd 动画 · Clawd Tank");
-            AssertEqual(true, hash != null && openUsage != null && clawd != null,
-                "about form retains its checksum and credit links");
-
+            AssertEqual((string)null, form.ExecutableSha256,
+                "constructing the about form does not read the executable");
             form.StartPosition = FormStartPosition.Manual;
             form.Location = new Point(-10000, -10000);
             form.Opacity = 0d;
+            form.Show();
+            var checksumWait = System.Diagnostics.Stopwatch.StartNew();
+            while (form.ExecutableSha256 == null && checksumWait.ElapsedMilliseconds < 3000)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(5);
+            }
+            AssertEqual(ExecutableIntegrity.ComputeSha256(Application.ExecutablePath), form.ExecutableSha256,
+                "the about window shows the actual executable checksum after the asynchronous read");
+            LinkLabel hash = FindControl<LinkLabel>(form, "复制 SHA-256");
+            LinkLabel openUsage = FindControl<LinkLabel>(form, "OpenUsage");
+            LinkLabel clawd = FindControl<LinkLabel>(form, "Clawd 动画 · Clawd Tank");
+            AssertEqual(true, hash != null && hash.Enabled && openUsage != null && clawd != null,
+                "about form enables its checksum link after loading and retains the credit links");
+            form.Hide();
+
             UsageThemeMode original = UiTheme.Mode;
             try
             {
@@ -2129,6 +2141,34 @@ internal static class DpiLayoutQa
             }
             finally { UiTheme.SetMode(original); }
         }
+
+        var delayedHash = new System.Threading.Tasks.TaskCompletionSource<string>();
+        System.Threading.CancellationToken cancellation = System.Threading.CancellationToken.None;
+        using (AboutForm form = new AboutForm(delegate(string path, System.Threading.CancellationToken token)
+        {
+            cancellation = token;
+            return delayedHash.Task;
+        }))
+        {
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(-10000, -10000);
+            form.Opacity = 0d;
+            form.Show();
+            var loading = form.LoadSha256ForTestingAsync();
+            AssertEqual(true, form.Visible && !loading.IsCompleted && !form.HashCopyEnabledForTesting,
+                "the about window is visible before its checksum can be copied");
+            form.Dispose();
+            delayedHash.SetResult(new string('A', 64));
+            var closedWait = System.Diagnostics.Stopwatch.StartNew();
+            while (!loading.IsCompleted && closedWait.ElapsedMilliseconds < 3000)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(5);
+            }
+            AssertEqual(true, cancellation.IsCancellationRequested && loading.Status ==
+                System.Threading.Tasks.TaskStatus.RanToCompletion && form.ExecutableSha256 == null,
+                "closing the about window cancels the read and discards its late checksum");
+        }
     }
 
     private static void VerifySettingsForm()
@@ -2144,7 +2184,7 @@ internal static class DpiLayoutQa
         };
         using (SettingsForm form = new SettingsForm(initial, delegate
         {
-            return new DiagnosticsSnapshot
+            return System.Threading.Tasks.Task.FromResult(new DiagnosticsSnapshot
             {
                 GeneratedAtUtc = DateTime.UtcNow,
                 AppVersion = "v2.0.0",
@@ -2159,7 +2199,7 @@ internal static class DpiLayoutQa
                 CodexStatus = "未找到本地组件",
                 UsageStatus = "尚未读取",
                 PriceCoverage = "尚无本地统计"
-            };
+            });
         }))
         {
             AssertEqual(false, form.TopMost,

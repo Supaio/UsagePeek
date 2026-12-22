@@ -2,6 +2,8 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace UsagePeek
@@ -54,13 +56,31 @@ namespace UsagePeek
         private readonly Label pageHeaderTitle;
         private readonly Label autoSaveStatusLabel;
         private readonly Button testConnectionButton;
-        private readonly Func<DiagnosticsSnapshot> diagnosticsProvider;
+        private readonly Button refreshDiagnosticsButton;
+        private readonly Button copyButton;
+        private readonly Func<CancellationToken, Task<DiagnosticsSnapshot>> diagnosticsProvider;
         private bool diagnosticsPageSelected;
+        private bool pageInitialized;
         private bool suppressSettingsChanged;
         private bool displayPrepared;
+        private bool paintWarmed;
+        private int warmedPaintDpi;
+        private bool warmedPaintDark;
         private bool diagnosticsDetailsExpanded;
         private bool systemRoundedCorners;
+        private Size lastRoundedSize;
+        private bool lastRoundedSystem;
         private DiagnosticsSnapshot lastDiagnosticsSnapshot;
+        private string lastDiagnosticsReport;
+        private CancellationTokenSource diagnosticsCts;
+        private int diagnosticsRequestVersion;
+        private bool diagnosticsLoading;
+        private bool diagnosticsLastFailed;
+        private bool diagnosticsInterrupted;
+        private bool connectionTestBusy;
+#if USAGEPEEK_QA
+        private Task activeDiagnosticsTask;
+#endif
 
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
@@ -82,7 +102,7 @@ namespace UsagePeek
 
         public SettingsForm(
             SettingsSelection initial,
-            Func<DiagnosticsSnapshot> reportProvider)
+            Func<CancellationToken, Task<DiagnosticsSnapshot>> reportProvider)
         {
             SettingsSelection safe = initial ?? new SettingsSelection
             {
@@ -110,6 +130,7 @@ namespace UsagePeek
             AutoScroll = true;
             UseGlassBackdrop = false;
             DisablePopoverEntrance = true;
+            AtomicFirstPaint = true;
 
             SurfacePanel sidebarSurface = new SurfacePanel();
             sidebarSurface.ShowTopRule = false;
@@ -317,6 +338,7 @@ namespace UsagePeek
             diagnosticsText.BackColor = UiColors.Surface;
             diagnosticsText.ForeColor = UiColors.Secondary;
             diagnosticsText.Font = new Font("Consolas", 8.4f, FontStyle.Regular);
+            diagnosticsText.Text = "打开诊断后读取本机状态。";
             diagnosticsReportCard = CreateCard(new Point(0, 126), new Size(374, 174), true);
             diagnosticsReportCard.Controls.Add(diagnosticsText);
             diagnosticsReportCard.Visible = false;
@@ -350,13 +372,14 @@ namespace UsagePeek
                 EventHandler handler = ConnectionTestRequested;
                 if (handler != null) handler(this, EventArgs.Empty);
             };
-            Button refreshDiagnosticsButton = CreateActionButton("重新检测", false);
+            refreshDiagnosticsButton = CreateActionButton("重新检测", false);
             refreshDiagnosticsButton.Location = new Point(126, 348);
             refreshDiagnosticsButton.Size = new Size(118, 34);
-            refreshDiagnosticsButton.Click += delegate { RefreshDiagnostics(); };
-            Button copyButton = CreateActionButton("复制报告", false);
+            refreshDiagnosticsButton.Click += delegate { RefreshDiagnosticsAsync(); };
+            copyButton = CreateActionButton("复制报告", false);
             copyButton.Location = new Point(252, 348);
             copyButton.Size = new Size(122, 34);
+            copyButton.Enabled = false;
             copyButton.Click += delegate { CopyDiagnostics(); };
             diagnosticsPage.Controls.Add(testConnectionButton);
             diagnosticsPage.Controls.Add(refreshDiagnosticsButton);
@@ -489,7 +512,32 @@ namespace UsagePeek
 
         internal void ShowDiagnosticsForTesting()
         {
-            ShowPage(true);
+            ShowPageCore(true);
+        }
+
+        internal Task ShowDiagnosticsForTestingAsync()
+        {
+            return ShowPageCore(true);
+        }
+
+        internal bool CopyDiagnosticsEnabledForTesting
+        {
+            get { return copyButton.Enabled; }
+        }
+
+        internal bool DiagnosticsLoadingForTesting
+        {
+            get { return diagnosticsLoading; }
+        }
+
+        internal string DiagnosticsStatusForTesting
+        {
+            get { return diagnosticsStatusLabel.Text; }
+        }
+
+        internal Task CurrentDiagnosticsTaskForTesting
+        {
+            get { return activeDiagnosticsTask ?? Task.FromResult(0); }
         }
 
         internal void SelectDisplayModeForTesting(UsageDisplayMode mode)
@@ -553,55 +601,300 @@ namespace UsagePeek
 
         public void PrepareForDisplay()
         {
-            if (displayPrepared && AreControlsReady()) return;
-            CreateChildHandles(this);
-            PerformLayout();
-            displayPrepared = true;
+            PrepareForDisplayOnScreen(null, true);
         }
 
-        public void RefreshDiagnostics()
+        internal void PrepareForDisplayOnScreen(Screen screen, bool warmPaint = true)
         {
-            diagnosticsStatusLabel.Text = "正在检测…";
-            diagnosticsStatusLabel.ForeColor = UiColors.Warning;
+            if (IsDisposed || Disposing || Visible) return;
+            if (screen != null)
+            {
+                PrepareForScreen(screen);
+            }
+            if (!displayPrepared || !AreControlsReady())
+            {
+                CreateChildHandles(this);
+                displayPrepared = true;
+            }
+            PrepareVisualState();
+            if (warmPaint)
+            {
+                WarmPaintPipeline();
+            }
+        }
+
+        private void PrepareVisualState()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated) return;
+            UiTheme.ApplyTitleBar(this);
+            SyncThemeColors();
+            if (scaleInput != null) scaleInput.PerformLayout();
+            UpdateRoundedRegion(false);
+            PerformLayout();
+        }
+
+        private void WarmPaintPipeline()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated || Width < 2 || Height < 2) return;
+            if (paintWarmed && warmedPaintDpi == CurrentDpi && warmedPaintDark == UiTheme.IsDark) return;
             try
             {
-                DiagnosticsSnapshot snapshot = diagnosticsProvider == null ? null : diagnosticsProvider();
-                diagnosticsText.Text = snapshot == null
-                    ? "暂时无法生成诊断信息。"
-                    : snapshot.BuildReport();
-                lastDiagnosticsSnapshot = snapshot;
-                diagnosticsStatusLabel.Text = snapshot == null
-                    ? "检测不可用"
-                    : "检查于 " + snapshot.GeneratedAtUtc.ToLocalTime().ToString("HH:mm:ss");
-                diagnosticsStatusLabel.ForeColor = snapshot == null ? UiColors.Danger : UiColors.Muted;
-                UpdateDiagnosticsOverview(snapshot);
+                using (Bitmap scratch = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                {
+                    DrawToBitmap(scratch, new Rectangle(0, 0, Width, Height));
+                }
+                paintWarmed = true;
+                warmedPaintDpi = CurrentDpi;
+                warmedPaintDark = UiTheme.IsDark;
             }
-            catch
+            catch { }
+        }
+
+        protected override void OnBeforeAtomicShow()
+        {
+            if (!displayPrepared || !AreControlsReady())
             {
-                diagnosticsText.Text = "诊断生成失败，请稍后重新检测。";
-                diagnosticsStatusLabel.Text = "检测失败";
-                diagnosticsStatusLabel.ForeColor = UiColors.Danger;
-                lastDiagnosticsSnapshot = null;
-                UpdateDiagnosticsOverview(null);
+                CreateChildHandles(this);
+                displayPrepared = true;
             }
+            PrepareVisualState();
+        }
+
+        public Task RefreshDiagnosticsAsync()
+        {
+            return StartDiagnosticsRefreshAsync(false);
+        }
+
+        private Task StartDiagnosticsRefreshAsync(bool loadingAlreadyFlushed)
+        {
+            Task task = RunDiagnosticsRefreshAsync(loadingAlreadyFlushed);
+#if USAGEPEEK_QA
+            activeDiagnosticsTask = task;
+#endif
+            return task;
         }
 
         public void RefreshDiagnosticsIfVisible()
         {
-            if (Visible && diagnosticsPageSelected) RefreshDiagnostics();
+            if (!IsDisposed && !Disposing && Visible && diagnosticsPageSelected)
+            {
+                RefreshDiagnosticsAsync();
+            }
         }
 
         public void SetConnectionTestBusy(bool busy)
         {
+            if (IsDisposed || Disposing) return;
+            connectionTestBusy = busy;
             testConnectionButton.Enabled = !busy;
             testConnectionButton.Text = busy ? "测试中…" : "测试连接";
             if (busy)
             {
-                diagnosticsHeadlineLabel.Text = "正在测试连接";
-                diagnosticsHeadlineLabel.ForeColor = UiColors.Text;
-                diagnosticsSubtitleLabel.Text = "正在读取 Codex 的最新用量。";
+                CancelDiagnosticsRefresh(false);
+                ApplyConnectionTestHeadline();
             }
-            else UpdateDiagnosticsOverview(lastDiagnosticsSnapshot);
+            else
+            {
+                RestoreDiagnosticsAfterConnectionTest();
+            }
+            if (Visible && diagnosticsPageSelected) FlushRepaint();
+        }
+
+        private async Task RunDiagnosticsRefreshAsync(bool loadingAlreadyFlushed)
+        {
+            if (IsDisposed || Disposing) return;
+            diagnosticsInterrupted = false;
+            CancelDiagnosticsRefresh(false);
+            int requestVersion = ++diagnosticsRequestVersion;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            diagnosticsCts = cts;
+            CancellationToken token = cts.Token;
+            diagnosticsLoading = true;
+            if (!loadingAlreadyFlushed)
+            {
+                ApplyDiagnosticsLoadingState();
+                if (Visible && diagnosticsPageSelected) FlushRepaint();
+            }
+
+            try
+            {
+                Task<DiagnosticsSnapshot> task = diagnosticsProvider == null
+                    ? Task.FromResult<DiagnosticsSnapshot>(null)
+                    : diagnosticsProvider(token);
+                DiagnosticsSnapshot snapshot = task == null ? null : await task;
+                if (IsDisposed || Disposing || requestVersion != diagnosticsRequestVersion || token.IsCancellationRequested)
+                {
+                    return;
+                }
+                string report = snapshot == null ? null : snapshot.BuildReport();
+                diagnosticsLoading = false;
+                ApplyDiagnosticsResult(snapshot, report);
+                if (Visible && diagnosticsPageSelected) FlushRepaint();
+            }
+            catch (OperationCanceledException)
+            {
+                if (IsDisposed || Disposing || requestVersion != diagnosticsRequestVersion || token.IsCancellationRequested)
+                {
+                    return;
+                }
+                diagnosticsLoading = false;
+                ApplyDiagnosticsFailure();
+                if (Visible && diagnosticsPageSelected) FlushRepaint();
+            }
+            catch
+            {
+                if (IsDisposed || Disposing || requestVersion != diagnosticsRequestVersion || token.IsCancellationRequested)
+                {
+                    return;
+                }
+                diagnosticsLoading = false;
+                ApplyDiagnosticsFailure();
+                if (Visible && diagnosticsPageSelected) FlushRepaint();
+            }
+            finally
+            {
+                if (ReferenceEquals(diagnosticsCts, cts))
+                {
+                    diagnosticsCts = null;
+                }
+                try { cts.Dispose(); }
+                catch { }
+            }
+        }
+
+        private void CancelDiagnosticsRefresh(bool markInterrupted)
+        {
+            if (markInterrupted && diagnosticsLoading && diagnosticsPageSelected)
+            {
+                diagnosticsInterrupted = true;
+            }
+            diagnosticsRequestVersion++;
+            diagnosticsLoading = false;
+            CancellationTokenSource cts = diagnosticsCts;
+            diagnosticsCts = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); }
+                catch { }
+            }
+        }
+
+        private void ApplyDiagnosticsLoadingState()
+        {
+            diagnosticsStatusLabel.Text = "正在检测…";
+            diagnosticsStatusLabel.ForeColor = UiColors.Warning;
+            if (lastDiagnosticsSnapshot != null && !string.IsNullOrWhiteSpace(lastDiagnosticsReport))
+            {
+                copyButton.Enabled = true;
+                if (connectionTestBusy) ApplyConnectionTestHeadline();
+                return;
+            }
+            copyButton.Enabled = false;
+            diagnosticsText.Text = "正在生成诊断报告…";
+            ApplyDiagnosticsLoadingOverview();
+            if (connectionTestBusy) ApplyConnectionTestHeadline();
+        }
+
+        private void ApplyDiagnosticsLoadingOverview()
+        {
+            diagnosticsStatusCard.AccentStripeColor = UiColors.Accent;
+            diagnosticsStatusCard.Invalidate();
+            diagnosticsHeadlineLabel.Text = "正在检查运行状态";
+            diagnosticsHeadlineLabel.ForeColor = UiColors.Text;
+            diagnosticsSubtitleLabel.Text = "正在读取本机组件、校验值与显示环境…";
+            connectionValueLabel.Text = priceValueLabel.Text = displayValueLabel.Text = "检测中…";
+            connectionValueLabel.ForeColor = priceValueLabel.ForeColor = UiColors.Muted;
+            displayValueLabel.ForeColor = UiColors.Muted;
+            connectionDetailLabel.Text = "正在检查本地 Codex 组件和连接状态…";
+            priceDetailLabel.Text = "正在读取价格覆盖与本机统计…";
+            displayDetailLabel.Text = "正在读取屏幕与缩放信息…";
+        }
+
+        private void ApplyDiagnosticsIdleOverview()
+        {
+            diagnosticsStatusCard.AccentStripeColor = UiColors.Accent;
+            diagnosticsStatusCard.Invalidate();
+            diagnosticsHeadlineLabel.Text = "准备检查运行状态";
+            diagnosticsHeadlineLabel.ForeColor = UiColors.Text;
+            diagnosticsSubtitleLabel.Text = "打开诊断后读取本机状态。";
+            diagnosticsStatusLabel.Text = "等待检测";
+            diagnosticsStatusLabel.ForeColor = UiColors.Muted;
+            connectionValueLabel.Text = priceValueLabel.Text = displayValueLabel.Text = "等待检测";
+            connectionValueLabel.ForeColor = priceValueLabel.ForeColor = UiColors.Muted;
+            displayValueLabel.ForeColor = UiColors.Muted;
+            connectionDetailLabel.Text = "读取后显示检查结果。";
+            priceDetailLabel.Text = "读取后显示检查结果。";
+            displayDetailLabel.Text = "读取后显示检查结果。";
+        }
+
+        private void ApplyConnectionTestHeadline()
+        {
+            diagnosticsStatusCard.AccentStripeColor = UiColors.Accent;
+            diagnosticsStatusCard.Invalidate();
+            diagnosticsHeadlineLabel.Text = "正在测试连接";
+            diagnosticsHeadlineLabel.ForeColor = UiColors.Text;
+            diagnosticsSubtitleLabel.Text = "正在读取 Codex 的最新用量。";
+        }
+
+        private void RestoreDiagnosticsAfterConnectionTest()
+        {
+            if (diagnosticsLoading)
+            {
+                if (lastDiagnosticsSnapshot != null && !string.IsNullOrWhiteSpace(lastDiagnosticsReport))
+                {
+                    UpdateDiagnosticsOverview(lastDiagnosticsSnapshot);
+                }
+                else
+                {
+                    ApplyDiagnosticsLoadingOverview();
+                }
+                diagnosticsStatusLabel.Text = "正在检测…";
+                diagnosticsStatusLabel.ForeColor = UiColors.Warning;
+                return;
+            }
+            if (lastDiagnosticsSnapshot != null)
+            {
+                UpdateDiagnosticsOverview(lastDiagnosticsSnapshot);
+                diagnosticsStatusLabel.Text = "检查于 " +
+                    lastDiagnosticsSnapshot.GeneratedAtUtc.ToLocalTime().ToString("HH:mm:ss");
+                diagnosticsStatusLabel.ForeColor = UiColors.Muted;
+                return;
+            }
+            if (diagnosticsLastFailed)
+            {
+                UpdateDiagnosticsOverview(null);
+                return;
+            }
+            ApplyDiagnosticsIdleOverview();
+        }
+
+        private void ApplyDiagnosticsResult(DiagnosticsSnapshot snapshot, string report)
+        {
+            bool validReport = snapshot != null && !string.IsNullOrWhiteSpace(report);
+            lastDiagnosticsSnapshot = snapshot;
+            lastDiagnosticsReport = validReport ? report : null;
+            diagnosticsLastFailed = snapshot == null;
+            diagnosticsText.Text = validReport ? report : "暂时无法生成诊断信息。";
+            copyButton.Enabled = validReport;
+            diagnosticsStatusLabel.Text = snapshot == null
+                ? "检测不可用"
+                : "检查于 " + snapshot.GeneratedAtUtc.ToLocalTime().ToString("HH:mm:ss");
+            diagnosticsStatusLabel.ForeColor = snapshot == null ? UiColors.Danger : UiColors.Muted;
+            UpdateDiagnosticsOverview(snapshot);
+            if (connectionTestBusy) ApplyConnectionTestHeadline();
+        }
+
+        private void ApplyDiagnosticsFailure()
+        {
+            lastDiagnosticsSnapshot = null;
+            lastDiagnosticsReport = null;
+            diagnosticsLastFailed = true;
+            diagnosticsText.Text = "诊断生成失败，请稍后重新检测。";
+            copyButton.Enabled = false;
+            diagnosticsStatusLabel.Text = "检测失败";
+            diagnosticsStatusLabel.ForeColor = UiColors.Danger;
+            UpdateDiagnosticsOverview(null);
+            if (connectionTestBusy) ApplyConnectionTestHeadline();
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -639,12 +932,20 @@ namespace UsagePeek
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (Visible && IsHandleCreated)
+            if (!Visible)
             {
-                UiTheme.ApplyTitleBar(this);
-                SyncThemeColors();
-                UpdateRoundedRegion();
+                CancelDiagnosticsRefresh(true);
+                return;
+            }
+            if (IsHandleCreated && !IsAtomicPresenting)
+            {
+                PrepareVisualState();
                 FlushRepaint();
+            }
+            if (diagnosticsPageSelected && diagnosticsInterrupted && !diagnosticsLoading)
+            {
+                diagnosticsInterrupted = false;
+                RefreshDiagnosticsAsync();
             }
         }
 
@@ -656,18 +957,65 @@ namespace UsagePeek
                 Dismiss();
                 return;
             }
+            CancelDiagnosticsRefresh(false);
             base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                CancelDiagnosticsRefresh(false);
+            }
+            base.Dispose(disposing);
         }
 
         protected override void OnThemeChanged(bool wasDark)
         {
             base.OnThemeChanged(wasDark);
             SyncThemeColors();
-            if (diagnosticsPageSelected && lastDiagnosticsSnapshot != null)
+            if (diagnosticsPageSelected)
+            {
+                RefreshDiagnosticsThemeVisuals();
+            }
+            UpdateRoundedRegion();
+        }
+
+        private void RefreshDiagnosticsThemeVisuals()
+        {
+            if (lastDiagnosticsSnapshot != null)
             {
                 UpdateDiagnosticsOverview(lastDiagnosticsSnapshot);
             }
-            UpdateRoundedRegion();
+            else if (diagnosticsLoading)
+            {
+                ApplyDiagnosticsLoadingOverview();
+            }
+            else if (diagnosticsLastFailed)
+            {
+                UpdateDiagnosticsOverview(null);
+            }
+            else
+            {
+                ApplyDiagnosticsIdleOverview();
+            }
+            if (connectionTestBusy) ApplyConnectionTestHeadline();
+            if (diagnosticsLoading)
+            {
+                diagnosticsStatusLabel.ForeColor = UiColors.Warning;
+            }
+            else if (diagnosticsLastFailed || string.Equals(diagnosticsStatusLabel.Text, "复制失败", StringComparison.Ordinal))
+            {
+                diagnosticsStatusLabel.ForeColor = UiColors.Danger;
+            }
+            else if (string.Equals(diagnosticsStatusLabel.Text, "已复制到剪贴板", StringComparison.Ordinal))
+            {
+                diagnosticsStatusLabel.ForeColor = UiColors.Success;
+            }
+            else
+            {
+                diagnosticsStatusLabel.ForeColor = UiColors.Muted;
+            }
         }
 
         private void SyncThemeColors()
@@ -700,14 +1048,17 @@ namespace UsagePeek
                 diagnosticsDetailsButton.BackColor = UiColors.Background;
                 diagnosticsDetailsButton.ForeColor = UiColors.Accent;
             }
+            if (testConnectionButton != null) StyleActionButton(testConnectionButton, true);
+            if (refreshDiagnosticsButton != null) StyleActionButton(refreshDiagnosticsButton, false);
+            if (copyButton != null) StyleActionButton(copyButton, false);
         }
 
         protected override void OnDpiScaleChanged()
         {
             base.OnDpiScaleChanged();
             if (scaleInput != null) scaleInput.PerformLayout();
-            UpdateRoundedRegion();
-            FlushRepaint();
+            UpdateRoundedRegion(!IsAtomicPresenting);
+            if (!IsAtomicPresenting) FlushRepaint();
         }
 
         private void FlushRepaint()
@@ -718,21 +1069,41 @@ namespace UsagePeek
 
         private void ShowPage(bool diagnostics)
         {
+            ShowPageCore(diagnostics);
+        }
+
+        private Task ShowPageCore(bool diagnostics)
+        {
+            if (!diagnostics)
+            {
+                diagnosticsInterrupted = false;
+                CancelDiagnosticsRefresh(false);
+                if (pageInitialized && !diagnosticsPageSelected)
+                {
+                    return Task.FromResult(0);
+                }
+            }
+            if (!Visible && pageInitialized && diagnosticsPageSelected == diagnostics)
+            {
+                return diagnostics ? RefreshDiagnosticsAsync() : Task.FromResult(0);
+            }
             SuspendLayout();
             try
             {
                 if (diagnostics && !diagnosticsPageSelected) ShowDiagnosticsDetails(false);
                 diagnosticsPageSelected = diagnostics;
+                pageInitialized = true;
                 diagnosticsPage.Visible = diagnostics;
                 settingsPage.Visible = !diagnostics;
                 pageHeaderTitle.Text = diagnostics ? "诊断信息" : "常规设置";
                 autoSaveStatusLabel.Visible = !diagnostics;
                 StyleNavButton(settingsNavButton, !diagnostics);
                 StyleNavButton(diagnosticsNavButton, diagnostics);
-                if (diagnostics) RefreshDiagnostics();
+                if (diagnostics) ApplyDiagnosticsLoadingState();
             }
             finally { ResumeLayout(true); }
             FlushRepaint();
+            return diagnostics ? StartDiagnosticsRefreshAsync(true) : Task.FromResult(0);
         }
 
         private void RaiseSettingsChanged()
@@ -746,11 +1117,14 @@ namespace UsagePeek
 
         private void CopyDiagnostics()
         {
-            if (string.IsNullOrWhiteSpace(diagnosticsText.Text)) RefreshDiagnostics();
+            if (!copyButton.Enabled || string.IsNullOrWhiteSpace(lastDiagnosticsReport))
+            {
+                return;
+            }
 
             try
             {
-                Clipboard.SetText(diagnosticsText.Text);
+                Clipboard.SetText(lastDiagnosticsReport);
                 diagnosticsStatusLabel.Text = "已复制到剪贴板";
                 diagnosticsStatusLabel.ForeColor = UiColors.Success;
             }
@@ -809,7 +1183,7 @@ namespace UsagePeek
                 cached ? "当前使用最近记录" : "连接需要检查";
             diagnosticsHeadlineLabel.ForeColor = live ? UiColors.Text :
                 cached ? UiColors.Warning : UiColors.Danger;
-            diagnosticsSubtitleLabel.Text = live ? "连接已就绪，每 5 分钟自动刷新。" :
+            diagnosticsSubtitleLabel.Text = live ? "连接已就绪，" + snapshot.AutoRefreshIntervalText + "自动刷新。" :
                 cached ? "实时刷新暂时不可用，当前显示缓存数据。" : snapshot.ConnectionGuidance;
 
             connectionValueLabel.Text = live ? "已连接" : cached ? "缓存数据" : "未连接";
@@ -956,16 +1330,23 @@ namespace UsagePeek
         {
             RoundedButton button = new RoundedButton();
             button.Size = new Size(100, 34);
+            StyleActionButton(button, accent);
+            button.Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular);
+            button.Text = text;
+            return button;
+        }
+
+        private static void StyleActionButton(Button button, bool accent)
+        {
+            RoundedButton rounded = button as RoundedButton;
             UiDrawing.StyleButton(button, accent);
             if (!accent)
             {
                 button.BackColor = UiColors.Surface;
                 button.ForeColor = UiColors.Text;
-                button.ShowBorder = true;
+                if (rounded != null) rounded.ShowBorder = true;
             }
-            button.Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular);
-            button.Text = text;
-            return button;
+            button.Invalidate();
         }
 
         private static Label CreateLabel(
@@ -994,21 +1375,29 @@ namespace UsagePeek
 
         private void Dismiss()
         {
+            CancelDiagnosticsRefresh(true);
             Hide();
         }
 
-        private void UpdateRoundedRegion()
+        private void UpdateRoundedRegion(bool invalidate = true)
         {
             if (Width <= 0 || Height <= 0) return;
             if (systemRoundedCorners)
             {
-                Region previousRegion = Region;
-                if (previousRegion != null)
+                bool hadRegion = Region != null;
+                if (hadRegion)
                 {
+                    Region previousRegion = Region;
                     Region = null;
                     previousRegion.Dispose();
                 }
-                Invalidate();
+                lastRoundedSize = Size;
+                lastRoundedSystem = true;
+                if (invalidate && Visible && hadRegion) Invalidate();
+                return;
+            }
+            if (Region != null && !lastRoundedSystem && lastRoundedSize == Size)
+            {
                 return;
             }
             using (GraphicsPath path = UiDrawing.RoundedRectangle(
@@ -1018,7 +1407,9 @@ namespace UsagePeek
                 Region = new Region(path);
                 if (previous != null) previous.Dispose();
             }
-            Invalidate();
+            lastRoundedSize = Size;
+            lastRoundedSystem = false;
+            if (invalidate && Visible) Invalidate();
         }
     }
 }

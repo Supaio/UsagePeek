@@ -40,6 +40,7 @@ if not "%~1"=="" set "OUTPUT=%~1"
   /resource:"assets\clawd\clawd-working-confused.gif",UsagePeek.Assets.Clawd.clawd-working-confused.gif ^
   /resource:"assets\clawd\clawd-working-typing.gif",UsagePeek.Assets.Clawd.clawd-working-typing.gif ^
   /resource:"assets\clawd\LICENSE.txt",UsagePeek.Assets.Clawd.LICENSE.txt ^
+  /resource:"LICENSE",UsagePeek.LICENSE ^
   /resource:"THIRD_PARTY_NOTICES.md",UsagePeek.ThirdPartyNotices.md ^
   /resource:"assets\petpet-hand-v2.png",UsagePeek.Assets.PetpetHandV2.png ^
   /resource:"assets\provider-codex.png",UsagePeek.Assets.ProviderCodex.png ^
@@ -61,7 +62,7 @@ if not "%~1"=="" set "OUTPUT=%~1"
   ExchangeRateService.cs StartupManager.cs ExecutableIntegrity.cs UpdateService.cs ^
   DisplayModeSettings.cs DiagnosticsSnapshot.cs SettingsForm.cs ^
   PetRigAnimation.cs PetGifAnimation.cs AnimationFrameClock.cs LayeredPetSurface.cs ^
-  PetForm.cs PetSizeDialog.cs TaskbarCreatedListener.cs ^
+  PetForm.cs TaskbarCreatedListener.cs ^
   ResetCreditNotificationTracker.cs QuotaHistory.cs ^
   DpiAwareForm.cs UiTheme.cs UiControls.cs GlassControls.cs SelectionControls.cs UsageCardControl.cs UsageDetailsControl.cs ^
   MainForm.cs UsageActivityControl.cs ModelUsageForm.cs UsageHistoryForm.cs UsageBreakdownForm.cs AboutForm.cs IconFactory.cs TrayApplicationContext.cs

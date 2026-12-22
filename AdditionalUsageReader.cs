@@ -275,14 +275,14 @@ namespace UsagePeek
                         stream.Position = stream.Length - tailBytes - 1;
                         partialLine = stream.ReadByte() != '\n';
                     }
-                    using (StreamReader reader = new StreamReader(stream))
+                    using (UsageLogReader reader = new UsageLogReader(stream, MaximumLogLineLength))
                     {
-                        if (partialLine) reader.ReadLine();
+                        if (partialLine) reader.ReadPart(true);
                         string line;
                         while ((line = reader.ReadLine()) != null)
                         {
                             cancellation.ThrowIfCancellationRequested();
-                            if (line.Length > MaximumLogLineLength) { totals.Partial = true; continue; }
+                            if (reader.HasContinuation) { totals.Partial = true; continue; }
                             if (line.IndexOf("\"assistant\"", StringComparison.Ordinal) < 0 ||
                                 line.IndexOf("\"usage\"", StringComparison.Ordinal) < 0) continue;
                             ReadClaudeUsage(ParseObject(json, line), logId, parentSession, events, sessionParents, totals);

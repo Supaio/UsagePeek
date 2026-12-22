@@ -14,7 +14,7 @@ $outputDirectory = Join-Path $root 'bin'
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 $output = Join-Path $outputDirectory 'LocalUsageQa.exe'
 
-& $compiler /nologo /utf8output /target:exe /optimize+ `
+& $compiler /nologo /utf8output /target:exe /optimize+ /define:USAGEPEEK_QA `
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Web.Extensions.dll `
@@ -22,6 +22,9 @@ $output = Join-Path $outputDirectory 'LocalUsageQa.exe'
     (Join-Path $root 'UsageModels.cs') `
     (Join-Path $root 'UsageCache.cs') `
     (Join-Path $root 'CodexResponseParser.cs') `
+    (Join-Path $root 'IUsageProvider.cs') `
+    (Join-Path $root 'CodexUsageProvider.cs') `
+    (Join-Path $root 'CodexExecutableLocator.cs') `
     (Join-Path $root 'LocalUsageScanner.cs') `
     (Join-Path $root 'OpenAiModelPrices.cs') `
     (Join-Path $root 'AntigravityModelPrices.cs') `

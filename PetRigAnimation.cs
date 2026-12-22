@@ -7,16 +7,32 @@ using System.Runtime.InteropServices;
 
 namespace UsagePeek
 {
+    internal struct PetMotionDynamics
+    {
+        internal float WalkAnticipation;
+        internal float WalkStop;
+        internal float InertiaX;
+        internal float InertiaY;
+        internal float TurnImpulse;
+        internal float NervousBlend;
+        internal float HappyBlend;
+        internal float HappyProgress;
+        internal bool UseExternalBlends;
+    }
+
     // A single texture is skinned to local joints. Every requested time is
     // evaluated continuously; there are no pose indices or image transitions.
     internal sealed class PetRigAnimation : IDisposable
     {
+        private readonly PetAppearance appearance;
+        private readonly float forwardSign;
         private readonly int MeshColumns;
         private readonly int MeshRows;
         private readonly bool separateBoots;
         private readonly bool isMilkFrog;
         private const float Padding = 0.055f;
         private const float ModelScale = 1f - Padding * 2f;
+        private const float PettingStrokeCount = 3f;
         private readonly Bitmap source;
         private readonly Rectangle sourceBounds;
         private readonly Bone[] bones;
@@ -57,6 +73,9 @@ namespace UsagePeek
                 throw new ArgumentOutOfRangeException("sourceBounds");
             this.source = source;
             this.sourceBounds = sourceBounds;
+            this.appearance = appearance;
+            // ClaudeGirl's original artwork faces left (-X); other characters face right/front (+X).
+            forwardSign = appearance == PetAppearance.ClaudeGirl ? -1f : 1f;
             // The two narrow boots need separate influence regions. Other
             // characters retain their existing mesh and rendering cost.
             separateBoots = appearance == PetAppearance.ClaudeGirl;
@@ -132,68 +151,505 @@ namespace UsagePeek
                 }
         }
 
+        internal static float EvaluatePettingContact(float progress)
+        {
+            float clamped = Math.Max(0f, Math.Min(1f, progress));
+            if (clamped >= 1f) return 0f;
+            float repeated = clamped * PettingStrokeCount;
+            float strokeProgress = repeated - (float)Math.Floor(repeated);
+            if (strokeProgress <= 0.40f) return SmoothStep(strokeProgress / 0.40f);
+            if (strokeProgress <= 0.58f) return 1f;
+            return 1f - SmoothStep((strokeProgress - 0.58f) / 0.42f);
+        }
+
+        internal static void EvaluatePettingEnvelope(float progress, out float press, out float rebound)
+        {
+            float clamped = Math.Max(0f, Math.Min(1f, progress));
+            if (clamped >= 1f)
+            {
+                press = 0f;
+                rebound = 0f;
+                return;
+            }
+            float repeated = clamped * PettingStrokeCount;
+            float strokeProgress = repeated - (float)Math.Floor(repeated);
+            float endFade = clamped > 0.92f ? 1f - SmoothStep((clamped - 0.92f) / 0.08f) : 1f;
+            if (strokeProgress <= 0.40f)
+            {
+                press = SmoothStep(strokeProgress / 0.40f) * endFade;
+                rebound = 0f;
+            }
+            else if (strokeProgress <= 0.58f)
+            {
+                press = endFade;
+                rebound = 0f;
+            }
+            else if (strokeProgress <= 0.82f)
+            {
+                float t = SmoothStep((strokeProgress - 0.58f) / 0.24f);
+                press = (1f - t) * endFade;
+                rebound = t * endFade;
+            }
+            else
+            {
+                float t = SmoothStep((strokeProgress - 0.82f) / 0.18f);
+                press = 0f;
+                rebound = (1f - t) * endFade;
+            }
+        }
+
         internal Bitmap Render(int width, int height, double timeSeconds,
             float walkingAmount, PetMood mood, float pettingProgress, float workingAmount = 0f)
+        {
+            return RenderWithDynamics(width, height, timeSeconds, walkingAmount, mood,
+                pettingProgress, workingAmount, default(PetMotionDynamics));
+        }
+
+        internal Bitmap RenderWithDynamics(int width, int height, double timeSeconds,
+            float walkingAmount, PetMood mood, float pettingProgress, float workingAmount,
+            PetMotionDynamics dynamics)
         {
             if (width <= 0 || height <= 0)
                 throw new ArgumentOutOfRangeException("width");
             if (rendered == null || this.width != width || this.height != height)
                 PrepareSurface(width, height);
             walkingAmount = Math.Max(0f, Math.Min(1f, walkingAmount));
+            workingAmount = Math.Max(0f, Math.Min(1f, workingAmount));
             double time = Math.Max(0d, timeSeconds);
             double cycle = time * walkingFrequency * Math.PI * 2d;
-            double breath = time * (mood == PetMood.Nervous ? 3.2d : 1.65d);
+            float nervousBlend = dynamics.UseExternalBlends
+                ? Math.Max(0f, Math.Min(1f, dynamics.NervousBlend))
+                : (mood == PetMood.Nervous ? 1f : 0f);
+            float happyBlend = dynamics.UseExternalBlends
+                ? Math.Max(0f, Math.Min(1f, dynamics.HappyBlend))
+                : (mood == PetMood.Happy ? 1f : 0f);
+            float walkAnticipation = Math.Max(0f, Math.Min(1f, dynamics.WalkAnticipation));
+            float walkStop = Math.Max(0f, Math.Min(1f, dynamics.WalkStop));
+            float inertiaX = Math.Max(-1.5f, Math.Min(1.5f, dynamics.InertiaX));
+            float inertiaY = Math.Max(-1.5f, Math.Min(1.5f, dynamics.InertiaY));
+            float turnImpulse = Math.Max(-1.5f, Math.Min(1.5f, dynamics.TurnImpulse));
+            float petPress = 0f, petRebound = 0f;
+            if (pettingProgress >= 0f)
+                EvaluatePettingEnvelope(pettingProgress, out petPress, out petRebound);
+
+            double breath = time * (1.65d + nervousBlend * 1.55d);
             double workPhase = time * workingFrequency;
             double blinkPhase = time % 4.4d;
             blink = blinkPhase >= 3.83d && blinkPhase < 4.07d
                 ? (float)Math.Pow(Math.Sin((blinkPhase - 3.83d) / 0.24d * Math.PI), 2d)
                 : 0f;
             if (pettingProgress >= 0f)
-                blink = Math.Max(blink, (float)Math.Sin(Math.Min(1f, pettingProgress) * Math.PI) * 0.92f);
+            {
+                float petEyeCurve = (float)Math.Sin(Math.Min(1f, pettingProgress) * Math.PI);
+                blink = Math.Max(blink, Math.Min(0.96f, petEyeCurve * (0.86f + petPress * 0.10f)));
+            }
 #if USAGEPEEK_QA
             if (EyelidClosureForTesting.HasValue)
                 blink = Math.Max(0f, Math.Min(1f, EyelidClosureForTesting.Value));
 #endif
 
+            float happyFade = happyBlend;
+            if (dynamics.UseExternalBlends && happyBlend > 0f && dynamics.HappyProgress > 0.84f)
+                happyFade *= 1f - SmoothStep((dynamics.HappyProgress - 0.84f) / 0.16f);
+
             for (int joint = 0; joint < bones.Length; joint++)
             {
                 Bone bone = bones[joint];
+                string name = bone.Name;
+                bool isHead = name == "Head";
+                bool isBody = name == "Body";
+                bool isHand = name == "LeftHand" || name == "RightHand";
+                bool isWing = name == "LeftWing" || name == "RightWing";
+                bool isTail = name == "Tail";
+                bool isHair = name == "HairLeft" || name == "HairRight" || name == "Braid";
+                bool isHat = name == "Hat" || name == "Pompom";
+                bool isSkirt = name == "Skirt";
+
                 float idle = (float)Math.Sin(breath + bone.Phase);
                 float stride = (float)Math.Sin(cycle + bone.Phase);
                 float lift = bone.IsFoot
                     ? Math.Max(0f, (float)Math.Cos(cycle + bone.Phase))
                     : (float)Math.Cos(cycle + bone.Phase);
-                // Keep lift velocity continuous when a foot touches down.
+                // Keep lift velocity continuous (C1) when a foot touches down or lifts off.
                 if (bone.IsFoot) lift *= lift;
-                float degrees = bone.IdleAngle * idle +
-                    walkingAmount * bone.WalkAngle * stride;
-                float work = workingAmount > 0f
-                    ? workingAmount * (float)Math.Sin(workPhase + bone.Phase)
-                    : 0f;
-                degrees += bone.WorkAngle * work;
-                if (mood == PetMood.Nervous && bone.Name == "Head")
-                    degrees += (float)Math.Sin(time * 13d) * 0.45f;
-                if (mood == PetMood.Happy)
-                    degrees += (float)Math.Sin(time * 6d + bone.Phase) *
-                        (bone.Name == "Head" ? 1.8f : 0.7f);
+
+                float degrees = bone.IdleAngle * idle;
+                float shiftX = bone.IdleTravelX * idle;
+                float shiftY = bone.IdleTravelY * idle;
+                float scaleX = 1f + bone.BreathX * idle;
+                float scaleY = 1f + bone.BreathY * idle;
+
+                // Character-specific gait choreography with anticipation, effort, and follow-through.
+                if (appearance == PetAppearance.WhaleMaid)
+                {
+                    // Lying belly-scoot: forearms brace & push first, body/head follow, braid & tail lag.
+                    if (isHand)
+                    {
+                        float brace = (float)Math.Sin(cycle + bone.Phase);
+                        float push = (float)Math.Cos(cycle + bone.Phase);
+                        float pressDown = Math.Max(0f, brace);
+                        pressDown *= pressDown;
+                        float recover = Math.Max(0f, -brace);
+                        recover *= recover;
+                        degrees += walkingAmount * (bone.WalkAngle * brace - 1.4f * push);
+                        shiftX += walkingAmount * (bone.WalkTravelX * brace);
+                        shiftY += walkingAmount * (0.0065f * pressDown - bone.WalkLiftY * 0.45f * recover);
+                        // Anticipation: forearms brace down before body scoots; stop: settle softly onto belly.
+                        shiftY += walkAnticipation * 0.0075f + walkStop * 0.0045f;
+                        shiftX += walkAnticipation * 0.005f;
+                        degrees += walkAnticipation * 3.2f - walkStop * 1.4f;
+                    }
+                    else if (isBody)
+                    {
+                        float scootPhase = (float)(cycle - 0.62d);
+                        float surge = (float)Math.Sin(scootPhase);
+                        float prop = Math.Max(0f, (float)Math.Sin(scootPhase + 0.35d));
+                        prop *= prop;
+                        degrees += walkingAmount * (bone.WalkAngle * surge);
+                        shiftX += walkingAmount * (bone.WalkTravelX * surge);
+                        shiftY -= walkingAmount * (bone.WalkLiftY * prop);
+                        // Subtle belly load during anticipation and gentle settle when stopping.
+                        shiftY += walkAnticipation * 0.004f + walkStop * 0.0055f + inertiaY * 0.005f;
+                        scaleY -= walkAnticipation * 0.014f + walkStop * 0.016f;
+                        scaleX += walkAnticipation * 0.010f + walkStop * 0.012f;
+                    }
+                    else if (isHead)
+                    {
+                        float headPhase = (float)(cycle - 0.45d);
+                        float headProp = Math.Max(0f, (float)Math.Sin(headPhase + 0.4d));
+                        headProp *= headProp;
+                        degrees += walkingAmount * (bone.WalkAngle * (float)Math.Sin(headPhase));
+                        shiftX += walkingAmount * (bone.WalkTravelX * (float)Math.Sin(headPhase));
+                        shiftY -= walkingAmount * (bone.WalkLiftY * headProp);
+                        shiftY += -walkAnticipation * 0.0035f + walkStop * 0.0045f + inertiaY * 0.004f;
+                        degrees += walkAnticipation * 1.6f;
+                    }
+                    else if (isTail)
+                    {
+                        // Tail rises ABOVE its pivot: trailing backward (-X) rotates CCW (< 0).
+                        float tailPhase = (float)(cycle - bone.Phase);
+                        degrees += walkingAmount * (bone.WalkAngle * (float)Math.Sin(tailPhase)) +
+                            inertiaX * 8.5f + turnImpulse * 5.0f;
+                        shiftX += walkingAmount * (bone.WalkTravelX * (float)Math.Sin(tailPhase)) +
+                            inertiaX * 0.006f;
+                        shiftY -= walkingAmount * (bone.WalkLiftY * (float)Math.Cos(tailPhase));
+                    }
+                    else
+                    {
+                        // Braid & left hair hang BELOW their pivots: trailing backward (-X) rotates CW (> 0).
+                        float lagPhase = (float)(cycle - bone.Phase);
+                        float dragScale = name == "Braid" ? 6.5f : 4.2f;
+                        degrees += walkingAmount * (bone.WalkAngle * (float)Math.Sin(lagPhase)) -
+                            inertiaX * dragScale - turnImpulse * (dragScale * 0.6f);
+                        shiftX += walkingAmount * (bone.WalkTravelX * (float)Math.Sin(lagPhase)) +
+                            inertiaX * 0.005f;
+                        shiftY -= walkingAmount * (bone.WalkLiftY * (float)Math.Cos(lagPhase));
+                    }
+                }
+                else if (appearance == PetAppearance.PhoebeChibi)
+                {
+                    // Seated scooting kicks: feet kick forward cleanly, body bounces seated, pompom trails with inertia, gentle seated press-down on stop.
+                    float doubleBeat = (float)Math.Cos(cycle * 2d);
+                    if (bone.IsFoot)
+                    {
+                        degrees += walkingAmount * bone.WalkAngle * stride;
+                        shiftX += walkingAmount * bone.WalkTravelX * stride;
+                        shiftY -= walkingAmount * bone.WalkLiftY * lift;
+                        shiftY += walkAnticipation * 0.003f + walkStop * 0.003f;
+                    }
+                    else if (isBody)
+                    {
+                        float scootLift = (float)Math.Sin(cycle);
+                        scootLift *= scootLift;
+                        degrees += walkingAmount * (bone.WalkAngle * stride + 1.0f * (float)Math.Sin(cycle * 2d));
+                        shiftX += walkingAmount * bone.WalkTravelX * stride;
+                        shiftY += walkingAmount * (0.0055f * doubleBeat - bone.WalkLiftY * 0.45f * scootLift);
+                        // Anticipation crouch and soft seated settle press on stop.
+                        float seatSquash = walkAnticipation * 0.65f + walkStop * 1.0f;
+                        shiftY += seatSquash * 0.0085f + inertiaY * 0.006f;
+                        scaleY -= seatSquash * 0.024f;
+                        scaleX += seatSquash * 0.018f;
+                    }
+                    else if (isHead)
+                    {
+                        float headLag = (float)(cycle - 0.35d);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(headLag);
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(headLag);
+                        shiftY += walkingAmount * (0.004f * (float)Math.Cos(cycle * 2d - 0.3d)) +
+                            (walkAnticipation * 0.005f + walkStop * 0.0075f + inertiaY * 0.005f);
+                    }
+                    else if (name == "Hat")
+                    {
+                        // Hat sits ABOVE pivot: backward inertia (-X) rotates CCW (< 0).
+                        float hatLag = (float)(cycle - bone.Phase);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(hatLag) +
+                            inertiaX * 5.2f + turnImpulse * 3.5f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(hatLag) +
+                            inertiaX * 0.004f;
+                        shiftY += walkingAmount * (-bone.WalkLiftY * (float)Math.Cos(hatLag)) +
+                            walkStop * 0.006f + inertiaY * 0.007f;
+                    }
+                    else if (name == "Pompom")
+                    {
+                        // Pompom hangs BELOW & LEFT of pivot: backward lag (-X) rotates CW (> 0).
+                        float pomLag = (float)(cycle - bone.Phase);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(pomLag) -
+                            inertiaX * 11.5f - turnImpulse * 7.5f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(pomLag) +
+                            inertiaX * 0.011f;
+                        shiftY += walkingAmount * (-bone.WalkLiftY * (float)Math.Cos(pomLag)) -
+                            inertiaY * 0.010f + walkStop * 0.005f;
+                    }
+                    else
+                    {
+                        float hairLag = (float)(cycle - bone.Phase);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(hairLag) -
+                            inertiaX * 4.2f - turnImpulse * 3.0f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(hairLag);
+                        shiftY += walkingAmount * (-bone.WalkLiftY * (float)Math.Cos(hairLag)) +
+                            walkStop * 0.004f;
+                    }
+                }
+                else if (appearance == PetAppearance.ChatGptGirl)
+                {
+                    // Light floating dragon girl: wings lead -> body rises & glides -> tail & hair trail sequentially.
+                    if (isWing)
+                    {
+                        // Asymmetric buoyant flap: crisp downstroke, airy upstroke.
+                        float flap = (float)(Math.Sin(cycle) + 0.18d * Math.Sin(cycle * 2d - 0.5d));
+                        float wingSign = name == "LeftWing" ? 1f : -1f;
+                        degrees += walkingAmount * (bone.WalkAngle * flap) +
+                            walkAnticipation * (wingSign * 7.0f) +
+                            walkStop * (wingSign * 3.5f) -
+                            inertiaY * (wingSign * 4.0f);
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(cycle);
+                        shiftY -= walkingAmount * bone.WalkLiftY * (float)Math.Cos(cycle);
+                    }
+                    else if (isBody)
+                    {
+                        // Body rises right after wing downstroke and pitches gently forward into the glide.
+                        float glidePhase = (float)(cycle - 0.65d);
+                        degrees += walkingAmount * (bone.WalkAngle * (float)Math.Sin(glidePhase) + 1.6f) -
+                            walkStop * 1.6f + inertiaX * 1.8f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(glidePhase);
+                        shiftY -= walkingAmount * bone.WalkLiftY * (0.45f + 0.55f * (float)Math.Sin(glidePhase));
+                        shiftY += walkAnticipation * 0.005f + inertiaY * 0.006f;
+                    }
+                    else if (isHead)
+                    {
+                        float headPhase = (float)(cycle - 0.80d);
+                        degrees += walkingAmount * (bone.WalkAngle * (float)Math.Sin(headPhase) + 0.9f) -
+                            walkStop * 1.0f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(headPhase);
+                        shiftY -= walkingAmount * bone.WalkLiftY * (0.4f + 0.6f * (float)Math.Sin(headPhase));
+                        shiftY += walkAnticipation * 0.003f + inertiaY * 0.004f;
+                    }
+                    else if (isTail)
+                    {
+                        // Tail follows behind wing & body undulation like a floating rudder.
+                        float tailPhase = (float)(cycle - 1.45d);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(tailPhase) -
+                            inertiaX * 8.0f - turnImpulse * 5.5f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(tailPhase) +
+                            inertiaX * 0.007f;
+                        shiftY -= walkingAmount * bone.WalkLiftY * (float)Math.Cos(tailPhase) +
+                            inertiaY * 0.006f;
+                    }
+                    else if (isHair)
+                    {
+                        float hairPhase = (float)(cycle - bone.Phase);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(hairPhase) -
+                            inertiaX * 5.0f - turnImpulse * 4.0f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(hairPhase) +
+                            inertiaX * 0.004f;
+                        shiftY -= walkingAmount * bone.WalkLiftY * (float)Math.Cos(hairPhase);
+                    }
+                    else
+                    {
+                        degrees += walkingAmount * bone.WalkAngle * stride;
+                        shiftX += walkingAmount * bone.WalkTravelX * stride;
+                        shiftY -= walkingAmount * bone.WalkLiftY * lift;
+                    }
+                }
+                else if (appearance == PetAppearance.ClaudeGirl)
+                {
+                    // Small alternating footsteps, body weight transfer over planted boot, steady book, trailing skirt & hair.
+                    float weightShift = (float)Math.Cos(cycle);
+                    // Lowest on touchdown (phase 0.25/0.75, cos(2*cycle)=-1), gently rising during foot lift (0.0/0.5)
+                    // so the skirt lifts with the stepping boot and keeps the ankle mesh unfolded even at 105px.
+                    float stepDip = -(float)Math.Cos(cycle * 2d);
+                    if (bone.IsFoot)
+                    {
+                        degrees += walkingAmount * bone.WalkAngle * stride;
+                        shiftX += walkingAmount * bone.WalkTravelX * stride;
+                        shiftY -= walkingAmount * bone.WalkLiftY * lift;
+                    }
+                    else if (isBody)
+                    {
+                        // Transfer center of mass smoothly toward whichever boot is planted, dipping softly on contact.
+                        degrees += walkingAmount * (bone.WalkAngle * weightShift);
+                        shiftX += walkingAmount * (bone.WalkTravelX * weightShift);
+                        shiftY += walkingAmount * (bone.WalkLiftY * stepDip) +
+                            walkAnticipation * 0.003f + walkStop * 0.004f + inertiaY * 0.0035f;
+                        scaleY -= walkStop * 0.010f;
+                        scaleX += walkStop * 0.007f;
+                    }
+                    else if (isHand)
+                    {
+                        // Counter-stabilize the hands holding the sunflower book against body bob & lateral shift.
+                        degrees += walkingAmount * (bone.WalkAngle * weightShift);
+                        shiftX += walkingAmount * (bone.WalkTravelX * weightShift);
+                        shiftY += walkingAmount * (bone.WalkLiftY * stepDip);
+                    }
+                    else if (isHead)
+                    {
+                        float headPhase = (float)(cycle - 0.35d);
+                        degrees += walkingAmount * (bone.WalkAngle * (float)Math.Cos(headPhase));
+                        shiftX += walkingAmount * (bone.WalkTravelX * weightShift);
+                        shiftY += walkingAmount * (bone.WalkLiftY * stepDip) +
+                            walkStop * 0.0025f;
+                    }
+                    else if (isSkirt)
+                    {
+                        // Skirt trails weight transfer & forward acceleration without pinching the ankle boot seam.
+                        float skirtPhase = (float)(cycle - bone.Phase);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(skirtPhase) -
+                            inertiaX * 5.2f - turnImpulse * 4.0f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(skirtPhase) +
+                            inertiaX * 0.0045f;
+                        shiftY += walkingAmount * (bone.WalkLiftY * stepDip);
+                    }
+                    else
+                    {
+                        // Long hair trails behind head/body with smooth inertia on start, turn, and stop.
+                        float hairPhase = (float)(cycle - bone.Phase);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(hairPhase) -
+                            inertiaX * 6.5f - turnImpulse * 5.0f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(hairPhase) +
+                            inertiaX * 0.0045f;
+                        shiftY -= walkingAmount * bone.WalkLiftY * (float)Math.Cos(hairPhase);
+                    }
+                }
+                else
+                {
+                    // MilkFrog: clean forward stepping, gentle body waddle and counter-swinging arms.
+                    // ViewerGlance is strictly confined to ApplyFrogGlance so body silhouette stays fixed during glance.
+                    float stepDip = (float)Math.Cos(cycle * 2d);
+                    if (bone.IsFoot)
+                    {
+                        degrees += walkingAmount * bone.WalkAngle * stride;
+                        shiftX += walkingAmount * bone.WalkTravelX * stride;
+                        shiftY -= walkingAmount * bone.WalkLiftY * lift;
+                    }
+                    else if (isBody)
+                    {
+                        degrees += walkingAmount * bone.WalkAngle * stride +
+                            inertiaX * 2.5f + turnImpulse * 2.0f;
+                        shiftX += walkingAmount * bone.WalkTravelX * stride;
+                        shiftY += walkingAmount * (bone.WalkLiftY * stepDip) +
+                            walkAnticipation * 0.0045f + walkStop * 0.006f + inertiaY * 0.005f;
+                        scaleY -= walkAnticipation * 0.012f + walkStop * 0.018f;
+                        scaleX += walkAnticipation * 0.010f + walkStop * 0.015f;
+                    }
+                    else if (isHand)
+                    {
+                        degrees += walkingAmount * bone.WalkAngle * stride -
+                            inertiaX * 4.0f - turnImpulse * 3.0f;
+                        shiftX += walkingAmount * bone.WalkTravelX * stride;
+                        shiftY -= walkingAmount * bone.WalkLiftY * (float)Math.Cos(cycle + bone.Phase);
+                    }
+                    else
+                    {
+                        // Head follows gentle waddle; sweat point maps through this exact Head bone.
+                        float headPhase = (float)(cycle - 0.35d);
+                        degrees += walkingAmount * bone.WalkAngle * (float)Math.Sin(headPhase) +
+                            inertiaX * 1.8f;
+                        shiftX += walkingAmount * bone.WalkTravelX * (float)Math.Sin(headPhase);
+                        shiftY += walkingAmount * (bone.WalkLiftY * (float)Math.Cos(cycle * 2d - 0.3d)) +
+                            walkAnticipation * 0.003f + walkStop * 0.0045f + inertiaY * 0.004f;
+                    }
+                }
+
+                // Active task / TPS focus motion (blended smoothly).
+                if (workingAmount > 0.001f)
+                {
+                    float work = workingAmount * (float)Math.Sin(workPhase + bone.Phase);
+                    degrees += bone.WorkAngle * work;
+                    float workShiftY = bone.WorkTravelY * work;
+                    if (appearance == PetAppearance.ClaudeGirl && isHand)
+                    {
+                        // Keep the book calm even while studying attentively.
+                        workShiftY *= 0.45f;
+                    }
+                    shiftY += workShiftY;
+                    if (isHead)
+                    {
+                        // Subtle attentive focus pitch toward forward work area.
+                        degrees += workingAmount * forwardSign * 1.1f;
+                    }
+                }
+
+                // Smooth nervous tension and quota-reset celebration overlays.
+                if (nervousBlend > 0.001f)
+                {
+                    if (isHead)
+                        degrees += nervousBlend * (float)Math.Sin(time * 13d) * 0.50f;
+                    else if (isBody)
+                        shiftX += nervousBlend * (float)Math.Sin(time * 17d) * 0.0014f;
+                }
+                if (happyFade > 0.001f)
+                {
+                    float happyWave = (float)Math.Sin(time * 6.4d + bone.Phase);
+                    degrees += happyFade * happyWave *
+                        (isHead ? 2.1f : isWing ? 4.5f : isTail ? 4.2f : 0.85f);
+                    if (isBody)
+                    {
+                        float happyLift = (float)Math.Sin(time * 6.4d);
+                        shiftY -= happyFade * happyLift * happyLift * 0.005f;
+                    }
+                }
+
+                // Petting contact compression & natural elastic rebound synced with DrawPettingHand.
+                if (pettingProgress >= 0f && (petPress > 0.0001f || petRebound > 0.0001f))
+                {
+                    if (isHead)
+                    {
+                        shiftY += petPress * 0.015f - petRebound * 0.006f;
+                        scaleY += -petPress * 0.032f + petRebound * 0.012f;
+                        scaleX += petPress * 0.016f - petRebound * 0.005f;
+                        degrees += forwardSign * (petPress * 1.4f - petRebound * 0.6f);
+                    }
+                    else if (isBody)
+                    {
+                        shiftY += petPress * 0.0065f - petRebound * 0.0025f;
+                        scaleY += -petPress * 0.018f + petRebound * 0.008f;
+                        scaleX += petPress * 0.015f - petRebound * 0.005f;
+                    }
+                    else if (isHat)
+                    {
+                        shiftY += petPress * 0.013f - petRebound * 0.007f;
+                        degrees += name == "Pompom"
+                            ? (petPress * 5.0f - petRebound * 3.0f)
+                            : (-petPress * 2.5f + petRebound * 1.5f);
+                    }
+                    else if (isHair || isWing || isTail)
+                    {
+                        float spread = name == "HairLeft" || name == "LeftWing" ? 1f : -1f;
+                        degrees += spread * (petPress * 3.0f - petRebound * 1.5f);
+                        shiftY += petPress * 0.005f - petRebound * 0.003f;
+                    }
+                }
+
                 double angle = degrees * Math.PI / 180d;
                 BoneTransform transform = new BoneTransform();
                 transform.Cos = (float)Math.Cos(angle);
                 transform.Sin = (float)Math.Sin(angle);
                 transform.PivotX = bone.PivotX * width;
                 transform.PivotY = bone.PivotY * height;
-                transform.ShiftX = width * (bone.IdleTravelX * idle +
-                    walkingAmount * bone.WalkTravelX * stride);
-                transform.ShiftY = height * (bone.IdleTravelY * idle -
-                    walkingAmount * bone.WalkLiftY * lift + bone.WorkTravelY * work);
-                transform.ScaleX = 1f + bone.BreathX * idle;
-                transform.ScaleY = 1f + bone.BreathY * idle;
-                if (pettingProgress >= 0f && bone.Name == "Head")
-                {
-                    float press = (float)Math.Pow(Math.Sin(pettingProgress * Math.PI * 3d), 2d);
-                    transform.ShiftY += height * press * 0.012f;
-                    transform.ScaleY -= press * 0.025f;
-                }
+                transform.ShiftX = width * shiftX;
+                transform.ShiftY = height * shiftY;
+                transform.ScaleX = scaleX;
+                transform.ScaleY = scaleY;
                 transforms[joint] = transform;
             }
 
@@ -478,64 +934,191 @@ namespace UsagePeek
 #else
             float closingRoll = faceRoll;
 #endif
+            bool isPhoebe = appearance == PetAppearance.PhoebeChibi;
+            bool isClaude = appearance == PetAppearance.ClaudeGirl;
+            bool refinedLid = isPhoebe || isClaude;
             bool useFaceRoll = !float.IsNaN(closingRoll);
+            float perpScale = 1f;
             if (useFaceRoll)
             {
                 double openAngle = Math.Atan2(eye.Sin, eye.Cos);
                 double relative = closingRoll * Math.PI / 180d - openAngle;
+                float cosRelative = (float)Math.Abs(Math.Cos(relative));
                 float normalized = Math.Max(-1f, Math.Min(1f, u / eye.SourceHalfWidth));
+                float archHeight = appearance == PetAppearance.PhoebeChibi
+                    ? Math.Min(1.7f, eye.SourceHalfHeight * .062f)
+                    : Math.Min(3f, eye.SourceHalfHeight * .10f);
                 closed = (float)Math.Tan(relative) * u -
-                    Math.Min(3f, eye.SourceHalfHeight * .10f) * (1f - normalized * normalized);
+                    archHeight * (1f - normalized * normalized);
                 span = eye.SourceHalfWidth * (1f - closure * .13f);
-                spanCoverage = Math.Max(0f, Math.Min(1f, (span - Math.Abs(u)) / Math.Max(1f, aa)));
+                if (refinedLid)
+                {
+                    span *= Lerp(1f, cosRelative, closure);
+                    perpScale = Lerp(1f, cosRelative, closure);
+                }
+                spanCoverage = refinedLid
+                    ? SmoothStep((span - Math.Abs(u)) / Math.Max(2.0f, aa * 2.2f))
+                    : Math.Max(0f, Math.Min(1f, (span - Math.Abs(u)) / Math.Max(1f, aa)));
             }
             float newUpper = Lerp(upper, closed, closure);
             float newLower = Lerp(lower, closed, closure);
-            float topSize = Math.Max(aa * 1.25f, upperThickness * (1f - closure * .55f));
+            float openTopSize = Math.Max(aa * 1.25f, upperThickness * (1f - closure * .55f));
+            float topSize = openTopSize;
+            if (refinedLid && profile.ClosedThickness > 0f)
+            {
+                float closeUniform = SmoothStep((closure - 0.30f) / 0.70f);
+                float uRatio = Math.Min(1f, Math.Abs(u) / Math.Max(1f, span));
+                float endTaper = 1f - 0.30f * uRatio * uRatio;
+                float closedSize = Math.Max(aa * 1.25f, profile.ClosedThickness * endTaper);
+                topSize = Lerp(openTopSize, closedSize, closeUniform);
+            }
             float bottomSize = Math.Max(aa * .6f, lowerThickness * (1f - closure * .65f));
-            float topCoverage = Math.Max(0f, Math.Min(1f, (topSize * .5f + aa * .5f - Math.Abs(v - newUpper)) / aa));
-            float bottomCoverage = Math.Max(0f, Math.Min(1f, (bottomSize * .5f + aa * .5f - Math.Abs(v - newLower)) / aa));
+            float topDistance = Math.Abs(v - newUpper) * perpScale;
+            float bottomDistance = Math.Abs(v - newLower) * perpScale;
+            float topCoverage = Math.Max(0f, Math.Min(1f, (topSize * .5f + aa * .5f - topDistance) / aa));
+            float bottomCoverage = Math.Max(0f, Math.Min(1f, (bottomSize * .5f + aa * .5f - bottomDistance) / aa));
             topCoverage *= spanCoverage;
             bottomCoverage *= spanCoverage;
             if (closure >= .95f) bottomCoverage = 0f;
             bool visibleIris = closure < .999f && v > newUpper + topSize * .4f &&
                 v < newLower - bottomSize * .4f;
             if (useFaceRoll) visibleIris &= Math.Abs(u) <= span;
+            float safeTop = Lerp(profile.SafeTop[index], profile.SafeTop[index + 1], mix);
+            float safeBottom = Lerp(profile.SafeBottom[index], profile.SafeBottom[index + 1], mix);
+            float edge = Math.Min(Math.Min(v - safeTop, safeBottom - v),
+                Math.Min(u - profile.MinimumU, profile.MaximumU - u));
+            bool inBaseSafety = ContainsPoint(eye.BaseSafety, modelX, modelY);
+            float signedDist = 0f;
+            float baseSafeTop = 0f, baseSafeBottom = 0f;
+            float outsideFade = 1f;
+            if (isPhoebe)
+            {
+                signedDist = SampleBaseSdf(profile, u, v);
+                if (!inBaseSafety)
+                {
+                    float outsideDist = Math.Max(0f, -signedDist);
+                    outsideFade = 1f - SmoothStep((outsideDist - 1.55f) / .35f);
+                }
+            }
+            else if (isClaude)
+            {
+                baseSafeTop = Lerp(profile.BaseSafeTop[index], profile.BaseSafeTop[index + 1], mix);
+                baseSafeBottom = Lerp(profile.BaseSafeBottom[index], profile.BaseSafeBottom[index + 1], mix);
+                if (!inBaseSafety)
+                {
+                    float rimFade = SmoothStep((edge - 1.15f) / 1.45f);
+                    float outsideDist = Math.Max(0f, Math.Max(
+                        Math.Max(baseSafeTop - v, v - baseSafeBottom),
+                        Math.Max(profile.BaseMinimumU - u, u - profile.BaseMaximumU)));
+                    outsideFade = Math.Min(rimFade, 1f - SmoothStep((outsideDist - .35f) / 1.35f));
+                }
+            }
             int result = original;
             if (!visibleIris)
             {
                 uint skin = SampleSkin(profile, u, v);
-                float safeTop = Lerp(profile.SafeTop[index], profile.SafeTop[index + 1], mix);
-                float safeBottom = Lerp(profile.SafeBottom[index], profile.SafeBottom[index + 1], mix);
-                float edge = Math.Min(Math.Min(v - safeTop, safeBottom - v),
-                    Math.Min(u - profile.MinimumU, profile.MaximumU - u));
-                float feather = Math.Max(0f, Math.Min(1f, edge / 4f));
                 uint alpha = (uint)original >> 24;
                 float red = alpha > 0 ? (((uint)original >> 16) & 255) * 255f / alpha : 0f;
                 float green = alpha > 0 ? (((uint)original >> 8) & 255) * 255f / alpha : 0f;
                 float blue = alpha > 0 ? ((uint)original & 255) * 255f / alpha : 0f;
                 bool opening = ContainsPoint(eye.Opening, modelX, modelY);
-                bool pigment = opening || (red < 230f && (red + green * 2f + blue) < 720f) ||
-                    (red > 245f && green > 245f && blue > 245f) ||
-                    (eye.PurpleFringe && blue > green + 15f && blue > red);
-                float coverage = pigment ? 1f : feather;
-                if (!pigment && !ContainsPoint(eye.BaseSafety, modelX, modelY)) coverage = 0f;
+                float coverage;
+                if (refinedLid)
+                {
+                    float skinR = (skin >> 16) & 255, skinG = (skin >> 8) & 255, skinB = skin & 255;
+                    float skinLum = (skinR + skinG * 2f + skinB) * .25f;
+                    float origLum = (red + green * 2f + blue) * .25f;
+                    if (opening)
+                    {
+                        coverage = 1f;
+                    }
+                    else if (isPhoebe)
+                    {
+                        if (inBaseSafety)
+                        {
+                            float darkMask = Math.Max(
+                                SmoothStep((skinR - red - 6f) / 14f),
+                                SmoothStep((skinLum - origLum - 12f) / 20f));
+                            float purpleMask = SmoothStep((blue - green - 5f) / 12f) *
+                                SmoothStep((blue - red + 8f) / 14f);
+                            float chroma = Math.Max(red, Math.Max(green, blue)) - Math.Min(red, Math.Min(green, blue));
+                            float scleraMask = SmoothStep((origLum - 242f) / 8f) * (1f - SmoothStep((chroma - 6f) / 8f));
+                            float pigmentStrength = Math.Max(darkMask, Math.Max(purpleMask, scleraMask));
+                            float baseFeather = SmoothStep(Math.Max(0f, signedDist) / 5.0f);
+                            coverage = Math.Max(baseFeather, pigmentStrength);
+                        }
+                        else
+                        {
+                            float outsideDark = SmoothStep((skinR - red - 9f) / 15f) * SmoothStep((234f - red) / 18f);
+                            float outsidePurple = SmoothStep((blue - green - 8f) / 14f) *
+                                SmoothStep((blue - red + 6f) / 14f);
+                            coverage = Math.Max(outsideDark, outsidePurple) * outsideFade;
+                        }
+                    }
+                    else
+                    {
+                        if (inBaseSafety)
+                        {
+                            float darkMask = SmoothStep((skinLum - origLum - 12f) / 22f);
+                            float chroma = Math.Max(red, Math.Max(green, blue)) - Math.Min(red, Math.Min(green, blue));
+                            float scleraMask = SmoothStep((origLum - 242f) / 8f) * (1f - SmoothStep((chroma - 6f) / 8f));
+                            float pigmentStrength = Math.Max(darkMask, scleraMask);
+                            float baseEdge = Math.Min(Math.Min(v - baseSafeTop, baseSafeBottom - v),
+                                Math.Min(u - profile.BaseMinimumU, profile.BaseMaximumU - u));
+                            float baseFeather = SmoothStep(baseEdge / 5.5f);
+                            coverage = Math.Max(baseFeather, pigmentStrength);
+                        }
+                        else
+                        {
+                            float outsideDark = SmoothStep((212f - origLum) / 28f) * SmoothStep((skinLum - origLum - 22f) / 20f);
+                            coverage = outsideDark * outsideFade;
+                        }
+                    }
+                }
+                else
+                {
+                    float feather = Math.Max(0f, Math.Min(1f, edge / 4f));
+                    bool pigment = opening || (red < 230f && (red + green * 2f + blue) < 720f) ||
+                        (red > 245f && green > 245f && blue > 245f) ||
+                        (eye.PurpleFringe && blue > green + 15f && blue > red);
+                    coverage = pigment ? 1f : feather;
+                    if (!pigment && !inBaseSafety) coverage = 0f;
+                }
                 result = BlendPixel(result, skin, coverage * Math.Min(1f, closure * 12f));
             }
             if (topCoverage > 0f)
             {
-                float vertical = Math.Max(0f, Math.Min(1f, (v - newUpper) / topSize + .5f));
-                uint color = SampleLash(profile.UpperTexture, index, mix, vertical);
-                float light = (((color >> 16) & 255) + ((color >> 8) & 255) * 2f + (color & 255)) * .25f;
-                if (closure > .85f && light > 90f)
-                    color = MixColor(color, eye.LineColor, Math.Min(1f, (closure - .85f) / .15f));
-                result = BlendPixel(result, color, topCoverage);
+                if (refinedLid && !inBaseSafety) topCoverage *= outsideFade;
+                if (topCoverage > 0f)
+                {
+                    float vertical = Math.Max(0f, Math.Min(1f, (v - newUpper) * perpScale / topSize + .5f));
+                    uint color = SampleLash(profile.UpperTexture, index, mix, vertical);
+                    float cR = (color >> 16) & 255, cG = (color >> 8) & 255, cB = color & 255;
+                    float light = (cR + cG * 2f + cB) * .25f;
+                    if (refinedLid && closure > .55f)
+                    {
+                        float unify = SmoothStep((closure - .55f) / .45f);
+                        float paleMix = SmoothStep((light - 45f) / 45f);
+                        if (eye.PurpleFringe)
+                            paleMix = Math.Max(paleMix, SmoothStep((cB - cG - 6f) / 14f));
+                        color = MixColor(color, eye.LineColor, unify * Math.Max(.72f, paleMix));
+                    }
+                    else if (closure > .85f && light > 90f)
+                    {
+                        color = MixColor(color, eye.LineColor, Math.Min(1f, (closure - .85f) / .15f));
+                    }
+                    result = BlendPixel(result, color, topCoverage);
+                }
             }
             if (bottomCoverage > 0f && topCoverage < 1f)
             {
-                float vertical = Math.Max(0f, Math.Min(1f, (v - newLower) / bottomSize + .5f));
-                uint color = SampleLash(profile.LowerTexture, index, mix, vertical);
-                result = BlendPixel(result, color, bottomCoverage * (1f - topCoverage));
+                if (refinedLid && !inBaseSafety) bottomCoverage *= outsideFade;
+                if (bottomCoverage > 0f)
+                {
+                    float vertical = Math.Max(0f, Math.Min(1f, (v - newLower) * perpScale / bottomSize + .5f));
+                    uint color = SampleLash(profile.LowerTexture, index, mix, vertical);
+                    result = BlendPixel(result, color, bottomCoverage * (1f - topCoverage));
+                }
             }
             return result;
         }
@@ -567,6 +1150,20 @@ namespace UsagePeek
             uint b = MixColor(profile.SkinTexture[point + LashProfile.SkinSize],
                 profile.SkinTexture[point + LashProfile.SkinSize + 1], x - ix);
             return MixColor(a, b, y - iy);
+        }
+
+        private static float SampleBaseSdf(LashProfile profile, float u, float v)
+        {
+            float x = Math.Max(0f, Math.Min(LashProfile.SdfSize - 1.001f,
+                (u - profile.MinimumU) / (profile.MaximumU - profile.MinimumU) * (LashProfile.SdfSize - 1)));
+            float y = Math.Max(0f, Math.Min(LashProfile.SdfSize - 1.001f,
+                (v - profile.MinimumV) / Math.Max(1f, profile.MaximumV - profile.MinimumV) * (LashProfile.SdfSize - 1)));
+            int ix = (int)x, iy = (int)y;
+            int point = iy * LashProfile.SdfSize + ix;
+            float a = Lerp(profile.BaseSdf[point], profile.BaseSdf[point + 1], x - ix);
+            float b = Lerp(profile.BaseSdf[point + LashProfile.SdfSize],
+                profile.BaseSdf[point + LashProfile.SdfSize + 1], x - ix);
+            return Lerp(a, b, y - iy);
         }
 
         private void PrepareLashProfiles()
@@ -604,6 +1201,7 @@ namespace UsagePeek
                 Eye eye = eyes[index];
                 if (eye.SourceLashOutline == null) continue;
                 PointF[] polygon = new PointF[eye.SourceLashOutline.Length];
+                PointF[] basePolygon = new PointF[eye.BaseSafety.Length];
                 PointF[] openingPolygon = new PointF[eye.Opening.Length];
                 float openingMinimumU = float.MaxValue, openingMaximumU = float.MinValue;
                 for (int point = 0; point < openingPolygon.Length; point++)
@@ -614,6 +1212,16 @@ namespace UsagePeek
                     openingPolygon[point] = new PointF(dx * eye.Cos + dy * eye.Sin, -dx * eye.Sin + dy * eye.Cos);
                     openingMinimumU = Math.Min(openingMinimumU, openingPolygon[point].X);
                     openingMaximumU = Math.Max(openingMaximumU, openingPolygon[point].X);
+                }
+                float baseMinimum = float.MaxValue, baseMaximum = float.MinValue;
+                for (int point = 0; point < basePolygon.Length; point++)
+                {
+                    PointF value = new PointF(sourceBounds.X + (eye.BaseSafety[point].X - Padding) / ModelScale * sourceBounds.Width,
+                        sourceBounds.Y + (eye.BaseSafety[point].Y - Padding) / ModelScale * sourceBounds.Height);
+                    float dx = value.X - eye.SourceX, dy = value.Y - eye.SourceY;
+                    basePolygon[point] = new PointF(dx * eye.Cos + dy * eye.Sin, -dx * eye.Sin + dy * eye.Cos);
+                    baseMinimum = Math.Min(baseMinimum, basePolygon[point].X);
+                    baseMaximum = Math.Max(baseMaximum, basePolygon[point].X);
                 }
                 float minimum = float.MaxValue, maximum = float.MinValue;
                 for (int point = 0; point < polygon.Length; point++)
@@ -627,6 +1235,8 @@ namespace UsagePeek
                 LashProfile profile = new LashProfile();
                 profile.MinimumU = minimum;
                 profile.MaximumU = maximum;
+                profile.BaseMinimumU = baseMinimum;
+                profile.BaseMaximumU = baseMaximum;
                 profile.MinimumV = float.MaxValue;
                 profile.MaximumV = float.MinValue;
                 foreach (PointF point in polygon)
@@ -650,6 +1260,19 @@ namespace UsagePeek
                     if (top == float.MaxValue || bottom <= top) top = bottom = 0f;
                     profile.SafeTop[column] = top;
                     profile.SafeBottom[column] = bottom;
+                    float baseU = Math.Max(baseMinimum + .01f, Math.Min(baseMaximum - .01f, u));
+                    float baseTop = float.MaxValue, baseBottom = float.MinValue;
+                    for (int point = 0, previous = basePolygon.Length - 1; point < basePolygon.Length; previous = point++)
+                    {
+                        PointF a = basePolygon[point], b = basePolygon[previous];
+                        if ((a.X > baseU) == (b.X > baseU)) continue;
+                        float v = a.Y + (b.Y - a.Y) * (baseU - a.X) / (b.X - a.X);
+                        baseTop = Math.Min(baseTop, v);
+                        baseBottom = Math.Max(baseBottom, v);
+                    }
+                    if (baseTop == float.MaxValue || baseBottom <= baseTop) { baseTop = top; baseBottom = bottom; }
+                    profile.BaseSafeTop[column] = baseTop;
+                    profile.BaseSafeBottom[column] = baseBottom;
                     float openingU = Math.Max(openingMinimumU + .01f, Math.Min(openingMaximumU - .01f, u));
                     float openingTop = float.MaxValue, openingBottom = float.MinValue;
                     for (int point = 0, previous = openingPolygon.Length - 1; point < openingPolygon.Length; previous = point++)
@@ -688,6 +1311,43 @@ namespace UsagePeek
                     }
                 }
                 SmoothProfile(profile);
+                if (appearance == PetAppearance.PhoebeChibi || appearance == PetAppearance.ClaudeGirl)
+                {
+                    float sumThickness = 0f;
+                    int centerStart = LashProfile.Samples / 4;
+                    int centerEnd = LashProfile.Samples * 3 / 4;
+                    for (int col = centerStart; col < centerEnd; col++)
+                        sumThickness += profile.UpperThickness[col];
+                    float average = sumThickness / Math.Max(1, centerEnd - centerStart);
+                    profile.ClosedThickness = appearance == PetAppearance.PhoebeChibi
+                        ? Math.Max(2.3f, Math.Min(3.4f, average * .50f))
+                        : Math.Max(2.6f, Math.Min(4.2f, average * .48f));
+                    if (appearance == PetAppearance.PhoebeChibi)
+                    {
+                        profile.BaseSdf = new float[LashProfile.SdfSize * LashProfile.SdfSize];
+                        for (int sy = 0; sy < LashProfile.SdfSize; sy++)
+                        {
+                            float sv = Lerp(profile.MinimumV, profile.MaximumV, sy / (float)(LashProfile.SdfSize - 1));
+                            for (int sx = 0; sx < LashProfile.SdfSize; sx++)
+                            {
+                                float su = Lerp(profile.MinimumU, profile.MaximumU, sx / (float)(LashProfile.SdfSize - 1));
+                                float minDistSq = float.MaxValue;
+                                for (int point = 0, previous = basePolygon.Length - 1; point < basePolygon.Length; previous = point++)
+                                {
+                                    PointF a = basePolygon[previous], b = basePolygon[point];
+                                    float dx = b.X - a.X, dy = b.Y - a.Y;
+                                    float lenSq = dx * dx + dy * dy;
+                                    float t = lenSq > 0f ? Math.Max(0f, Math.Min(1f, ((su - a.X) * dx + (sv - a.Y) * dy) / lenSq)) : 0f;
+                                    float ex = su - a.X - t * dx, ey = sv - a.Y - t * dy;
+                                    float d2 = ex * ex + ey * ey;
+                                    if (d2 < minDistSq) minDistSq = d2;
+                                }
+                                float dist = (float)Math.Sqrt(minDistSq);
+                                profile.BaseSdf[sy * LashProfile.SdfSize + sx] = ContainsPoint(basePolygon, su, sv) ? dist : -dist;
+                            }
+                        }
+                    }
+                }
                 PrepareSkinTexture(profile, eye, original, bounds);
                 eye.Lashes = profile;
                 eyes[index] = eye;
@@ -709,10 +1369,17 @@ namespace UsagePeek
                 Rectangle pixel = new Rectangle((int)point.X, (int)point.Y, 1, 1);
                 eyeBounds = eyeBounds.IsEmpty ? pixel : Rectangle.Union(eyeBounds, pixel);
             }
-            eyeBounds.Inflate(16, 16);
+            bool isPhoebe = appearance == PetAppearance.PhoebeChibi;
+            bool isClaude = appearance == PetAppearance.ClaudeGirl;
+            int inflate = isPhoebe ? 10 : isClaude ? 13 : 16;
+            int step = isPhoebe || isClaude ? 2 : 3;
+            float maxDiffSq = isPhoebe ? 72f * 72f : isClaude ? 68f * 68f : 80f * 80f;
+            float maxGbDelta = isClaude ? 11f : 7f;
+            float minGbDelta = isPhoebe ? -22f : -20f;
+            eyeBounds.Inflate(inflate, inflate);
             eyeBounds.Intersect(bounds);
-            for (int y = eyeBounds.Top; y < eyeBounds.Bottom; y += 3)
-                for (int x = eyeBounds.Left; x < eyeBounds.Right; x += 3)
+            for (int y = eyeBounds.Top; y < eyeBounds.Bottom; y += step)
+                for (int x = eyeBounds.Left; x < eyeBounds.Right; x += step)
                 {
                     if (ContainsPoint(eye.SourceLashOutline, x, y)) continue;
                     uint color = (uint)original[(y - bounds.Y) * bounds.Width + x - bounds.X];
@@ -720,32 +1387,39 @@ namespace UsagePeek
                     float red = (color >> 16) & 255, green = (color >> 8) & 255, blue = color & 255;
                     float difference = (red - seedR) * (red - seedR) +
                         (green - seedG) * (green - seedG) + (blue - seedB) * (blue - seedB);
-                    if (difference > 80f * 80f || red < green * .95f || red < blue * .93f ||
-                        (green - blue) - (seedG - seedB) > 7f ||
-                        (green - blue) - (seedG - seedB) < -20f) continue;
+                    if (difference > maxDiffSq || red < green * .95f || red < blue * .93f ||
+                        (green - blue) - (seedG - seedB) > maxGbDelta ||
+                        (green - blue) - (seedG - seedB) < minGbDelta) continue;
                     float dx = x - eye.SourceX, dy = y - eye.SourceY;
                     anchors.Add(new SkinAnchor { U = dx * eye.Cos + dy * eye.Sin,
                         V = -dx * eye.Sin + dy * eye.Cos, R = red, G = green, B = blue });
                 }
+            float localChromaMix = isPhoebe ? .96f : isClaude ? .92f : .70f;
             for (int y = 0; y < LashProfile.SkinSize; y++)
                 for (int x = 0; x < LashProfile.SkinSize; x++)
                 {
                     float u = Lerp(profile.MinimumU, profile.MaximumU, x / (float)(LashProfile.SkinSize - 1));
                     float v = Lerp(profile.MinimumV, profile.MaximumV, y / (float)(LashProfile.SkinSize - 1));
-                    float total = .0002f, red = seedR * total, green = seedG * total, blue = seedB * total;
+                    float total = isPhoebe ? 1e-8f : .0002f;
+                    float red = seedR * total, green = seedG * total, blue = seedB * total;
                     foreach (SkinAnchor anchor in anchors)
                     {
                         float du = u - anchor.U, dv = v - anchor.V;
-                        float weight = 1f / (du * du + dv * dv + 25f);
+                        float dist2 = du * du + dv * dv;
+                        float weight = isPhoebe
+                            ? 1f / (dist2 * (float)Math.Sqrt(dist2) + 80f)
+                            : isClaude
+                                ? 1f / (dist2 * dist2 + 120f)
+                                : 1f / (dist2 + 25f);
                         red += anchor.R * weight; green += anchor.G * weight; blue += anchor.B * weight;
                         total += weight;
                     }
                     red /= total; green /= total; blue /= total;
                     float brightness = (red + green * 2f + blue) /
                         Math.Max(1f, seedR + seedG * 2f + seedB);
-                    red = Lerp(Math.Min(255f, seedR * brightness), red, .70f);
-                    green = Lerp(Math.Min(255f, seedG * brightness), green, .70f);
-                    blue = Lerp(Math.Min(255f, seedB * brightness), blue, .70f);
+                    red = Lerp(Math.Min(255f, seedR * brightness), red, localChromaMix);
+                    green = Lerp(Math.Min(255f, seedG * brightness), green, localChromaMix);
+                    blue = Lerp(Math.Min(255f, seedB * brightness), blue, localChromaMix);
                     profile.SkinTexture[y * LashProfile.SkinSize + x] = 0xff000000u |
                         ((uint)red << 16) | ((uint)green << 8) | (uint)blue;
                 }
@@ -882,57 +1556,57 @@ namespace UsagePeek
             switch (appearance)
             {
                 case PetAppearance.MilkFrog:
-                    head = BoneAt("Head", .54f, .25f, .55f, .15f, .20f, .22f, 1.0f, 2.2f, 1.2f, .003f, .004f, false);
-                    body = BoneAt("Body", .50f, .72f, .50f, .53f, .34f, .33f, .4f, 2.4f, opposite, .008f, .008f, false);
+                    head = BoneAt("Head", .54f, .25f, .55f, .15f, .20f, .22f, 1.0f, 1.8f, 1.0f, .0025f, .004f, false);
+                    body = BoneAt("Body", .50f, .72f, .50f, .53f, .34f, .33f, .4f, 2.6f, opposite, .005f, .0055f, false);
                     result = new[] { head, body,
-                        BoneAt("LeftFoot", .42f, .76f, .42f, .91f, .105f, .20f, .3f, -8f, 0f, -.014f, .016f, true),
-                        BoneAt("RightFoot", .61f, .76f, .64f, .88f, .12f, .19f, .3f, -8f, opposite, -.014f, .016f, true),
-                        BoneAt("LeftHand", .35f, .38f, .49f, .47f, .18f, .12f, .7f, 7f, opposite, .009f, .007f, false),
-                        BoneAt("RightHand", .68f, .39f, .72f, .46f, .09f, .13f, .7f, 7f, 0f, .009f, .007f, false) };
+                        BoneAt("LeftFoot", .42f, .76f, .42f, .91f, .105f, .20f, .3f, -2.8f, 0f, .0042f, .0135f, true),
+                        BoneAt("RightFoot", .61f, .76f, .64f, .88f, .12f, .19f, .3f, -2.8f, opposite, .0042f, .0135f, true),
+                        BoneAt("LeftHand", .35f, .38f, .49f, .47f, .18f, .12f, .7f, 5.8f, opposite, .007f, .005f, false),
+                        BoneAt("RightHand", .68f, .39f, .72f, .46f, .09f, .13f, .7f, 5.8f, 0f, .007f, .005f, false) };
                     break;
                 case PetAppearance.ClaudeGirl:
-                    head = BoneAt("Head", .49f, .35f, .50f, .21f, .24f, .24f, 1.2f, 2.2f, .8f, .002f, .003f, false);
-                    body = BoneAt("Body", .51f, .62f, .51f, .49f, .23f, .23f, .3f, 1.7f, opposite, .004f, .005f, false);
+                    head = BoneAt("Head", .49f, .35f, .50f, .21f, .24f, .24f, 1.1f, -0.75f, .8f, .0015f, .0025f, false);
+                    body = BoneAt("Body", .51f, .62f, .51f, .49f, .23f, .23f, .3f, 1.35f, opposite, .0042f, .0042f, false);
                     result = new[] { head, body,
-                        BoneAt("LeftFoot", .47f, .89f, .465f, .925f, .065f, .10f, .2f, 3.5f, 0f, -.004f, .007f, true),
-                        BoneAt("RightFoot", .54f, .89f, .54f, .94f, .065f, .10f, .2f, 3.5f, opposite, -.004f, .007f, true),
-                        BoneAt("Skirt", .51f, .59f, .51f, .79f, .36f, .22f, .65f, 4.8f, .6f, .007f, .006f, false),
-                        BoneAt("HairLeft", .39f, .27f, .26f, .55f, .16f, .28f, 2.1f, 5.2f, 1.1f, .005f, .004f, false),
-                        BoneAt("HairRight", .60f, .25f, .77f, .59f, .16f, .28f, 2.1f, 5.2f, 1.8f, .005f, .004f, false),
-                        BoneAt("LeftHand", .39f, .40f, .42f, .47f, .10f, .13f, .4f, 2.1f, 2.0f, .002f, .003f, false),
-                        BoneAt("RightHand", .58f, .38f, .56f, .49f, .10f, .12f, .4f, 2.1f, 2.0f, .002f, .003f, false) };
+                        BoneAt("LeftFoot", .47f, .89f, .465f, .925f, .065f, .10f, .2f, 3.0f, 0f, -.0036f, .0068f, true),
+                        BoneAt("RightFoot", .54f, .89f, .54f, .94f, .065f, .10f, .2f, 3.0f, opposite, -.0036f, .0068f, true),
+                        BoneAt("Skirt", .51f, .59f, .51f, .79f, .36f, .22f, .65f, 3.2f, .45f, .0045f, .0030f, false),
+                        BoneAt("HairLeft", .39f, .27f, .26f, .55f, .16f, .28f, 2.0f, 4.6f, .95f, .005f, .0035f, false),
+                        BoneAt("HairRight", .60f, .25f, .77f, .59f, .16f, .28f, 2.0f, 4.6f, 1.30f, .005f, .0035f, false),
+                        BoneAt("LeftHand", .39f, .40f, .42f, .47f, .10f, .13f, .25f, -0.65f, 2.0f, -.0020f, -.0024f, false),
+                        BoneAt("RightHand", .58f, .38f, .56f, .49f, .10f, .12f, .25f, -0.65f, 2.0f, -.0020f, -.0024f, false) };
                     break;
                 case PetAppearance.ChatGptGirl:
-                    head = BoneAt("Head", .49f, .44f, .48f, .28f, .24f, .29f, 1.3f, 2.4f, .9f, .003f, .004f, false);
-                    body = BoneAt("Body", .51f, .80f, .51f, .64f, .34f, .29f, .5f, 2.1f, 0f, .007f, .010f, false);
+                    head = BoneAt("Head", .49f, .44f, .48f, .28f, .24f, .29f, 1.3f, 2.0f, .8f, .003f, .005f, false);
+                    body = BoneAt("Body", .51f, .80f, .51f, .64f, .34f, .29f, .55f, 2.0f, 0f, .006f, .012f, false);
                     result = new[] { head, body,
-                        BoneAt("LeftWing", .29f, .47f, .17f, .57f, .20f, .22f, 2.2f, 11f, .6f, .009f, .005f, false),
-                        BoneAt("RightWing", .74f, .43f, .84f, .57f, .19f, .23f, -2.2f, -11f, .6f, .009f, .005f, false),
-                        BoneAt("Tail", .79f, .70f, .70f, .86f, .25f, .18f, 2.4f, 8.5f, 1.7f, .011f, .009f, false),
-                        BoneAt("HairLeft", .37f, .34f, .19f, .68f, .16f, .27f, 1.9f, 4.2f, 1.3f, .004f, .004f, false),
-                        BoneAt("HairRight", .64f, .36f, .80f, .71f, .15f, .27f, 1.9f, 4.7f, 2.0f, .004f, .004f, false),
-                        BoneAt("LeftHand", .47f, .55f, .44f, .46f, .10f, .15f, .6f, 2.4f, opposite, .003f, .004f, false) };
+                        BoneAt("LeftWing", .29f, .47f, .17f, .57f, .20f, .22f, 2.2f, -11.5f, 0f, .008f, .006f, false),
+                        BoneAt("RightWing", .74f, .43f, .84f, .57f, .19f, .23f, -2.2f, 11.5f, 0f, .008f, .006f, false),
+                        BoneAt("Tail", .79f, .70f, .70f, .86f, .25f, .18f, 2.4f, 9.0f, 1.45f, .010f, .009f, false),
+                        BoneAt("HairLeft", .37f, .34f, .19f, .68f, .16f, .27f, 1.9f, 4.2f, 1.05f, .004f, .004f, false),
+                        BoneAt("HairRight", .64f, .36f, .80f, .71f, .15f, .27f, 1.9f, 4.6f, 1.45f, .004f, .004f, false),
+                        BoneAt("LeftHand", .47f, .55f, .44f, .46f, .10f, .15f, .6f, 2.0f, opposite, .003f, .004f, false) };
                     break;
                 case PetAppearance.PhoebeChibi:
-                    head = BoneAt("Head", .48f, .73f, .49f, .59f, .29f, .25f, 1.2f, 2.2f, .9f, .003f, .003f, false);
-                    body = BoneAt("Body", .50f, .95f, .50f, .84f, .23f, .15f, .6f, 3.0f, opposite, .008f, .013f, false);
+                    head = BoneAt("Head", .48f, .73f, .49f, .59f, .29f, .25f, 1.1f, 2.0f, .9f, .003f, .0035f, false);
+                    body = BoneAt("Body", .50f, .95f, .50f, .84f, .23f, .15f, .55f, 2.6f, opposite, .0065f, .010f, false);
                     result = new[] { head, body,
-                        BoneAt("LeftFoot", .43f, .87f, .405f, .935f, .09f, .07f, .4f, 8f, 0f, .010f, .009f, true),
-                        BoneAt("RightFoot", .56f, .87f, .555f, .94f, .09f, .07f, .4f, 8f, opposite, .010f, .009f, true),
-                        BoneAt("Hat", .47f, .45f, .41f, .36f, .29f, .15f, 1.8f, 4.8f, 1.3f, .004f, .004f, false),
-                        BoneAt("Pompom", .26f, .51f, .11f, .81f, .14f, .25f, 2.2f, 6.3f, 2.1f, .007f, .005f, false),
-                        BoneAt("HairLeft", .37f, .65f, .28f, .83f, .13f, .17f, 1.6f, 4.3f, 1.2f, .003f, .004f, false),
-                        BoneAt("HairRight", .62f, .65f, .67f, .83f, .13f, .17f, 1.6f, 4.3f, 2.1f, .003f, .004f, false) };
+                        BoneAt("LeftFoot", .43f, .87f, .405f, .935f, .09f, .07f, .4f, -4.2f, 0f, .0055f, .0085f, true),
+                        BoneAt("RightFoot", .56f, .87f, .555f, .94f, .09f, .07f, .4f, -4.2f, opposite, .0055f, .0085f, true),
+                        BoneAt("Hat", .47f, .45f, .41f, .36f, .29f, .15f, 1.7f, 4.6f, 1.2f, .004f, .004f, false),
+                        BoneAt("Pompom", .26f, .51f, .11f, .81f, .14f, .25f, 2.2f, 7.5f, 2.05f, .008f, .006f, false),
+                        BoneAt("HairLeft", .37f, .65f, .28f, .83f, .13f, .17f, 1.5f, 4.0f, 1.15f, .003f, .004f, false),
+                        BoneAt("HairRight", .62f, .65f, .67f, .83f, .13f, .17f, 1.5f, 4.0f, 1.85f, .003f, .004f, false) };
                     break;
                 default:
-                    head = BoneAt("Head", .40f, .58f, .39f, .36f, .30f, .35f, 1.1f, 2.2f, .7f, .003f, .005f, false);
-                    body = BoneAt("Body", .57f, .81f, .58f, .73f, .38f, .27f, .5f, 2.0f, opposite, .006f, .008f, false);
+                    head = BoneAt("Head", .40f, .58f, .39f, .36f, .30f, .35f, 1.0f, 1.6f, .7f, .004f, .005f, false);
+                    body = BoneAt("Body", .57f, .81f, .58f, .73f, .38f, .27f, .45f, 2.1f, opposite, .008f, .007f, false);
                     result = new[] { head, body,
-                        BoneAt("LeftHand", .26f, .72f, .28f, .60f, .13f, .18f, 1.0f, 5.0f, 0f, .010f, .009f, false),
-                        BoneAt("RightHand", .49f, .72f, .48f, .60f, .13f, .18f, 1.0f, 5.0f, opposite, .010f, .009f, false),
-                        BoneAt("Tail", .87f, .75f, .88f, .32f, .20f, .32f, 2.3f, 9.0f, 1.8f, .007f, .004f, false),
-                        BoneAt("HairLeft", .25f, .43f, .14f, .65f, .15f, .27f, 1.8f, 4.1f, 1.2f, .003f, .005f, false),
-                        BoneAt("Braid", .57f, .57f, .61f, .86f, .18f, .27f, 2.2f, 6.5f, 2.2f, .005f, .005f, false) };
+                        BoneAt("LeftHand", .26f, .72f, .28f, .60f, .13f, .18f, .9f, 3.8f, 0f, .008f, .007f, false),
+                        BoneAt("RightHand", .49f, .72f, .48f, .60f, .13f, .18f, .9f, 3.8f, .42f, .008f, .007f, false),
+                        BoneAt("Tail", .87f, .75f, .88f, .32f, .20f, .32f, 2.3f, 8.5f, 1.55f, .007f, .005f, false),
+                        BoneAt("HairLeft", .25f, .43f, .14f, .65f, .15f, .27f, 1.7f, 4.0f, .95f, .004f, .004f, false),
+                        BoneAt("Braid", .57f, .57f, .61f, .86f, .18f, .27f, 2.1f, 6.2f, 1.15f, .006f, .004f, false) };
                     break;
             }
             body.BreathX = .011f;
@@ -1318,9 +1992,14 @@ namespace UsagePeek
             internal const int Samples = 128;
             internal const int TextureRows = 8;
             internal const int SkinSize = 32;
+            internal const int SdfSize = 64;
             internal float MinimumU, MaximumU, MinimumV, MaximumV;
+            internal float BaseMinimumU, BaseMaximumU, ClosedThickness;
             internal readonly float[] SafeTop = new float[Samples];
             internal readonly float[] SafeBottom = new float[Samples];
+            internal readonly float[] BaseSafeTop = new float[Samples];
+            internal readonly float[] BaseSafeBottom = new float[Samples];
+            internal float[] BaseSdf;
             internal readonly float[] Upper = new float[Samples];
             internal readonly float[] Lower = new float[Samples];
             internal readonly float[] UpperThickness = new float[Samples];

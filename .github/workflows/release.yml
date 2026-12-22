@@ -78,6 +78,8 @@ jobs:
 
           ## 来源与许可
 
+          本版自有源码和文档采用 [MITNC-1.0](https://github.com/Supaio/UsagePeek/blob/$($env:GITHUB_REF_NAME)/LICENSE)。
+
           UsagePeek 是独立的 Windows/C# 社区项目，界面、用量统计、节奏预测和 Provider 思路来自 [OpenUsage](https://github.com/robinebers/openusage)。鲸鱼娘形象鸣谢 **ZipZipPipe**，Clawd 动画鸣谢 **Clawd Tank**。完整署名见 [THIRD_PARTY_NOTICES.md](https://github.com/Supaio/UsagePeek/blob/$($env:GITHUB_REF_NAME)/THIRD_PARTY_NOTICES.md)。
 
           **SHA-256:** ``$env:RELEASE_SHA256``

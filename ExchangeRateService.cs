@@ -22,7 +22,8 @@ namespace UsagePeek
             {
                 client.Encoding = System.Text.Encoding.UTF8;
                 client.Headers[HttpRequestHeader.UserAgent] =
-                    "UsagePeek/2.0.8 (+https://frankfurter.dev/)";
+                    "UsagePeek/" + typeof(ExchangeRateService).Assembly.GetName().Version.ToString(3) +
+                    " (+https://frankfurter.dev/)";
                 json = await client.DownloadStringTaskAsync(new Uri(Endpoint));
             }
 

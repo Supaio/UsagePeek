@@ -55,6 +55,8 @@
 
 ## 刷新与更新
 
+**用量自动同步**在启动时运行一次，之后每 10 分钟一起刷新 Codex、Gemini 网页版、Antigravity 和 Claude Code，隐藏面板或桌宠也会继续。手动刷新全部来源后重新计时。断网时暂停并保留上次读数，恢复联网后只补同步一次。TPS 采样和重置倒计时仍按秒更新。
+
 **额度暂时读不到**时，先确认对应服务已登录。Codex 可先打开或更新 Windows 桌面版，Gemini 需保持用量页可见，Antigravity 的 AI Credits 需要桌面版提供。同步失败时可继续查看已有记录，状态与上次更新时间见面板底部。
 
 **检查新版本**可使用托盘右键菜单的「联网检查更新」。程序默认读取 GitLab 的更新清单，下载完成后核对 SHA-256，经确认后替换当前 EXE。新版本未能启动时会自动回滚。
@@ -88,6 +90,10 @@ Release 附带 `SHA256SUMS.txt`。「关于 UsagePeek」可以复制正在运行
 
 ## 许可与鸣谢
 
-UsagePeek 是独立的 Windows/C# 实现，托盘交互与用量展示参考了 OpenUsage。鲸鱼娘形象鸣谢 **ZipZipPipe**，Clawd 动画鸣谢 **Clawd Tank**。 [OpenUsage](https://github.com/robinebers/openusage) · [MIT 源码许可](LICENSE) · [第三方素材与许可声明](THIRD_PARTY_NOTICES.md)
+UsagePeek 的自有源码和文档采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)，属于源码可用许可。第 2 条明确排除 Anthropic 及条款列明的其他主体，涵盖模型训练、知识蒸馏、评估等用途。独立用户仍可用 UsagePeek 查看 Claude Code 用量。再分发时须保留版权声明、许可声明和第 2 条限制。
+
+已发布的 v4.1.2 及更早版本保留[原 MIT 许可](licenses/UsagePeek-through-v4.1.2.txt)。第三方代码、图标和桌宠素材的权利归属与许可见[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+UsagePeek 是独立的 Windows/C# 实现，托盘交互与用量展示参考了 [OpenUsage](https://github.com/robinebers/openusage)。鲸鱼娘形象鸣谢 **ZipZipPipe**，Clawd 动画鸣谢 **Clawd Tank**。
 
 欢迎反馈问题，附上复现步骤或脱敏诊断会更容易定位。如果 UsagePeek 对你有用，也欢迎点个 Star。 [GitHub Issues](https://github.com/Supaio/UsagePeek/issues)

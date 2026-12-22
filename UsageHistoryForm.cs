@@ -143,6 +143,7 @@ namespace UsagePeek
             AutoScroll = true;
             DoubleBuffered = true;
             UseGlassBackdrop = true;
+            AtomicFirstPaint = true;
 
             Label title = AddLabel(this, "用量历史", 22, 16, 180, 33, 16f, UiColors.Text, true);
             subtitleLabel = AddLabel(this, "OpenAI 与本机 · Token 用量", 23, 48, 468, 22, 8.5f, UiColors.Secondary);

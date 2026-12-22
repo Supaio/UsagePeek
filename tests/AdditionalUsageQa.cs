@@ -1,10 +1,13 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using UsagePeek;
 
 internal static class AdditionalUsageQa
@@ -13,6 +16,8 @@ internal static class AdditionalUsageQa
 
     private static int Main(string[] arguments)
     {
+        if (arguments.Length != 0 && arguments[0] != "--gemini-client-live")
+            return SimulateQuotaCli(arguments);
         string root = Path.Combine(Path.GetTempPath(), "UsagePeek-sources-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -37,6 +42,8 @@ internal static class AdditionalUsageQa
             VerifyAntigravityCliQuota();
             VerifyAntigravityQuotaSourceSelection();
             VerifyAntigravityRefreshRecovery();
+            VerifyOverlappingAntigravityRefreshes();
+            VerifyUsagePolling();
             VerifyAntigravityPlan();
             VerifyAntigravityDesktopStatus();
             VerifyAntigravityQuotaHistory(Path.Combine(root, "quota-history"));
@@ -98,6 +105,17 @@ internal static class AdditionalUsageQa
             "Claude: the persistent ledger preserves older logs and only adds newly reported output");
         Check(Read(AdditionalUsageSource.ClaudeCode, Path.Combine(root, "missing")).LocalTotal == 0,
             "Claude: a new installation has no local usage yet");
+        using (StreamWriter writer = new StreamWriter(sessionLog, false))
+        {
+            string chunk = new string('x', 8192);
+            for (int i = 0; i < AdditionalUsageReader.MaximumLogLineLength / chunk.Length + 1; i++)
+                writer.Write(chunk);
+            writer.WriteLine();
+            writer.WriteLine(ClaudeRecord("msg_after_attachment", Day, 12, 1, 0, 0));
+        }
+        AdditionalUsageTotals large = Read(AdditionalUsageSource.ClaudeCode, root);
+        Check(large.Partial && large.LocalTotal == 98,
+            "Claude: oversized content is reported as partial and the next valid record is counted once");
     }
 
     private static void VerifyClaudeTps(string root)
@@ -424,12 +442,112 @@ internal static class AdditionalUsageQa
             SourceQuotaStatusLine.ParseAntigravityCli(report.Replace("\"num_turns\":0", "\"num_turns\":1"), at) == null &&
             SourceQuotaStatusLine.ParseAntigravityCli("{\"status\":\"SUCCESS\",\"num_turns\":0,\"response\":\"Please sign in\"}", at) == null,
             "Antigravity CLI: failed, non-quota, and signed-out replies never become samples");
-        Check(AntigravityCliQuota.SupportsQuotaQuery("agy 1.5.17") &&
-            AntigravityCliQuota.SupportsQuotaQuery("1.1.11\r\n") &&
-            !AntigravityCliQuota.SupportsQuotaQuery("1.1.10") &&
-            !AntigravityCliQuota.SupportsQuotaQuery(null),
+        Check(AntigravityCliQuota.QuotaArguments("agy 1.5.22") == "usage --json" &&
+            AntigravityCliQuota.QuotaArguments("1.6.1\r\n") == "usage --json" &&
+            AntigravityCliQuota.QuotaArguments("agy 1.5.21") == "-p /usage --output-format json" &&
+            AntigravityCliQuota.QuotaArguments("1.1.11\r\n") == "-p /usage --output-format json" &&
+            AntigravityCliQuota.QuotaArguments("1.1.10") == null &&
+            AntigravityCliQuota.QuotaArguments(null) == null,
             "Antigravity CLI: only versions with a documented read-only quota query are used");
+        VerifyBackgroundQuotaCli();
     }
+
+    private static void VerifyBackgroundQuotaCli()
+    {
+        string fixture = typeof(AdditionalUsageQa).Assembly.Location;
+        string originalDesktop = DesktopName();
+        IntPtr probe = CreateDesktop("UsagePeek-Qa-" + Guid.NewGuid().ToString("N"),
+            IntPtr.Zero, IntPtr.Zero, 0, 2, IntPtr.Zero);
+        if (probe == IntPtr.Zero)
+        {
+            int error = Marshal.GetLastWin32Error();
+            Check(error == 5 && AntigravityCliQuota.Read(fixture, CancellationToken.None) == null,
+                "Antigravity CLI: restricted session refuses the desktop and skips the query (Win32 " + error + ")");
+            return;
+        }
+        CloseDesktop(probe);
+        SourceQuotaSnapshot background = AntigravityCliQuota.Read(fixture, CancellationToken.None);
+        Check(background != null && background.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours) != null &&
+            originalDesktop.Length != 0 && DesktopName() == originalDesktop,
+            "Antigravity CLI: version, usage and its helper run off the user desktop, leaving the caller unchanged");
+
+        string previous = Environment.GetEnvironmentVariable("USAGEPEEK_QA_CLI_REPLY");
+        try
+        {
+            Environment.SetEnvironmentVariable("USAGEPEEK_QA_CLI_REPLY", "fail");
+            Check(AntigravityCliQuota.Read(fixture, CancellationToken.None) == null,
+                "Antigravity CLI: ignore valid output from a failed command");
+            Environment.SetEnvironmentVariable("USAGEPEEK_QA_CLI_REPLY", "stall");
+            using (var stop = new CancellationTokenSource(250))
+            {
+                bool canceled = false;
+                try { AntigravityCliQuota.Read(fixture, stop.Token); }
+                catch (OperationCanceledException) { canceled = true; }
+                Check(canceled, "Antigravity CLI: a pending background query can be canceled");
+            }
+            var elapsed = Stopwatch.StartNew();
+            Check(AntigravityCliQuota.Read(fixture, CancellationToken.None) == null &&
+                elapsed.ElapsedMilliseconds >= 3900 && elapsed.ElapsedMilliseconds < 9000,
+                "Antigravity CLI: version timeout cancels the stalled command without retrying in the foreground");
+        }
+        finally { Environment.SetEnvironmentVariable("USAGEPEEK_QA_CLI_REPLY", previous); }
+    }
+
+    // Reuse this test executable as a local CLI fixture. Never start a real shell or contact AGY.
+    private static int SimulateQuotaCli(string[] arguments)
+    {
+        string desktop = DesktopName();
+        if (!desktop.StartsWith("UsagePeek-Quota-", StringComparison.Ordinal)) return 1;
+        string mode = Environment.GetEnvironmentVariable("USAGEPEEK_QA_CLI_REPLY");
+        if (arguments.SequenceEqual(new[] { "--version" }))
+        {
+            if (mode == "stall") Thread.Sleep(12000);
+            Console.WriteLine("agy 1.6.1");
+            return 0;
+        }
+        if (arguments.SequenceEqual(new[] { "--quota-helper" }))
+        {
+            Console.WriteLine(desktop);
+            return 0;
+        }
+        if (!arguments.SequenceEqual(new[] { "usage", "--json" })) return 1;
+        var helper = new ProcessStartInfo(typeof(AdditionalUsageQa).Assembly.Location, "--quota-helper")
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+        };
+        using (Process child = Process.Start(helper))
+        {
+            if (!child.WaitForExit(4000) || child.ExitCode != 0 || child.StandardOutput.ReadLine() != desktop) return 1;
+        }
+        Console.Error.WriteLine("Fixture diagnostic, not quota JSON");
+        Console.Write(new string(' ', 16384)); // More than one pipe buffer.
+        Console.WriteLine("{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"data\":{\"groups\":[" +
+            "{\"buckets\":[{\"id\":\"gemini-5h\",\"remaining_fraction\":0.42}]}]}}}");
+        return mode == "fail" ? 1 : 0;
+    }
+
+    private static string DesktopName()
+    {
+        var name = new StringBuilder(256);
+        int needed;
+        return GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, name, name.Capacity * 2, out needed)
+            ? name.ToString() : string.Empty;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr security);
+
+    [DllImport("user32.dll")]
+    private static extern bool CloseDesktop(IntPtr desktop);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetThreadDesktop(uint threadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder name, int size, out int needed);
 
     private static void VerifyAntigravityQuotaSourceSelection()
     {
@@ -465,7 +583,9 @@ internal static class AdditionalUsageQa
     private static void VerifyAntigravityRefreshRecovery()
     {
         DateTime now = LocalNoonUtc(Day);
-        const string desktop = "{\"response\":{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.68}]}]}}";
+        const string desktop = "{\"response\":{\"groups\":[{\"buckets\":[" +
+            "{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.68}," +
+            "{\"bucketId\":\"3p-weekly\",\"remainingFraction\":0.40}]}]}}";
         const string cli = "{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"data\":{\"groups\":[{\"buckets\":[" +
             "{\"id\":\"gemini-5h\",\"remaining_fraction\":0.5205}]}]}}}";
         SourceQuotaSnapshot saved = SourceQuotaStatusLine.ParseAntigravityDesktop(null, desktop, now);
@@ -477,7 +597,7 @@ internal static class AdditionalUsageQa
         int desktopCalls = 0;
         int cliCalls = 0;
         int saves = 0;
-        Func<SourceQuotaSnapshot> read = () => SourceQuotaStatusLine.ReadAntigravityQuota(() => online, delegate
+        Func<CancellationToken, SourceQuotaSnapshot> read = token => SourceQuotaStatusLine.ReadAntigravityQuota(() => online, delegate
         {
             desktopCalls++;
             return desktopResult;
@@ -494,16 +614,35 @@ internal static class AdditionalUsageQa
         Func<SourceQuotaSnapshot> refresh = () => SourceQuotaStatusLine.RefreshAntigravityAsync(
             CancellationToken.None, read, () => saved, save).GetAwaiter().GetResult();
 
+        bool startupStale = SourceQuotaStatusLine.IsAntigravityQuotaStale(cached.ObservedAtUtc);
+        UsageSnapshot geminiCache = cached.GetAntigravityGroup(AntigravityQuotaGroup.Gemini, startupStale);
+        UsageSnapshot claudeCache = cached.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt, startupStale);
+        Check(geminiCache.IsStale && claudeCache.IsStale && geminiCache.FetchedAtUtc == now &&
+            claudeCache.FetchedAtUtc == now && geminiCache.Primary.RemainingPercentExact == 68m &&
+            claudeCache.Secondary.RemainingPercentExact == 40m,
+            "Antigravity pet: both startup cache groups preserve their percentage and are pending sync");
         Check(refresh() == null && refresh() == null && desktopCalls == 0 && cliCalls == 0 && saves == 0 && saved == cached,
             "Antigravity refresh: repeated offline requests never query providers or replace the snapshot");
         online = true;
         Check(refresh() == null && refresh() == null && desktopCalls == 2 && cliCalls == 0 && saves == 0 && saved == cached,
             "Antigravity refresh: repeated failures on a running desktop keep the snapshot and skip CLI");
-        desktopResult = SourceQuotaStatusLine.ParseAntigravityDesktop(null, desktop, now.AddSeconds(30));
+        DateTime recoveredAt = now.AddSeconds(30).AddTicks(1234);
+        desktopResult = SourceQuotaStatusLine.ParseAntigravityDesktop(null, desktop, recoveredAt);
         SourceQuotaSnapshot recovered = refresh();
-        Check(recovered != null && recovered.ObservedAtUtc == now.AddSeconds(30) &&
+        Check(recovered != null && recovered.ObservedAtUtc == recoveredAt &&
             desktopCalls == 3 && cliCalls == 0 && saves == 1,
             "Antigravity refresh: the next successful desktop response updates the cache without CLI");
+        var json = new JavaScriptSerializer();
+        SourceQuotaSnapshot cacheReread = json.Deserialize<SourceQuotaSnapshot>(json.Serialize(recovered));
+        Check(!SourceQuotaStatusLine.IsAntigravityQuotaStale(cacheReread.ObservedAtUtc) &&
+            SourceQuotaStatusLine.IsAntigravityQuotaStale(cached.ObservedAtUtc),
+            "Antigravity pet: a reread preserves the live status at cache precision, even if an older poll completes late");
+
+        online = false;
+        Check(refresh() == null && refresh() == null && saved == recovered &&
+            SourceQuotaStatusLine.IsAntigravityQuotaStale(cacheReread.ObservedAtUtc),
+            "Antigravity pet: offline failures mark the last observation pending without replacing its cache");
+        online = true;
         desktopResult = null;
         desktopRunning = false;
         cliResult = SourceQuotaStatusLine.ParseAntigravityCli(cli, now.AddMinutes(1));
@@ -512,6 +651,167 @@ internal static class AdditionalUsageQa
             refreshed.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours).RemainingPercent == 52.05m &&
             desktopCalls == 4 && cliCalls == 1 && saves == 2,
             "Antigravity refresh: a manual request can save a new CLI sample after the desktop exits");
+        Check(!SourceQuotaStatusLine.IsAntigravityQuotaStale(refreshed.ObservedAtUtc),
+            "Antigravity pet: a successful retry clears the pending state");
+
+        bool canceled = false;
+        try
+        {
+            SourceQuotaStatusLine.RefreshAntigravityAsync(CancellationToken.None,
+                delegate { throw new OperationCanceledException(); }, () => saved, save).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) { canceled = true; }
+        Check(canceled && !SourceQuotaStatusLine.IsAntigravityQuotaStale(refreshed.ObservedAtUtc),
+            "Antigravity pet: canceling a refresh does not turn a live sample into a pending sample");
+
+        desktopRunning = true;
+        desktopResult = SourceQuotaStatusLine.ParseAntigravityDesktop(
+            "{\"userStatus\":{\"planStatus\":{\"planInfo\":{\"planName\":\"Google AI Pro\"}}}}", null, now.AddMinutes(2));
+        SourceQuotaSnapshot planOnlyMerged = refresh();
+        Check(planOnlyMerged != null && planOnlyMerged.ObservedAtUtc == refreshed.ObservedAtUtc &&
+            planOnlyMerged.PlanObservedAtUtc == now.AddMinutes(2) &&
+            SourceQuotaStatusLine.IsAntigravityQuotaStale(planOnlyMerged.ObservedAtUtc),
+            "Antigravity pet: an updated plan alone keeps the earlier quota observation pending");
+    }
+
+    private static void VerifyOverlappingAntigravityRefreshes()
+    {
+        DateTime observed = LocalNoonUtc(Day);
+        SourceQuotaSnapshot live = SourceQuotaStatusLine.ParseAntigravityDesktop(null,
+            "{\"response\":{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.65}]}]}}",
+            observed);
+        SourceQuotaSnapshot plan = SourceQuotaStatusLine.ParseAntigravityDesktop(
+            "{\"userStatus\":{\"planStatus\":{\"planInfo\":{\"planName\":\"Google AI Pro\"}}}}", null, observed.AddMinutes(1));
+        SourceQuotaSnapshot cached = null;
+        int saves = 0;
+        Action<SourceQuotaSnapshot> save = snapshot =>
+        {
+            cached = SourceQuotaStatusLine.MergeAntigravitySnapshot(cached, snapshot) ?? cached;
+            saves++;
+        };
+        foreach (SourceQuotaSnapshot reply in new[] { live, null, plan })
+        {
+            int calls = 0;
+            int savedBefore = saves;
+            using (var started = new ManualResetEventSlim(false))
+            using (var release = new ManualResetEventSlim(false))
+            using (var canceled = new CancellationTokenSource())
+            {
+                Func<CancellationToken, SourceQuotaSnapshot> read = delegate
+                {
+                    Interlocked.Increment(ref calls);
+                    started.Set();
+                    if (!release.Wait(5000)) throw new TimeoutException();
+                    return reply;
+                };
+                Func<CancellationToken, Task<SourceQuotaSnapshot>> refresh = token =>
+                    SourceQuotaStatusLine.RefreshAntigravityAsync(token, read, () => cached, save);
+                Task<SourceQuotaSnapshot> first = refresh(CancellationToken.None);
+                if (!started.Wait(5000)) throw new TimeoutException();
+                Task<SourceQuotaSnapshot> second = refresh(CancellationToken.None);
+                Task<SourceQuotaSnapshot> leaving = refresh(canceled.Token);
+                canceled.Cancel();
+                release.Set();
+                Task.WaitAll(first, second);
+                try { leaving.GetAwaiter().GetResult(); }
+                catch (OperationCanceledException) { }
+                Check(leaving.IsCanceled && calls == 1 && first.Result == second.Result &&
+                    first.Result == (reply == null ? null : cached) && saves - savedBefore == (reply == null ? 0 : 1) &&
+                    SourceQuotaStatusLine.IsAntigravityQuotaStale(observed) == (reply != live),
+                    "AGY overlapping requests share one " +
+                    (reply == null ? "failed" : reply == plan ? "plan-only" : "successful") +
+                    " read while a departing waiter cancels independently");
+            }
+        }
+        using (var owner = new CancellationTokenSource())
+        using (var release = new ManualResetEventSlim(false))
+        {
+            int retries = 0;
+            Task<SourceQuotaSnapshot> first = SourceQuotaStatusLine.RefreshAntigravityAsync(owner.Token,
+                delegate { release.Wait(5000); return null; }, () => cached, save);
+            Task<SourceQuotaSnapshot> next = SourceQuotaStatusLine.RefreshAntigravityAsync(CancellationToken.None,
+                delegate { retries++; return live; }, () => cached, save);
+            owner.Cancel();
+            release.Set();
+            try { first.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { }
+            Check(next.GetAwaiter().GetResult() != null && first.IsCanceled && retries == 1 &&
+                !SourceQuotaStatusLine.IsAntigravityQuotaStale(observed),
+                "canceling the AGY reader lets a waiting manual refresh collect its own sample");
+        }
+        using (var started = new ManualResetEventSlim(false))
+        {
+            int savedBefore = saves;
+            SourceQuotaSnapshot previous = cached;
+            Task<SourceQuotaSnapshot> interrupted = SourceQuotaStatusLine.RefreshAntigravityAsync(
+                CancellationToken.None, token =>
+                {
+                    started.Set();
+                    if (!token.WaitHandle.WaitOne(5000)) throw new TimeoutException();
+                    token.ThrowIfCancellationRequested();
+                    return live;
+                }, () => cached, save);
+            if (!started.Wait(5000)) throw new TimeoutException();
+            SourceQuotaStatusLine.MarkAntigravityOffline();
+            SourceQuotaStatusLine.MarkAntigravityOffline();
+            Check(interrupted.GetAwaiter().GetResult() == null && savedBefore == saves && previous == cached &&
+                SourceQuotaStatusLine.IsAntigravityQuotaStale(observed),
+                "disconnect cancels an in-flight AGY query without overwriting the last observation");
+            SourceQuotaSnapshot recovered = SourceQuotaStatusLine.RefreshAntigravityAsync(CancellationToken.None,
+                token => live, () => cached, save).GetAwaiter().GetResult();
+            Check(recovered != null && saves == savedBefore + 1 && !SourceQuotaStatusLine.IsAntigravityQuotaStale(observed),
+                "a manual AGY read after reconnect has a fresh cancellation token and confirms the cache");
+        }
+    }
+
+    private static void VerifyUsagePolling()
+    {
+        long now = 0;
+        var schedule = new UsageRefreshSchedule(() => now);
+        const long tenMinutes = 600000;
+        Check(!schedule.TryBeginPoll(false) && schedule.TryBeginPoll(true) && !schedule.TryBeginPoll(true),
+            "Usage polling: offline startup waits for connectivity, then starts one combined refresh");
+        Check(UsageRefreshPolicy.Interval.TotalMilliseconds == tenMinutes &&
+            UsageRefreshPolicy.IntervalMilliseconds == tenMinutes,
+            "Usage polling: the cache and all-source deadline share the ten-minute policy");
+        long creditsCycle = schedule.DeadlineMilliseconds;
+        now = tenMinutes - 3500;
+        Check(schedule.IsCurrentCycle(creditsCycle) && !schedule.TryBeginPoll(true) && schedule.NextCheckMilliseconds == 3500,
+            "Usage polling: a local network check cannot start a query early or skip the deadline");
+        now = tenMinutes;
+        Check(schedule.TryBeginPoll(true) && !schedule.TryBeginPoll(true),
+            "Usage polling: one query at ten minutes, even with a simultaneous network event");
+        Check(!schedule.IsCurrentCycle(creditsCycle),
+            "Usage polling: late AGY credit replies from the previous cycle do not skip this refresh");
+        now += tenMinutes - 1;
+        Check(!schedule.TryBeginPoll(true), "Usage polling: a failed query does not cause a retry loop");
+        schedule.RecordAttempt();
+        now += 1;
+        Check(!schedule.TryBeginPoll(true), "Usage polling: a manual refresh replaces the pending automatic one");
+        now += tenMinutes - 1;
+        Check(schedule.TryBeginPoll(true), "Usage polling: ten minutes after the manual request, polling resumes");
+
+        now += 4000;
+        Check(!schedule.TryBeginPoll(false) && schedule.NextCheckMilliseconds == 15000,
+            "Usage polling: offline only checks local connectivity");
+        now += 4 * tenMinutes;
+        Check(!schedule.TryBeginPoll(false) && !schedule.TryBeginPoll(false) &&
+            schedule.TryBeginPoll(true) && !schedule.TryBeginPoll(true),
+            "Usage polling: a long outage results in one reconnect refresh, without queued catch-up calls");
+        now += 1000;
+        schedule.Pause();
+        Check(schedule.TryBeginPoll(true) && !schedule.TryBeginPoll(true),
+            "Usage polling: even a short disconnect between checks prompts one refresh after reconnect");
+        now += tenMinutes - 1;
+        Check(!schedule.TryBeginPoll(true), "Usage polling: reconnect starts a new interval");
+        now++;
+        Check(schedule.TryBeginPoll(true), "Usage polling: the next ten-minute deadline fires after recovery");
+        schedule.Pause();
+        schedule.RecordAttempt();
+        Check(!schedule.TryBeginPoll(true), "Usage polling: manual recovery consumes the pending reconnect refresh");
+        now += 18 * tenMinutes;
+        Check(schedule.TryBeginPoll(true) && !schedule.TryBeginPoll(true),
+            "Usage polling: waking from sleep never replays missed intervals");
     }
 
     private static void VerifyAntigravityPlan()

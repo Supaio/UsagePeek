@@ -47,13 +47,25 @@ namespace UsagePeek
         private const int UlwAlpha = 0x00000002;
         private const byte AcSrcOver = 0x00;
         private const byte AcSrcAlpha = 0x01;
+        private const int WsExTopMost = 0x00000008;
+        private const int WsExTransparent = 0x00000020;
+        private const int WsExNoActivate = 0x08000000;
+        private const int WsPopup = unchecked((int)0x80000000u);
+        private const int WmMouseActivate = 0x0021;
+        private const int MaNoActivate = 3;
+        private const int SwHide = 0;
+        private const int SwShowNoActivate = 4;
+        private const string StaleTooltipStatusText = "待同步";
+        private static readonly Color StaleTooltipFillColor = Color.FromArgb(236, 22, 26, 36);
+        private static readonly Color StaleTooltipBorderColor = Color.FromArgb(46, 255, 255, 255);
+        private static readonly Color StaleTooltipTextColor = Color.FromArgb(234, 238, 246);
+        private static readonly Color StaleTooltipAmberColor = Color.FromArgb(219, 181, 124);
         private const int PetDesignHeight = 210;
         private const int WindowDesignWidth = 220;
         private const int WindowDesignHeight = 310;
         private const int ClawdWindowDesignHeight = 253;
         private const int PetHintDesignHeight = 20;
         private const int PettingAnimationDurationMilliseconds = 960;
-        private const int PettingStrokeCount = 3;
         private const int PettingGestureTimeoutMilliseconds = 700;
         private const int PettingTriggerCooldownMilliseconds = 1050;
         private const int PettingMinimumStrokeDesignPixels = 14;
@@ -66,6 +78,9 @@ namespace UsagePeek
         private const int HappyMoodDurationMilliseconds = 6000;
         private const int ResetFallbackMinimumDropPercent = 50;
         private const double RoamingDesignPixelsPerSecond = 30d;
+        private const double WalkStartDurationSeconds = 0.24d;
+        private const double WalkStopDurationSeconds = 0.42d;
+        private const double ClawdTransitionDurationSeconds = 0.16d;
         private const double FrogGlanceFirstDelay = 5d;
         private const double FrogGlanceTurnSeconds = .16d;
         private const double FrogGlanceReturnStart = .64d;
@@ -113,6 +128,22 @@ namespace UsagePeek
         private double frogGlanceTime = -FrogGlanceFirstDelay;
         private float walkingBlend;
         private float workingBlend;
+        private float nervousBlend;
+        private float happyBlend;
+        private double walkStartTime = -1d;
+        private double walkStopTime = -1d;
+        private float walkStopStrength;
+        private double walkElapsedSeconds;
+        private float lastLocalWalkSpeed;
+        private float inertiaX;
+        private float inertiaVelX;
+        private float inertiaY;
+        private float inertiaVelY;
+        private float turnImpulse;
+        private float lastGaitSpeedFactor = 1f;
+        private int clawdTransitionKind;
+        private double clawdTransitionTime = -1d;
+        private bool previousOutputActive;
         private PetRigAnimation rigAnimation;
         private double roamingFractionalX;
         private double roamingSecondsRemaining;
@@ -133,6 +164,21 @@ namespace UsagePeek
         private UsageSnapshot geminiQuota;
         private UsageSnapshot claudeGptQuota;
         private UsageSnapshot visibleAntigravityQuota;
+        private bool codexIsStale;
+        private DateTime? codexFetchedAtUtc;
+        private bool geminiQuotaStale;
+        private bool claudeGptQuotaStale;
+        private bool bubbleHovered;
+        private Point lastBubbleHoverScreenCursor;
+        private bool staleTooltipVisible;
+        private string cachedStaleTooltipLayoutKey;
+        private StaleTooltipLayout cachedStaleTooltipLayout;
+#if USAGEPEEK_QA
+        private string staleTooltipText;
+        private string staleTooltipPrefixText;
+        private Rectangle staleTooltipBounds;
+#endif
+        private PetStaleTooltipWindow staleTooltip;
 #if USAGEPEEK_QA
         private long presentedFrames;
 #endif
@@ -230,6 +276,9 @@ namespace UsagePeek
             int x, int y, int width, int height, uint flags);
 
         [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr window, int commandShow);
+
+        [DllImport("user32.dll")]
         private static extern IntPtr GetDesktopWindow();
 
         [DllImport("user32.dll")]
@@ -286,9 +335,18 @@ namespace UsagePeek
 
             MouseDown += BeginDrag;
             MouseMove += ContinueDrag;
+            MouseMove += TrackBubbleHover;
             MouseMove += TrackHoverPetting;
             MouseUp += EndDrag;
-            MouseLeave += delegate { ResetPettingGesture(); };
+            MouseLeave += delegate
+            {
+                ResetPettingGesture();
+                if (bubbleHovered)
+                {
+                    bubbleHovered = false;
+                    UpdateStaleTooltip();
+                }
+            };
             InitializeDpiLayout();
         }
 
@@ -303,7 +361,7 @@ namespace UsagePeek
             ApplyUsage(nextPrimaryUsedPercent,
                 nextSecondaryUsedPercent,
                 ReadResetAt(snapshot == null ? null : snapshot.Primary),
-                ReadResetAt(snapshot == null ? null : snapshot.Secondary), false);
+                ReadResetAt(snapshot == null ? null : snapshot.Secondary), false, true);
         }
 
         public void SetCodexTps(bool active, double? tokensPerSecond, bool isPreviousTurn)
@@ -331,14 +389,21 @@ namespace UsagePeek
 
         public void SetAntigravityQuotas(UsageSnapshot gemini, UsageSnapshot claudeGpt)
         {
+            bool nextGeminiStale = gemini != null && gemini.IsStale;
+            bool nextClaudeStale = claudeGpt != null && claudeGpt.IsStale;
             if ((geminiQuota == null ? (DateTime?)null : geminiQuota.FetchedAtUtc) ==
                 (gemini == null ? (DateTime?)null : gemini.FetchedAtUtc) &&
                 (claudeGptQuota == null ? (DateTime?)null : claudeGptQuota.FetchedAtUtc) ==
-                (claudeGpt == null ? (DateTime?)null : claudeGpt.FetchedAtUtc)) return;
+                (claudeGpt == null ? (DateTime?)null : claudeGpt.FetchedAtUtc) &&
+                geminiQuotaStale == nextGeminiStale &&
+                claudeGptQuotaStale == nextClaudeStale) return;
             geminiQuota = gemini;
             claudeGptQuota = claudeGpt;
+            geminiQuotaStale = nextGeminiStale;
+            claudeGptQuotaStale = nextClaudeStale;
             if (UpdateTpsPage(tpsRotationClock.ElapsedMilliseconds) && Visible && !dragging)
                 ApplyLayeredImage();
+            UpdateStaleTooltip();
         }
 
         public void SetTotalTps(bool active, double? codex, double? antigravity)
@@ -403,6 +468,7 @@ namespace UsagePeek
             visibleTpsCaption = caption;
             visibleAntigravityQuota = antigravity;
             InvalidateUsageBubble();
+            UpdateStaleTooltip();
             return true;
         }
 
@@ -440,12 +506,14 @@ namespace UsagePeek
 
             ApplyUsage(nextPrimaryUsedPercent,
                 nextSecondaryUsedPercent,
-                nextPrimaryReset, nextSecondaryReset, quotaReset);
+                nextPrimaryReset, nextSecondaryReset, quotaReset, false);
         }
 
         private void SetQuotaPresentation(UsageSnapshot snapshot)
         {
             if (snapshot != null) snapshot.NormalizeQuotaWindows();
+            codexIsStale = snapshot != null && snapshot.IsStale;
+            codexFetchedAtUtc = snapshot == null ? (DateTime?)null : snapshot.FetchedAtUtc;
             singleQuotaWindow = snapshot != null && snapshot.Primary == null &&
                 (snapshot.Secondary != null || snapshot.IsProPlan());
             shortQuotaLabel = snapshot != null && snapshot.Primary != null
@@ -524,7 +592,8 @@ namespace UsagePeek
             int? nextSecondaryUsedPercent,
             DateTime? nextPrimaryReset,
             DateTime? nextSecondaryReset,
-            bool quotaReset)
+            bool quotaReset,
+            bool snapMoodBlend)
         {
             primaryUsedPercent = nextPrimaryUsedPercent;
             secondaryUsedPercent = nextSecondaryUsedPercent;
@@ -538,8 +607,14 @@ namespace UsagePeek
             else if (mood != PetMood.Happy)
             {
                 mood = GetPersistentMood();
+                if (snapMoodBlend)
+                {
+                    nervousBlend = mood == PetMood.Nervous ? 1f : 0f;
+                    happyBlend = 0f;
+                }
             }
             ApplyLayeredImage();
+            UpdateStaleTooltip();
         }
 
         public void SetAppearance(PetAppearance value)
@@ -591,7 +666,7 @@ namespace UsagePeek
                 rigAnimation = nextRig;
                 currentClawdAnimation = null;
                 animationSeconds = 0d;
-                walkingBlend = 0f;
+                ResetMotionDynamics(true);
                 frogGlanceTime = -FrogGlanceFirstDelay;
             }
             if (resize) SetScalePercent(petScalePercent);
@@ -629,6 +704,7 @@ namespace UsagePeek
         public void SetAlwaysOnTop(bool enabled)
         {
             TopMost = enabled;
+            if (staleTooltip != null) staleTooltip.SyncTopMost(enabled);
         }
 
         public void SetAutoMoveEnabled(bool enabled)
@@ -636,6 +712,7 @@ namespace UsagePeek
             if (autoMoveEnabled == enabled) return;
             autoMoveEnabled = enabled;
             ResetDesktopMotion();
+            ResetMotionDynamics(false);
             walkingBlend = 0f;
             ApplyLayeredImage();
         }
@@ -669,6 +746,7 @@ namespace UsagePeek
                 Location = ClampToWorkArea(centered, area);
             }
             ApplyLayeredImage();
+            UpdateStaleTooltip();
         }
 
         protected override CreateParams CreateParams
@@ -869,6 +947,58 @@ namespace UsagePeek
             get { return walkingBlend; }
         }
 
+        internal float WorkingBlendForTesting
+        {
+            get { return workingBlend; }
+        }
+
+        internal float WalkStartImpulseForTesting
+        {
+            get { return EvaluateWalkAnticipation(); }
+        }
+
+        internal float WalkStopSettleForTesting
+        {
+            get { return EvaluateWalkStop(); }
+        }
+
+        internal float SecondaryInertiaXForTesting
+        {
+            get { return inertiaX; }
+        }
+
+        internal float SecondaryInertiaYForTesting
+        {
+            get { return inertiaY; }
+        }
+
+        internal float PettingContactForTesting
+        {
+            get { return pettingActive ? PetRigAnimation.EvaluatePettingContact(pettingProgress) : 0f; }
+        }
+
+        internal float GaitSpeedFactorForTesting
+        {
+            get { return lastGaitSpeedFactor; }
+        }
+
+        internal string ClawdAnimationNameForTesting
+        {
+            get { return petAppearance == PetAppearance.Clawd && clawdIdle != null ? SelectClawdAnimation().FileName : null; }
+        }
+
+        internal int ClawdFrameIndexForTesting
+        {
+            get
+            {
+                if (petAppearance != PetAppearance.Clawd || clawdIdle == null) return -1;
+                PetGifAnimation clip = SelectClawdAnimation();
+                double elapsed = currentClawdAnimation == clip && !pettingActive
+                    ? animationSeconds - clawdAnimationStartedAt : 0d;
+                return clip.FrameIndexAt(elapsed);
+            }
+        }
+
         internal long PresentedFramesForTesting
         {
             get { return presentedFrames; }
@@ -926,6 +1056,7 @@ namespace UsagePeek
             {
                 pettingActive = false;
                 pettingProgress = 0f;
+                ResetMotionDynamics(false);
             }
             ApplyLayeredImage();
         }
@@ -937,6 +1068,8 @@ namespace UsagePeek
             mood = value;
             moodAnimationProgress = Math.Max(0f,
                 Math.Min(1f, animationProgress));
+            nervousBlend = value == PetMood.Nervous ? 1f : 0f;
+            happyBlend = value == PetMood.Happy ? 1f : 0f;
             ApplyLayeredImage();
         }
 
@@ -953,6 +1086,33 @@ namespace UsagePeek
         internal bool EnsureVisibleInWorkAreaForTesting(Rectangle area)
         {
             return EnsureVisibleInWorkArea(area);
+        }
+
+        internal bool StaleTooltipVisibleForTesting
+        {
+            get { return staleTooltipVisible; }
+        }
+
+        internal string StaleTooltipTextForTesting
+        {
+            get { return staleTooltipText; }
+        }
+
+        internal Rectangle StaleTooltipBoundsForTesting
+        {
+            get { return staleTooltipBounds; }
+        }
+
+        internal bool StaleTooltipLayeredAppliedForTesting
+        {
+            get { return staleTooltip != null && staleTooltip.LayeredImageApplied; }
+        }
+
+        internal Bitmap RenderStaleTooltipForTesting()
+        {
+            if (!staleTooltipVisible || string.IsNullOrEmpty(staleTooltipPrefixText)) return null;
+            return RenderStaleTooltipBitmap(staleTooltipPrefixText, StaleTooltipStatusText,
+                Math.Max(1f, DpiScaleFactor));
         }
 #endif
 
@@ -994,6 +1154,18 @@ namespace UsagePeek
             ApplyLayeredImage();
         }
 
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            if (staleTooltip != null) staleTooltip.DestroyPopupHandle();
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            if (staleTooltipVisible) UpdateStaleTooltip();
+        }
+
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
@@ -1006,8 +1178,7 @@ namespace UsagePeek
             desktopMotionStopwatch.Reset();
             CompleteQuotaTransition();
             ResetDesktopMotion();
-            walkingBlend = 0f;
-            workingBlend = 0f;
+            ResetMotionDynamics(true);
             frogGlanceTime = -FrogGlanceFirstDelay;
             currentClawdAnimation = null;
             animationDisplayName = null;
@@ -1017,8 +1188,14 @@ namespace UsagePeek
                 desktopMotionStopwatch.Start();
                 desktopMotionTimer.Start();
                 ApplyLayeredImage();
+                UpdateStaleTooltip();
             }
-            else SetCodexTps(false, null, false);
+            else
+            {
+                bubbleHovered = false;
+                HideStaleTooltip();
+                SetCodexTps(false, null, false);
+            }
         }
 
         protected override void OnDpiScaleChanged()
@@ -1031,6 +1208,7 @@ namespace UsagePeek
                 Location = ClampToWorkArea(Location, screen.WorkingArea);
             }
             ApplyLayeredImage();
+            UpdateStaleTooltip();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1084,6 +1262,11 @@ namespace UsagePeek
                 {
                     layeredSurface.Dispose();
                     layeredSurface = null;
+                }
+                if (staleTooltip != null)
+                {
+                    staleTooltip.Dispose();
+                    staleTooltip = null;
                 }
                 renderedImage = null;
                 InvalidateUsageBubble();
@@ -1232,6 +1415,36 @@ namespace UsagePeek
                 IsDesktopForegroundClass(className.ToString());
         }
 
+        private float ForwardSign
+        {
+            get { return petAppearance == PetAppearance.ClaudeGirl ? -1f : 1f; }
+        }
+
+        private void ResetMotionDynamics(bool resetBlends)
+        {
+            walkStartTime = -1d;
+            walkStopTime = -1d;
+            walkStopStrength = 0f;
+            walkElapsedSeconds = 0d;
+            lastLocalWalkSpeed = 0f;
+            inertiaX = 0f;
+            inertiaVelX = 0f;
+            inertiaY = 0f;
+            inertiaVelY = 0f;
+            turnImpulse = 0f;
+            lastGaitSpeedFactor = 1f;
+            clawdTransitionKind = 0;
+            clawdTransitionTime = -1d;
+            if (resetBlends)
+            {
+                walkingBlend = 0f;
+                workingBlend = 0f;
+                nervousBlend = mood == PetMood.Nervous ? 1f : 0f;
+                happyBlend = mood == PetMood.Happy ? 1f : 0f;
+                previousOutputActive = outputActive;
+            }
+        }
+
         private void ResetDesktopMotion()
         {
             desktopActivity = PetActivity.Watching;
@@ -1241,6 +1454,152 @@ namespace UsagePeek
             roamingRestSeconds = 0d;
             if (frogGlanceTime >= 0d)
                 frogGlanceTime = -FrogGlanceFirstDelay;
+        }
+
+        private void PauseRoamingForOverlay()
+        {
+            if (desktopActivity == PetActivity.Walking)
+                TriggerWalkStop(Math.Max(walkingBlend, 0.35f));
+            desktopActivity = PetActivity.Watching;
+            roamingFractionalX = 0d;
+            roamingSecondsRemaining = 0d;
+            roamingRestSeconds = 0d;
+            if (frogGlanceTime >= 0d)
+                frogGlanceTime = -FrogGlanceFirstDelay;
+        }
+
+        private void TriggerWalkStart()
+        {
+            walkStartTime = 0d;
+            walkStopTime = -1d;
+            walkStopStrength = 0f;
+            walkElapsedSeconds = 0d;
+            inertiaVelY += petAppearance == PetAppearance.ChatGptGirl ? 0.9f : 1.3f;
+            if (petAppearance == PetAppearance.Clawd)
+            {
+                clawdTransitionKind = 1;
+                clawdTransitionTime = 0d;
+            }
+        }
+
+        private void TriggerWalkStop(float strength)
+        {
+            float clamped = Math.Max(0f, Math.Min(1f, strength));
+            if (clamped > 0.08f)
+            {
+                walkStartTime = -1d;
+                walkStopTime = 0d;
+                walkStopStrength = clamped;
+                inertiaVelX += ForwardSign * (2.2f * clamped);
+                float settleKick = petAppearance == PetAppearance.PhoebeChibi ? 2.6f
+                    : petAppearance == PetAppearance.ChatGptGirl ? 1.1f : 1.8f;
+                inertiaVelY += settleKick * clamped;
+            }
+            walkElapsedSeconds = 0d;
+            if (petAppearance == PetAppearance.Clawd && !outputActive)
+            {
+                clawdTransitionKind = 2;
+                clawdTransitionTime = 0d;
+            }
+        }
+
+        private double CalculateGaitSpeedFactor(double timeSeconds)
+        {
+            double startRamp = walkElapsedSeconds < 0.18d
+                ? 0.72d + 0.28d * SmoothStep((float)(walkElapsedSeconds / 0.18d))
+                : 1d;
+            double raw;
+            switch (petAppearance)
+            {
+                case PetAppearance.WhaleMaid:
+                    raw = 1.00d + 0.22d * Math.Sin(timeSeconds * 1.05d * Math.PI * 2d - 0.62d);
+                    break;
+                case PetAppearance.PhoebeChibi:
+                    raw = 1.00d - 0.18d * Math.Cos(timeSeconds * 1.55d * Math.PI * 4d);
+                    break;
+                case PetAppearance.ChatGptGirl:
+                    raw = 1.00d + 0.16d * Math.Sin(timeSeconds * 1.05d * Math.PI * 2d - 0.55d);
+                    break;
+                case PetAppearance.ClaudeGirl:
+                    raw = 1.00d - 0.10d * Math.Cos(timeSeconds * 1.45d * Math.PI * 4d);
+                    break;
+                case PetAppearance.MilkFrog:
+                    raw = 1.00d - 0.16d * Math.Cos(timeSeconds * 1.35d * Math.PI * 4d);
+                    break;
+                default:
+                    raw = 1.00d + 0.07d * Math.Sin(timeSeconds * 3.125d * Math.PI * 2d);
+                    break;
+            }
+            return Math.Max(0.65d, Math.Min(1.25d, raw * startRamp));
+        }
+
+        private static void StepDampedSpring(ref float value, ref float velocity,
+            float target, float stiffness, float damping, double elapsed)
+        {
+            if (elapsed <= 0d) return;
+            const double maxStep = 1d / 120d;
+            double remaining = elapsed;
+            while (remaining > 0d)
+            {
+                float dt = (float)(remaining > maxStep ? maxStep : remaining);
+                remaining -= dt;
+                float accel = (target - value) * stiffness - velocity * damping;
+                velocity += accel * dt;
+                value += velocity * dt;
+            }
+            if (Math.Abs(target - value) < 0.0005f && Math.Abs(velocity) < 0.0005f)
+            {
+                value = target;
+                velocity = 0f;
+            }
+        }
+
+        private float EvaluateWalkAnticipation()
+        {
+            if (walkStartTime < 0d || walkStartTime >= WalkStartDurationSeconds) return 0f;
+            float u = (float)(walkStartTime / WalkStartDurationSeconds);
+            return (float)Math.Sin(u * Math.PI) * (1f - 0.35f * u);
+        }
+
+        private float EvaluateWalkStop()
+        {
+            if (walkStopTime < 0d || walkStopTime >= WalkStopDurationSeconds) return 0f;
+            float u = (float)(walkStopTime / WalkStopDurationSeconds);
+            return walkStopStrength * (float)Math.Sin(u * Math.PI) * (1f - 0.45f * u);
+        }
+
+        private int EvaluateClawdBeatDesignOffsetY()
+        {
+            if (clawdTransitionTime < 0d || clawdTransitionTime >= ClawdTransitionDurationSeconds ||
+                pettingActive || mood == PetMood.Happy)
+                return 0;
+            if (clawdTransitionKind == 1) return clawdTransitionTime < 0.09d ? -1 : 0;
+            if (clawdTransitionKind == 2) return clawdTransitionTime < 0.08d ? 1 : 0;
+            if (clawdTransitionKind == 3) return clawdTransitionTime < 0.08d ? -1 : 0;
+            if (clawdTransitionKind == 4) return clawdTransitionTime < 0.07d ? 1 : 0;
+            return 0;
+        }
+
+        private PetMotionDynamics BuildMotionDynamics()
+        {
+            PetMotionDynamics dynamics = new PetMotionDynamics();
+            dynamics.WalkAnticipation = EvaluateWalkAnticipation();
+            dynamics.WalkStop = EvaluateWalkStop();
+            dynamics.InertiaX = inertiaX;
+            dynamics.InertiaY = inertiaY;
+            dynamics.TurnImpulse = turnImpulse;
+            dynamics.NervousBlend = nervousBlend;
+            dynamics.HappyBlend = happyBlend;
+            dynamics.HappyProgress = moodAnimationProgress;
+            dynamics.UseExternalBlends = true;
+            return dynamics;
+        }
+
+        private void SyncClawdClip(PetGifAnimation clip)
+        {
+            if (clip == null || currentClawdAnimation == clip) return;
+            currentClawdAnimation = clip;
+            clawdAnimationStartedAt = animationSeconds;
         }
 
         private void AdvanceDesktopMotion()
@@ -1259,6 +1618,14 @@ namespace UsagePeek
             AdvancePettingAnimation();
             AdvanceMoodAnimation();
             Point cursor = Cursor.Position;
+            if (bubbleHovered &&
+                ((ContextMenuStrip != null && ContextMenuStrip.Visible) ||
+                 (cursor != lastBubbleHoverScreenCursor &&
+                  (!Bounds.Contains(cursor) || !IsQuotaBubblePoint(PointToClient(cursor))))))
+            {
+                bubbleHovered = false;
+                UpdateStaleTooltip();
+            }
             bool paused = dragging || pettingActive || mood == PetMood.Happy ||
                 Bounds.Contains(cursor) ||
                 (ContextMenuStrip != null && ContextMenuStrip.Visible);
@@ -1319,9 +1686,27 @@ namespace UsagePeek
             float previousTilt = watchingTilt;
             bool frogGlancing = petAppearance == PetAppearance.MilkFrog &&
                 frogGlanceTime >= 0d && !pettingActive && mood != PetMood.Happy;
-            float targetTilt = frogGlancing ? watchingTilt : 0f;
+            float targetTilt = 0f;
             bool roomToWalk = workArea.Width > Width + 16 &&
                 workArea.Height >= Height + 16;
+
+            if (outputActive != previousOutputActive)
+            {
+                if (petAppearance == PetAppearance.Clawd && !pettingActive && mood == PetMood.Normal)
+                {
+                    if (outputActive)
+                    {
+                        clawdTransitionKind = 3;
+                        clawdTransitionTime = 0d;
+                    }
+                    else if (desktopActivity != PetActivity.Walking)
+                    {
+                        clawdTransitionKind = 4;
+                        clawdTransitionTime = 0d;
+                    }
+                }
+                previousOutputActive = outputActive;
+            }
 
             if (!autoMoveEnabled || !desktopIsActive || outputActive ||
                 interactionPaused || !roomToWalk || frogGlancing)
@@ -1362,9 +1747,14 @@ namespace UsagePeek
 
                 if (desktopActivity == PetActivity.Walking)
                 {
+                    if (previousActivity != PetActivity.Walking)
+                        TriggerWalkStart();
+                    walkElapsedSeconds += elapsed;
+                    double speedFactor = CalculateGaitSpeedFactor(animationSeconds + elapsed * 0.5d);
+                    lastGaitSpeedFactor = (float)speedFactor;
                     double direction = facingLeft ? -1d : 1d;
                     roamingFractionalX += direction *
-                        RoamingDesignPixelsPerSecond * scale * elapsed;
+                        RoamingDesignPixelsPerSecond * speedFactor * scale * elapsed;
                     int step = (int)roamingFractionalX;
                     roamingFractionalX -= step;
                     Point requested = new Point(Left + step, Top);
@@ -1386,17 +1776,55 @@ namespace UsagePeek
                 }
             }
 
+            if (previousActivity == PetActivity.Walking && desktopActivity != PetActivity.Walking)
+            {
+                TriggerWalkStop(Math.Max(walkingBlend, 0.35f));
+                lastGaitSpeedFactor = 1f;
+            }
+            if (facingLeft != previousFacing)
+            {
+                turnImpulse = Math.Max(-1.3f, Math.Min(1.3f, turnImpulse + ForwardSign * 0.95f));
+            }
+
             watchingTilt += (targetTilt - watchingTilt) *
-                (float)Math.Min(1d, elapsed * 10d);
+                (float)(1d - Math.Exp(-elapsed * 10d));
             if (Math.Abs(targetTilt - watchingTilt) < 0.01f)
             {
                 watchingTilt = targetTilt;
             }
             animationSeconds += elapsed;
+            if (walkStartTime >= 0d)
+            {
+                walkStartTime += elapsed;
+                if (walkStartTime >= WalkStartDurationSeconds) walkStartTime = -1d;
+            }
+            if (walkStopTime >= 0d)
+            {
+                walkStopTime += elapsed;
+                if (walkStopTime >= WalkStopDurationSeconds)
+                {
+                    walkStopTime = -1d;
+                    walkStopStrength = 0f;
+                }
+            }
+            if (clawdTransitionTime >= 0d)
+            {
+                clawdTransitionTime += elapsed;
+                if (clawdTransitionTime >= ClawdTransitionDurationSeconds)
+                {
+                    clawdTransitionTime = -1d;
+                    clawdTransitionKind = 0;
+                }
+            }
+
             if (petAppearance == PetAppearance.MilkFrog && !pettingActive &&
                 mood != PetMood.Happy && desktopActivity != PetActivity.Walking)
             {
-                frogGlanceTime += elapsed;
+                double nextGlance = frogGlanceTime + elapsed;
+                // Wait for walking deceleration to finish before starting a new viewer glance.
+                if (frogGlanceTime < 0d && walkingBlend >= 0.15f && nextGlance >= 0d)
+                    nextGlance = -0.02d;
+                frogGlanceTime = nextGlance;
                 if (frogGlanceTime >= FrogGlanceDuration)
                     frogGlanceTime = -(9d + desktopMotionRandom.NextDouble() * 7d);
             }
@@ -1405,15 +1833,44 @@ namespace UsagePeek
                     (quotaRefreshAnimationSeconds + elapsed) % QuotaRefreshRotationSeconds;
             else
                 AdvanceQuotaTransition(elapsed);
+
             float targetBlend = desktopActivity == PetActivity.Walking ? 1f : 0f;
             walkingBlend += (targetBlend - walkingBlend) *
-                (float)(1d - Math.Exp(-elapsed * 10d));
+                (float)(1d - Math.Exp(-elapsed * 9.5d));
             if (Math.Abs(targetBlend - walkingBlend) < 0.001f) walkingBlend = targetBlend;
+
             float targetWorkBlend = outputActive && !pettingActive &&
                 mood == PetMood.Normal ? 1f : 0f;
             workingBlend += (targetWorkBlend - workingBlend) *
                 (float)(1d - Math.Exp(-elapsed * 7d));
             if (Math.Abs(targetWorkBlend - workingBlend) < 0.001f) workingBlend = targetWorkBlend;
+
+            float targetNervousBlend = mood == PetMood.Nervous && !pettingActive ? 1f : 0f;
+            nervousBlend += (targetNervousBlend - nervousBlend) *
+                (float)(1d - Math.Exp(-elapsed * 6.5d));
+            if (Math.Abs(targetNervousBlend - nervousBlend) < 0.001f) nervousBlend = targetNervousBlend;
+
+            float targetHappyBlend = mood == PetMood.Happy && !pettingActive ? 1f : 0f;
+            happyBlend += (targetHappyBlend - happyBlend) *
+                (float)(1d - Math.Exp(-elapsed * 8d));
+            if (Math.Abs(targetHappyBlend - happyBlend) < 0.001f) happyBlend = targetHappyBlend;
+
+            if (elapsed > 0d)
+            {
+                float currentLocalSpeed = desktopActivity == PetActivity.Walking ? lastGaitSpeedFactor : 0f;
+                float speedDelta = currentLocalSpeed - lastLocalWalkSpeed;
+                inertiaVelX -= ForwardSign * Math.Max(-0.8f, Math.Min(0.8f, speedDelta * 1.4f));
+                lastLocalWalkSpeed = currentLocalSpeed;
+                float targetInertiaX = -ForwardSign * 0.35f * walkingBlend * currentLocalSpeed;
+                StepDampedSpring(ref inertiaX, ref inertiaVelX, targetInertiaX, 42f, 7.6f, elapsed);
+                StepDampedSpring(ref inertiaY, ref inertiaVelY, 0f, 54f, 8.8f, elapsed);
+                turnImpulse *= (float)Math.Exp(-elapsed * 8.5d);
+                if (Math.Abs(turnImpulse) < 0.001f) turnImpulse = 0f;
+            }
+
+            if (petAppearance == PetAppearance.Clawd && clawdIdle != null)
+                SyncClawdClip(SelectClawdAnimation());
+
             if (Location != oldLocation || desktopActivity != previousActivity ||
                 facingLeft != previousFacing ||
                 Math.Abs(watchingTilt - previousTilt) > 0.01f ||
@@ -1487,7 +1944,10 @@ namespace UsagePeek
                 graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 graphics.SmoothingMode = SmoothingMode.HighQuality;
                 graphics.Clear(Color.Transparent);
-                graphics.TranslateTransform((float)roamingFractionalX, 0f);
+                PetGifAnimation clip = petAppearance == PetAppearance.Clawd ? SelectClawdAnimation() : null;
+                // Keep Clawd on exact integer pixel coordinates; never blur pixel blocks with subpixel shifts.
+                float sceneShiftX = clip == null ? (float)roamingFractionalX : 0f;
+                graphics.TranslateTransform(sceneShiftX, 0f);
 
                 float scale = height / (float)DesignHeight;
                 int petBoxSize = Math.Max(1,
@@ -1513,16 +1973,11 @@ namespace UsagePeek
                 }
                 int petBottom = height -
                     ScaleDesign(PetHintDesignHeight, scale);
-                PetGifAnimation clip = petAppearance == PetAppearance.Clawd ? SelectClawdAnimation() : null;
                 Bitmap characterImage;
                 bool mirror = MirrorArtwork;
                 if (clip != null)
                 {
-                    if (currentClawdAnimation != clip)
-                    {
-                        currentClawdAnimation = clip;
-                        clawdAnimationStartedAt = animationSeconds;
-                    }
+                    SyncClawdClip(clip);
                     characterImage = clip.FrameAt(pettingActive ? 0d :
                         animationSeconds - clawdAnimationStartedAt);
                     petWidth = Math.Max(1, (int)Math.Round(characterImage.Width * clip.DesignScale * scale));
@@ -1534,9 +1989,9 @@ namespace UsagePeek
                     int textureWidth = Math.Max(64, Math.Min(512, petWidth));
                     int textureHeight = Math.Max(64, Math.Min(512, petHeight));
                     rigAnimation.ViewerGlance = FrogGlanceAmount;
-                    characterImage = rigAnimation.Render(textureWidth, textureHeight,
+                    characterImage = rigAnimation.RenderWithDynamics(textureWidth, textureHeight,
                         animationSeconds, walkingBlend, mood, pettingActive ? pettingProgress : -1f,
-                        workingBlend);
+                        workingBlend, BuildMotionDynamics());
                 }
                 PettingPose pose = pettingActive
                     ? CalculatePettingPose(pettingProgress)
@@ -1551,13 +2006,31 @@ namespace UsagePeek
                     width / 2 - clip.CenterX * petWidth / characterImage.Width;
                 int petTop = petBottom + ScaleDesign(pose.OffsetY, scale) -
                     (clip == null ? petHeight : clip.GroundY * petHeight / characterImage.Height);
-                if (!pettingActive && walkingBlend > 0f &&
-                    petAppearance == PetAppearance.PhoebeChibi)
+                if (!pettingActive)
                 {
-                    // The seated character scoots with a small hop. Keep the
-                    // bubble fixed while the articulated pose lifts off the ground.
-                    petTop -= ScaleDesign((int)Math.Round(3d * walkingBlend * Math.Abs(
-                        Math.Sin(animationSeconds * 1.55d * Math.PI * 2d))), scale);
+                    if (petAppearance == PetAppearance.PhoebeChibi)
+                    {
+                        float stopSettle = EvaluateWalkStop();
+                        if (walkingBlend > 0f)
+                        {
+                            double hopWave = Math.Sin(animationSeconds * 1.55d * Math.PI * 2d);
+                            double hopLift = 2.6d * walkingBlend * (1f - stopSettle) * hopWave * hopWave;
+                            petTop -= (int)Math.Round(hopLift * scale, MidpointRounding.AwayFromZero);
+                        }
+                        if (stopSettle > 0.001f)
+                        {
+                            petTop += (int)Math.Round(1.4d * stopSettle * scale, MidpointRounding.AwayFromZero);
+                        }
+                    }
+                    else if (petAppearance == PetAppearance.ChatGptGirl && walkingBlend > 0f)
+                    {
+                        double glideFloat = 0.55d + 0.45d * Math.Sin(animationSeconds * 1.05d * Math.PI * 2d - 0.65d);
+                        petTop -= (int)Math.Round(4.2d * walkingBlend * glideFloat * scale, MidpointRounding.AwayFromZero);
+                    }
+                    else if (clip != null)
+                    {
+                        petTop += ScaleDesign(EvaluateClawdBeatDesignOffsetY(), scale);
+                    }
                 }
                 if (clip == null && mood == PetMood.Happy)
                 {
@@ -1574,6 +2047,7 @@ namespace UsagePeek
                 {
                     graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
                     graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                    graphics.SmoothingMode = SmoothingMode.None;
                 }
                 graphics.DrawImage(characterImage,
                     new Rectangle(petLeft, petTop, petWidth, petHeight),
@@ -1593,9 +2067,11 @@ namespace UsagePeek
                 currentSweatAnchor = overlayAnchors[0];
 #endif
                 currentHeadAnchor = overlayAnchors[1];
-                if (clip == null && mood == PetMood.Nervous)
+                if (clip == null && (mood == PetMood.Nervous ||
+                    (nervousBlend > 0.02f && mood != PetMood.Happy && !pettingActive)))
                 {
-                    DrawNervousMood(graphics, sweatAnchor, scale);
+                    DrawNervousMood(graphics, sweatAnchor, scale,
+                        mood == PetMood.Nervous ? Math.Max(0.25f, nervousBlend) : nervousBlend);
                 }
                 else if (clip == null && mood == PetMood.Happy)
                 {
@@ -1619,7 +2095,7 @@ namespace UsagePeek
                 if (pettingActive)
                 {
                     DrawPettingHand(graphics,
-                        currentHeadAnchor.X - (float)roamingFractionalX +
+                        currentHeadAnchor.X - sceneShiftX +
                             (pettingContactXRatio - 0.52f) * 8f * scale,
                         currentHeadAnchor.Y,
                         scale, pettingProgress);
@@ -1771,54 +2247,12 @@ namespace UsagePeek
 
         private static PettingPose CalculatePettingPose(float progress)
         {
-            float strokeProgress = GetPettingStrokeProgress(progress);
-            PettingPose resting = PettingPose.Resting;
-            PettingPose pressed = new PettingPose(1.055f, 0.90f, 2);
-            PettingPose rebound = new PettingPose(0.99f, 1.025f, -3);
-
-            if (strokeProgress <= 0.40f)
-            {
-                return InterpolatePose(resting, pressed,
-                    SmoothStep(strokeProgress / 0.40f));
-            }
-            if (strokeProgress <= 0.58f)
-            {
-                return pressed;
-            }
-            if (strokeProgress <= 0.82f)
-            {
-                return InterpolatePose(pressed, rebound,
-                    SmoothStep((strokeProgress - 0.58f) / 0.24f));
-            }
-            return InterpolatePose(rebound, resting,
-                SmoothStep((strokeProgress - 0.82f) / 0.18f));
-        }
-
-        private static float GetPettingStrokeProgress(float progress)
-        {
-            float clamped = Math.Max(0f, Math.Min(1f, progress));
-            if (clamped >= 1f)
-            {
-                return 1f;
-            }
-
-            float repeated = clamped * PettingStrokeCount;
-            return repeated - (float)Math.Floor(repeated);
-        }
-
-        private static PettingPose InterpolatePose(
-            PettingPose start, PettingPose end, float amount)
-        {
-            return new PettingPose(
-                Interpolate(start.ScaleX, end.ScaleX, amount),
-                Interpolate(start.ScaleY, end.ScaleY, amount),
-                (int)Math.Round(Interpolate(start.OffsetY,
-                    end.OffsetY, amount), MidpointRounding.AwayFromZero));
-        }
-
-        private static float Interpolate(float start, float end, float amount)
-        {
-            return start + ((end - start) * amount);
+            float press, rebound;
+            PetRigAnimation.EvaluatePettingEnvelope(progress, out press, out rebound);
+            float scaleX = 1f + press * 0.055f - rebound * 0.010f;
+            float scaleY = 1f - press * 0.100f + rebound * 0.025f;
+            int offsetY = (int)Math.Round(press * 2f - rebound * 3f, MidpointRounding.AwayFromZero);
+            return new PettingPose(scaleX, scaleY, offsetY);
         }
 
         private static float SmoothStep(float value)
@@ -1830,11 +2264,13 @@ namespace UsagePeek
         private static int CalculateHappyBounce(float progress)
         {
             float clamped = Math.Max(0f, Math.Min(1f, progress));
-            float fade = clamped > 0.84f
+            float fade = clamped < 0.06f
+                ? SmoothStep(clamped / 0.06f)
+                : clamped > 0.84f
                 ? 1f - SmoothStep((clamped - 0.84f) / 0.16f)
                 : 1f;
-            return (int)Math.Round(-3f * fade * Math.Abs(
-                Math.Sin(clamped * Math.PI * 12d)),
+            float wave = (float)Math.Sin(clamped * Math.PI * 12d);
+            return (int)Math.Round(-3.5f * fade * wave * wave,
                 MidpointRounding.AwayFromZero);
         }
 
@@ -1863,21 +2299,7 @@ namespace UsagePeek
                 return;
             }
 
-            float strokeProgress = GetPettingStrokeProgress(progress);
-            float contactAmount;
-            if (strokeProgress <= 0.40f)
-            {
-                contactAmount = SmoothStep(strokeProgress / 0.40f);
-            }
-            else if (strokeProgress <= 0.58f)
-            {
-                contactAmount = 1f;
-            }
-            else
-            {
-                contactAmount = 1f - SmoothStep(
-                    (strokeProgress - 0.58f) / 0.42f);
-            }
+            float contactAmount = PetRigAnimation.EvaluatePettingContact(progress);
             float verticalOffset = -14f * (1f - contactAmount);
 
             int alpha = Math.Max(0, Math.Min(255,
@@ -1925,8 +2347,10 @@ namespace UsagePeek
         }
 
         private void DrawNervousMood(
-            Graphics graphics, PointF anchor, float scale)
+            Graphics graphics, PointF anchor, float scale, float intensity)
         {
+            float clamped = Math.Max(0f, Math.Min(1f, intensity));
+            if (clamped <= 0.01f) return;
             float centerX = anchor.X;
             float width = Math.Max(4f, 12f * scale);
             float height = Math.Max(6f, 18f * scale);
@@ -1934,18 +2358,18 @@ namespace UsagePeek
             float outward = petAppearance == PetAppearance.PhoebeChibi ? 1f : -1f;
 
             DrawSweatDrop(graphics, centerX, top,
-                width, height, 235);
+                width, height, (int)Math.Round(235f * clamped));
             if (GetHighestUsedPercent() >= 95)
             {
                 DrawSweatDrop(graphics,
                     centerX + (outward * 10f * scale),
                     top + (13f * scale),
                     Math.Max(3f, 7f * scale),
-                    Math.Max(4f, 10f * scale), 210);
+                    Math.Max(4f, 10f * scale), (int)Math.Round(210f * clamped));
             }
 
             using (Pen stress = new Pen(
-                Color.FromArgb(225, 251, 113, 133),
+                Color.FromArgb((int)Math.Round(225f * clamped), 251, 113, 133),
                 Math.Max(1f, 1.4f * scale)))
             {
                 stress.StartCap = LineCap.Round;
@@ -2277,8 +2701,12 @@ namespace UsagePeek
         {
             UsageSnapshot provider = visibleAntigravityQuota;
             bool single = VisibleSingleQuotaWindow;
+            string providerName = provider == null ? "Codex" :
+                provider == geminiQuota ? "AGY · Gemini" : "AGY · CG";
             string shortLabel = provider == null ? shortQuotaLabel : "5h";
             string weeklyLabel = provider == null ? secondaryQuotaLabel : "7d";
+            using (Font providerFont = new Font("Segoe UI", Math.Max(4f, 8.6f * scale),
+                FontStyle.Bold, GraphicsUnit.Pixel))
             using (Font labelFont = new Font("Segoe UI",
                 Math.Max(4.5f, 10.5f * scale), FontStyle.Bold,
                 GraphicsUnit.Pixel))
@@ -2312,7 +2740,7 @@ namespace UsagePeek
                 float dateLeft = textLeft + labelWidth + columnGap;
                 float rowHeight = Math.Max(labelFont.GetHeight(graphics), dateFont.GetHeight(graphics));
                 float rowSpacing = 3f * scale;
-                float headerHeight = provider == null ? 0f : 11f * scale;
+                float headerHeight = 11f * scale;
                 float blockHeight = headerHeight + (single ? rowHeight : rowHeight * 2f + rowSpacing);
                 float firstRowTop = (pill.Height - blockHeight) / 2f;
                 using (Bitmap textImage = new Bitmap(pill.Width, pill.Height,
@@ -2324,19 +2752,11 @@ namespace UsagePeek
                         textGraphics.TextRenderingHint = graphics.TextRenderingHint;
                         textGraphics.CompositingQuality = graphics.CompositingQuality;
                         textGraphics.PixelOffsetMode = graphics.PixelOffsetMode;
-                        if (provider != null)
-                        {
-                            using (Font providerFont = new Font("Segoe UI", Math.Max(4f, 8.6f * scale),
-                                FontStyle.Bold, GraphicsUnit.Pixel))
-                            {
-                                format.Alignment = StringAlignment.Center;
-                                string name = provider == geminiQuota ? "AGY · Gemini" : "AGY · CG";
-                                textGraphics.DrawString(name, providerFont, dateBrush,
-                                    new RectangleF(0, firstRowTop, pill.Width, headerHeight), format);
-                                format.Alignment = StringAlignment.Near;
-                            }
-                            firstRowTop += headerHeight;
-                        }
+                        format.Alignment = StringAlignment.Center;
+                        textGraphics.DrawString(providerName, providerFont, dateBrush,
+                            new RectangleF(0, firstRowTop, pill.Width, headerHeight), format);
+                        format.Alignment = StringAlignment.Near;
+                        firstRowTop += headerHeight;
                         if (!single)
                         {
                             textGraphics.DrawString(shortLabel, labelFont, labelBrush,
@@ -2842,6 +3262,359 @@ namespace UsagePeek
             }
         }
 
+        private void TrackBubbleHover(object sender, MouseEventArgs e)
+        {
+            if (dragging || e.Button != MouseButtons.None ||
+                (ContextMenuStrip != null && ContextMenuStrip.Visible))
+            {
+                if (bubbleHovered)
+                {
+                    bubbleHovered = false;
+                    UpdateStaleTooltip();
+                }
+                return;
+            }
+
+            bool nextHover = IsQuotaBubblePoint(e.Location);
+            if (nextHover)
+            {
+                lastBubbleHoverScreenCursor = Cursor.Position;
+            }
+            if (nextHover != bubbleHovered || (nextHover && !staleTooltipVisible))
+            {
+                bubbleHovered = nextHover;
+                UpdateStaleTooltip();
+            }
+        }
+
+        private bool IsQuotaBubblePoint(Point point)
+        {
+            if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return false;
+            float scale = ClientSize.Height / (float)DesignHeight;
+            Rectangle capsule = GetQuotaCapsuleBounds(ClientSize.Width, scale);
+            if (!capsule.Contains(point)) return false;
+            float radius = capsule.Height / 2f;
+            if (radius <= 0f || capsule.Width <= capsule.Height) return true;
+            float centerY = capsule.Top + radius;
+            float leftCenterX = capsule.Left + radius;
+            float rightCenterX = capsule.Right - radius;
+            float dx = 0f;
+            if (point.X < leftCenterX) dx = leftCenterX - point.X;
+            else if (point.X > rightCenterX) dx = point.X - rightCenterX;
+            float dy = point.Y - centerY;
+            return dx * dx + dy * dy <= radius * radius;
+        }
+
+        private bool TryGetVisibleStaleInfo(out DateTime? fetchedAtUtc)
+        {
+            fetchedAtUtc = null;
+            if (combinedTpsMode && visibleTpsText != null)
+            {
+                return false;
+            }
+            if (visibleAntigravityQuota != null)
+            {
+                if (!visibleAntigravityQuota.IsStale) return false;
+                fetchedAtUtc = visibleAntigravityQuota.FetchedAtUtc;
+                return true;
+            }
+            if (!codexIsStale) return false;
+            fetchedAtUtc = codexFetchedAtUtc;
+            return true;
+        }
+
+        private static string FormatStaleSyncTime(DateTime? fetchedAtUtc)
+        {
+            if (!fetchedAtUtc.HasValue) return "--:--";
+            DateTime value = fetchedAtUtc.Value;
+            if (value == DateTime.MinValue || value == DateTime.MaxValue) return "--:--";
+            DateTime utc = value.Kind == DateTimeKind.Local
+                ? value.ToUniversalTime()
+                : DateTime.SpecifyKind(value, DateTimeKind.Utc);
+            if (utc.Year <= 1970) return "--:--";
+            return utc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture);
+        }
+
+        private void HideStaleTooltip()
+        {
+            staleTooltipVisible = false;
+#if USAGEPEEK_QA
+            staleTooltipText = null;
+            staleTooltipPrefixText = null;
+            staleTooltipBounds = Rectangle.Empty;
+#endif
+            if (staleTooltip != null) staleTooltip.Hide();
+        }
+
+        private void UpdateStaleTooltip()
+        {
+            if (IsDisposed || Disposing || !bubbleHovered || dragging ||
+                (ContextMenuStrip != null && ContextMenuStrip.Visible))
+            {
+                HideStaleTooltip();
+                return;
+            }
+
+            DateTime? fetchedAtUtc;
+            if (!TryGetVisibleStaleInfo(out fetchedAtUtc))
+            {
+                HideStaleTooltip();
+                return;
+            }
+
+            string prefixText = "上次同步 " + FormatStaleSyncTime(fetchedAtUtc) + " · ";
+            float dpiScale = Math.Max(1f, DpiScaleFactor);
+            StaleTooltipLayout layout = GetCachedStaleTooltipLayout(prefixText, StaleTooltipStatusText, dpiScale);
+
+            float petScale = ClientSize.Height / (float)DesignHeight;
+            Rectangle capsule = GetQuotaCapsuleBounds(ClientSize.Width, petScale);
+            Rectangle capsuleScreen = new Rectangle(
+                Left + capsule.Left, Top + capsule.Top, capsule.Width, capsule.Height);
+            int gap = Math.Max(4, (int)Math.Round(6f * dpiScale, MidpointRounding.AwayFromZero));
+            int margin = Math.Max(4, (int)Math.Round(4f * dpiScale, MidpointRounding.AwayFromZero));
+            Rectangle workArea = Screen.FromRectangle(Bounds).WorkingArea;
+
+            int minX = workArea.Left + margin;
+            int maxX = workArea.Right - layout.PillWidth - margin;
+            int minY = workArea.Top + margin;
+            int maxY = workArea.Bottom - layout.PillHeight - margin;
+
+            int pillX = capsuleScreen.Left + (capsuleScreen.Width - layout.PillWidth) / 2;
+            if (maxX >= minX)
+            {
+                pillX = Math.Max(minX, Math.Min(pillX, maxX));
+            }
+            else
+            {
+                pillX = Math.Max(workArea.Left, Math.Min(pillX, workArea.Right - layout.PillWidth));
+            }
+
+            int aboveY = capsuleScreen.Top - gap - layout.PillHeight;
+            int belowY = capsuleScreen.Bottom + gap;
+            int pillY;
+            if (aboveY >= minY && aboveY <= maxY)
+            {
+                pillY = aboveY;
+            }
+            else if (belowY >= minY && belowY <= maxY)
+            {
+                pillY = belowY;
+            }
+            else if (belowY >= workArea.Top && belowY + layout.PillHeight <= workArea.Bottom)
+            {
+                pillY = belowY;
+            }
+            else if (aboveY >= workArea.Top && aboveY + layout.PillHeight <= workArea.Bottom)
+            {
+                pillY = aboveY;
+            }
+            else
+            {
+                int spaceAbove = capsuleScreen.Top - workArea.Top;
+                int spaceBelow = workArea.Bottom - capsuleScreen.Bottom;
+                pillY = spaceBelow >= spaceAbove ? belowY : aboveY;
+                if (maxY >= minY)
+                {
+                    pillY = Math.Max(minY, Math.Min(pillY, maxY));
+                }
+                else
+                {
+                    pillY = Math.Max(workArea.Top, Math.Min(pillY, workArea.Bottom - layout.PillHeight));
+                }
+            }
+
+            staleTooltipVisible = true;
+#if USAGEPEEK_QA
+            staleTooltipPrefixText = prefixText;
+            staleTooltipText = prefixText + StaleTooltipStatusText;
+            staleTooltipBounds = new Rectangle(pillX, pillY, layout.PillWidth, layout.PillHeight);
+#endif
+
+            if (!Visible || !IsHandleCreated)
+            {
+                if (staleTooltip != null) staleTooltip.Hide();
+                return;
+            }
+
+            if (staleTooltip == null) staleTooltip = new PetStaleTooltipWindow();
+            Point windowLocation = new Point(pillX - layout.ShadowLeft, pillY - layout.ShadowTop);
+            staleTooltip.ShowOrUpdate(Handle, TopMost, windowLocation,
+                prefixText, StaleTooltipStatusText, dpiScale, layout);
+        }
+
+        private StaleTooltipLayout GetCachedStaleTooltipLayout(
+            string prefixText, string statusText, float dpiScale)
+        {
+            string key = prefixText + "|" + statusText + "|" +
+                dpiScale.ToString("R", CultureInfo.InvariantCulture);
+            if (cachedStaleTooltipLayoutKey == key)
+            {
+                return cachedStaleTooltipLayout;
+            }
+            cachedStaleTooltipLayout = MeasureStaleTooltipLayout(prefixText, statusText, dpiScale);
+            cachedStaleTooltipLayoutKey = key;
+            return cachedStaleTooltipLayout;
+        }
+
+        private static StaleTooltipLayout MeasureStaleTooltipLayout(
+            string prefixText, string statusText, float dpiScale)
+        {
+            float fontSize = Math.Max(8f, 11.2f * dpiScale);
+            float prefixWidth;
+            float statusWidth;
+            float textHeight;
+            using (Bitmap probe = new Bitmap(1, 1, PixelFormat.Format32bppPArgb))
+            using (Graphics graphics = Graphics.FromImage(probe))
+            using (Font font = new Font("Microsoft YaHei UI", fontSize, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (StringFormat format = CreateStaleTooltipStringFormat())
+            {
+                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                prefixWidth = graphics.MeasureString(prefixText, font, int.MaxValue, format).Width;
+                statusWidth = graphics.MeasureString(statusText, font, int.MaxValue, format).Width;
+                textHeight = font.GetHeight(graphics);
+            }
+
+            int padX = Math.Max(8, (int)Math.Round(10f * dpiScale, MidpointRounding.AwayFromZero));
+            int padY = Math.Max(4, (int)Math.Round(5f * dpiScale, MidpointRounding.AwayFromZero));
+            int pillWidth = Math.Max(1, (int)Math.Ceiling(prefixWidth + statusWidth) + padX * 2);
+            int pillHeight = Math.Max(
+                (int)Math.Round(24f * dpiScale, MidpointRounding.AwayFromZero),
+                (int)Math.Ceiling(textHeight) + padY * 2);
+            int shadowLeft = Math.Max(3, (int)Math.Round(4f * dpiScale, MidpointRounding.AwayFromZero));
+            int shadowTop = Math.Max(2, (int)Math.Round(2f * dpiScale, MidpointRounding.AwayFromZero));
+            int shadowBottom = Math.Max(4, (int)Math.Round(6f * dpiScale, MidpointRounding.AwayFromZero));
+            return new StaleTooltipLayout(
+                pillWidth, pillHeight, shadowLeft, shadowTop, shadowLeft, shadowBottom,
+                fontSize, prefixWidth);
+        }
+
+        private static StringFormat CreateStaleTooltipStringFormat()
+        {
+            StringFormat format = new StringFormat(StringFormat.GenericTypographic);
+            format.Alignment = StringAlignment.Near;
+            format.LineAlignment = StringAlignment.Center;
+            format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
+            return format;
+        }
+
+        private static void RenderStaleTooltipSurface(
+            Graphics graphics,
+            StaleTooltipLayout layout,
+            string prefixText,
+            string statusText,
+            float dpiScale)
+        {
+            GraphicsState state = graphics.Save();
+            try
+            {
+                graphics.CompositingMode = CompositingMode.SourceCopy;
+                graphics.Clear(Color.Transparent);
+                graphics.CompositingMode = CompositingMode.SourceOver;
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                RectangleF pillRect = new RectangleF(
+                    layout.ShadowLeft + 0.5f,
+                    layout.ShadowTop + 0.5f,
+                    Math.Max(1f, layout.PillWidth - 1f),
+                    Math.Max(1f, layout.PillHeight - 1f));
+                float radius = Math.Min(9f * dpiScale, pillRect.Height * 0.45f);
+
+                RectangleF outerShadow = new RectangleF(
+                    pillRect.X - 0.5f * dpiScale,
+                    pillRect.Y + 1.8f * dpiScale,
+                    pillRect.Width + 1.0f * dpiScale,
+                    pillRect.Height + 1.2f * dpiScale);
+                using (GraphicsPath shadowPath = RoundedRectangleF(outerShadow, radius + 0.6f * dpiScale))
+                using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(30, 0, 0, 0)))
+                    graphics.FillPath(shadowBrush, shadowPath);
+
+                RectangleF innerShadow = new RectangleF(
+                    pillRect.X,
+                    pillRect.Y + 1.2f * dpiScale,
+                    pillRect.Width,
+                    pillRect.Height);
+                using (GraphicsPath shadowPath = RoundedRectangleF(innerShadow, radius))
+                using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(64, 0, 0, 0)))
+                    graphics.FillPath(shadowBrush, shadowPath);
+
+                using (GraphicsPath pillPath = RoundedRectangleF(pillRect, radius))
+                using (SolidBrush fill = new SolidBrush(StaleTooltipFillColor))
+                using (Pen border = new Pen(StaleTooltipBorderColor, Math.Max(1f, dpiScale)))
+                {
+                    graphics.FillPath(fill, pillPath);
+                    graphics.DrawPath(border, pillPath);
+                }
+
+                using (Bitmap textImage = new Bitmap(
+                    Math.Max(1, layout.PillWidth), Math.Max(1, layout.PillHeight),
+                    PixelFormat.Format32bppPArgb))
+                {
+                    textImage.SetResolution(graphics.DpiX, graphics.DpiY);
+                    using (Graphics textGraphics = Graphics.FromImage(textImage))
+                    using (Font font = new Font("Microsoft YaHei UI", layout.FontSize, FontStyle.Regular, GraphicsUnit.Pixel))
+                    using (SolidBrush prefixBrush = new SolidBrush(StaleTooltipTextColor))
+                    using (SolidBrush statusBrush = new SolidBrush(StaleTooltipAmberColor))
+                    using (StringFormat format = CreateStaleTooltipStringFormat())
+                    {
+                        textGraphics.CompositingMode = CompositingMode.SourceCopy;
+                        textGraphics.Clear(Color.Transparent);
+                        textGraphics.CompositingMode = CompositingMode.SourceOver;
+                        textGraphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        textGraphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        textGraphics.DrawString(prefixText, font, prefixBrush,
+                            new RectangleF(0f, 0f, layout.PillWidth, layout.PillHeight), format);
+                        textGraphics.DrawString(statusText, font, statusBrush,
+                            new RectangleF(layout.PrefixWidth, 0f,
+                                Math.Max(1f, layout.PillWidth - layout.PrefixWidth), layout.PillHeight), format);
+                    }
+
+                    Rectangle ink = FindVisibleTextBounds(textImage);
+                    if (!ink.IsEmpty)
+                    {
+                        int drawX = layout.ShadowLeft +
+                            (int)Math.Round((layout.PillWidth - ink.Width) / 2f - ink.Left);
+                        int drawY = layout.ShadowTop +
+                            (int)Math.Round((layout.PillHeight - ink.Height) / 2f - ink.Top);
+                        graphics.DrawImageUnscaled(textImage, drawX, drawY);
+                    }
+                }
+            }
+            finally { graphics.Restore(state); }
+        }
+
+#if USAGEPEEK_QA
+        private static Bitmap RenderStaleTooltipBitmap(
+            string prefixText, string statusText, float dpiScale)
+        {
+            StaleTooltipLayout layout = MeasureStaleTooltipLayout(prefixText, statusText, dpiScale);
+            Bitmap bitmap = new Bitmap(layout.SurfaceWidth, layout.SurfaceHeight, PixelFormat.Format32bppArgb);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+                RenderStaleTooltipSurface(graphics, layout, prefixText, statusText, dpiScale);
+            return bitmap;
+        }
+#endif
+
+        private static GraphicsPath RoundedRectangleF(RectangleF bounds, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            if (bounds.Width <= 0f || bounds.Height <= 0f) return path;
+            float safeRadius = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) * 0.5f);
+            if (safeRadius < 0.25f)
+            {
+                path.AddRectangle(bounds);
+                return path;
+            }
+            float diameter = safeRadius * 2f;
+            path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180f, 90f);
+            path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270f, 90f);
+            path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0f, 90f);
+            path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90f, 90f);
+            path.CloseFigure();
+            return path;
+        }
+
         private void TrackHoverPetting(object sender, MouseEventArgs e)
         {
             if (dragging || e.Button != MouseButtons.None ||
@@ -2968,9 +3741,10 @@ namespace UsagePeek
 
         private void StartHappyMood()
         {
-            ResetDesktopMotion();
+            PauseRoamingForOverlay();
             mood = PetMood.Happy;
             moodAnimationProgress = 0f;
+            happyBlend = 0.15f;
             moodStopwatch.Restart();
         }
 
@@ -2992,13 +3766,14 @@ namespace UsagePeek
         {
             moodStopwatch.Reset();
             moodAnimationProgress = 0f;
+            happyBlend = 0f;
             mood = GetPersistentMood();
             if (redraw) ApplyLayeredImage();
         }
 
         private void StartPettingAnimation(int contactX)
         {
-            ResetDesktopMotion();
+            PauseRoamingForOverlay();
             float ratio = Width > 0 ? contactX / (float)Width : 0.62f;
             pettingContactXRatio = Math.Max(0.32f,
                 Math.Min(0.72f, ratio));
@@ -3052,6 +3827,7 @@ namespace UsagePeek
             StopPettingAnimation(false);
             ResetPettingGesture();
             ResetDesktopMotion();
+            ResetMotionDynamics(false);
         }
 
         private void ContinueDrag(object sender, MouseEventArgs e)
@@ -3070,6 +3846,11 @@ namespace UsagePeek
             }
 
             moved = true;
+            if (bubbleHovered)
+            {
+                bubbleHovered = false;
+                HideStaleTooltip();
+            }
             Point requested = new Point(
                 dragStartWindow.X + deltaX,
                 dragStartWindow.Y + deltaY);
@@ -3106,6 +3887,11 @@ namespace UsagePeek
                 }
                 return;
             }
+            if (bubbleHovered)
+            {
+                bubbleHovered = false;
+                HideStaleTooltip();
+            }
 
             EventHandler requested = DetailsRequested;
             if (requested != null)
@@ -3124,6 +3910,7 @@ namespace UsagePeek
             if (Disposing || IsDisposed) return;
             ApplyLayeredImage();
             if (moved) RaiseLocationCommitted();
+            else UpdateStaleTooltip();
         }
 
         private bool IsQuotaCirclePoint(Point point)
@@ -3135,6 +3922,190 @@ namespace UsagePeek
             float x = (point.X - circle.Left - radiusX) / radiusX;
             float y = (point.Y - circle.Top - radiusY) / radiusY;
             return x * x + y * y <= 1f;
+        }
+
+        private struct StaleTooltipLayout
+        {
+            public StaleTooltipLayout(
+                int pillWidth, int pillHeight,
+                int shadowLeft, int shadowTop, int shadowRight, int shadowBottom,
+                float fontSize, float prefixWidth)
+            {
+                PillWidth = pillWidth;
+                PillHeight = pillHeight;
+                ShadowLeft = shadowLeft;
+                ShadowTop = shadowTop;
+                ShadowRight = shadowRight;
+                ShadowBottom = shadowBottom;
+                FontSize = fontSize;
+                PrefixWidth = prefixWidth;
+            }
+
+            public int PillWidth;
+            public int PillHeight;
+            public int ShadowLeft;
+            public int ShadowTop;
+            public int ShadowRight;
+            public int ShadowBottom;
+            public float FontSize;
+            public float PrefixWidth;
+
+            public int SurfaceWidth { get { return PillWidth + ShadowLeft + ShadowRight; } }
+            public int SurfaceHeight { get { return PillHeight + ShadowTop + ShadowBottom; } }
+        }
+
+        private sealed class PetStaleTooltipWindow : NativeWindow, IDisposable
+        {
+            private const uint SwpNoSize = 0x0001u;
+            private const uint SwpNoMove = 0x0002u;
+            private const uint SwpNoActivate = 0x0010u;
+            private static readonly IntPtr HwndTopMost = new IntPtr(-1);
+            private static readonly IntPtr HwndNoTopMost = new IntPtr(-2);
+
+            private LayeredPetSurface surface;
+            private string cachedRenderKey;
+            private IntPtr ownerHandle;
+            private bool topMost;
+            private bool visible;
+            private bool disposed;
+
+            internal bool LayeredImageApplied { get; private set; }
+
+            internal void ShowOrUpdate(
+                IntPtr ownerWindow,
+                bool ownerTopMost,
+                Point windowLocation,
+                string prefixText,
+                string statusText,
+                float dpiScale,
+                StaleTooltipLayout layout)
+            {
+                if (disposed || ownerWindow == IntPtr.Zero) return;
+                EnsureHandle(ownerWindow, ownerTopMost);
+                if (Handle == IntPtr.Zero) return;
+
+                int width = Math.Max(1, layout.SurfaceWidth);
+                int height = Math.Max(1, layout.SurfaceHeight);
+                string renderKey = prefixText + "|" + statusText + "|" +
+                    dpiScale.ToString("R", CultureInfo.InvariantCulture) + "|" +
+                    width + "x" + height;
+                if (surface == null || surface.Image.Width != width ||
+                    surface.Image.Height != height || cachedRenderKey != renderKey)
+                {
+                    if (surface == null || surface.Image.Width != width || surface.Image.Height != height)
+                    {
+                        if (surface != null) surface.Dispose();
+                        surface = new LayeredPetSurface(width, height);
+                    }
+                    RenderStaleTooltipSurface(surface.Graphics, layout, prefixText, statusText, dpiScale);
+                    surface.Graphics.Flush(FlushIntention.Sync);
+                    cachedRenderKey = renderKey;
+                }
+
+                NativePoint destination = new NativePoint(windowLocation.X, windowLocation.Y);
+                NativePoint source = new NativePoint(0, 0);
+                NativeSize size = new NativeSize(width, height);
+                BlendFunction blend = new BlendFunction();
+                blend.BlendOp = AcSrcOver;
+                blend.SourceConstantAlpha = 255;
+                blend.AlphaFormat = AcSrcAlpha;
+                LayeredImageApplied = UpdateLayeredWindow(
+                    Handle, IntPtr.Zero, ref destination,
+                    ref size, surface.MemoryDc, ref source, 0, ref blend, UlwAlpha);
+
+                if (!visible)
+                {
+                    ShowWindow(Handle, SwShowNoActivate);
+                    visible = true;
+                }
+                if (ownerTopMost)
+                {
+                    SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0,
+                        SwpNoMove | SwpNoSize | SwpNoActivate);
+                }
+            }
+
+            internal void Hide()
+            {
+                if (visible && Handle != IntPtr.Zero)
+                {
+                    ShowWindow(Handle, SwHide);
+                }
+                visible = false;
+            }
+
+            internal void SyncTopMost(bool ownerTopMost)
+            {
+                topMost = ownerTopMost;
+                if (Handle != IntPtr.Zero)
+                {
+                    SetWindowPos(Handle, ownerTopMost ? HwndTopMost : HwndNoTopMost,
+                        0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+                }
+            }
+
+            internal void DestroyPopupHandle()
+            {
+                Hide();
+                if (Handle != IntPtr.Zero)
+                {
+                    DestroyHandle();
+                }
+                ownerHandle = IntPtr.Zero;
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmMouseActivate)
+                {
+                    m.Result = new IntPtr(MaNoActivate);
+                    return;
+                }
+                if (m.Msg == WmNcHitTest)
+                {
+                    m.Result = new IntPtr(HtTransparent);
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+
+            private void EnsureHandle(IntPtr ownerWindow, bool ownerTopMost)
+            {
+                if (Handle != IntPtr.Zero && ownerHandle == ownerWindow)
+                {
+                    if (topMost != ownerTopMost) SyncTopMost(ownerTopMost);
+                    return;
+                }
+
+                DestroyPopupHandle();
+                CreateParams parameters = new CreateParams();
+                parameters.Caption = "UsagePeek.PetStaleTooltip";
+                parameters.Style = WsPopup;
+                parameters.ExStyle = WsExLayered | WsExToolWindow |
+                    WsExNoActivate | WsExTransparent |
+                    (ownerTopMost ? WsExTopMost : 0);
+                parameters.Parent = ownerWindow;
+                parameters.X = 0;
+                parameters.Y = 0;
+                parameters.Width = 1;
+                parameters.Height = 1;
+                CreateHandle(parameters);
+                ownerHandle = ownerWindow;
+                topMost = ownerTopMost;
+            }
+
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                DestroyPopupHandle();
+                if (surface != null)
+                {
+                    surface.Dispose();
+                    surface = null;
+                }
+                GC.SuppressFinalize(this);
+            }
         }
 
         private struct PettingPose

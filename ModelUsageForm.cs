@@ -47,6 +47,7 @@ namespace UsagePeek
             AutoScroll = true;
             EnableModalEntrance = true;
             UseGlassBackdrop = true;
+            AtomicFirstPaint = true;
 
             BrandMarkControl brandMark = new BrandMarkControl();
             brandMark.Location = new Point(22, 21);

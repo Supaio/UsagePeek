@@ -125,6 +125,7 @@ def main():
     description = (
         f"UsagePeek {version} Windows 版本。\n\n"
         + manifest["notes"]
+        + f"\n\n本版自有源码和文档采用 [MITNC-1.0]({project_url}/-/blob/{tag}/LICENSE)。"
         + "\n\n项目思路来源于 [OpenUsage](https://github.com/robinebers/openusage)，"
         + "鲸鱼娘形象鸣谢 **ZipZipPipe**。完整署名见 "
         + f"[THIRD_PARTY_NOTICES.md]({project_url}/-/blob/{tag}/THIRD_PARTY_NOTICES.md)。"

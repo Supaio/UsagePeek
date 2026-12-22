@@ -4,6 +4,13 @@ using System.Globalization;
 
 namespace UsagePeek
 {
+    internal static class UsageRefreshPolicy
+    {
+        internal const int IntervalMinutes = 10;
+        internal const int IntervalMilliseconds = IntervalMinutes * 60 * 1000;
+        internal static readonly TimeSpan Interval = TimeSpan.FromMinutes(IntervalMinutes);
+    }
+
     internal sealed class UsageWindowSnapshot
     {
         public string Key { get; set; }
@@ -227,6 +234,8 @@ namespace UsagePeek
 
     internal sealed class EstimateLedgerTotals
     {
+        internal EstimateLedgerTotals Copy() { return (EstimateLedgerTotals)MemberwiseClone(); }
+
         public string LedgerId { get; set; }
         public long AddedTokens { get; set; }
         public long BackfilledTokens { get; set; }
@@ -385,6 +394,14 @@ namespace UsagePeek
         public string RateLimitReachedType { get; set; }
         public DateTime FetchedAtUtc { get; set; }
         public bool IsStale { get; set; }
+
+        internal UsageSnapshot WithTokenUsage(AccountTokenUsageSnapshot account, LocalTokenUsageSnapshot local)
+        {
+            var updated = (UsageSnapshot)MemberwiseClone();
+            updated.AccountTokenUsage = account;
+            updated.LocalTokenUsage = local;
+            return updated;
+        }
 
         internal DateTime? GetNextResetCreditExpiryUtc(DateTime nowUtc)
         {
