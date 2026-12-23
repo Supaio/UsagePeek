@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Windows.Forms;
 
 namespace UsagePeek
@@ -20,70 +18,31 @@ namespace UsagePeek
         private int currentDpi = DesignDpi;
         private bool layoutInitialized;
         private bool initialScaleApplied;
-        private readonly Stopwatch entranceWatch = new Stopwatch();
-        private volatile bool entranceActive;
-        private int entranceToken;
-        private int entrancePending;
-        private int entranceTargetTop;
-        private int entranceStartTop;
-        private bool modalEntrancePending;
         private Rectangle lastFittedWorkingArea;
         private int lastFittedDpi;
         private Size lastFittedClientSize;
         private bool atomicPresenting;
+        private int atomicCloakDepth;
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmFlush();
+
+        [DllImport("gdi32.dll")]
+        private static extern bool GdiFlush();
 
         [DllImport("user32.dll")]
         private static extern bool RedrawWindow(
             IntPtr handle, IntPtr updateRect, IntPtr updateRegion, uint flags);
 
         private const uint RdwInvalidate = 0x0001u;
+        private const uint RdwErase = 0x0004u;
         private const uint RdwAllChildren = 0x0080u;
         private const uint RdwUpdateNow = 0x0100u;
+        private const uint RdwFrame = 0x0400u;
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateWaitableTimerEx(
-            IntPtr attributes, string name, uint flags, uint desiredAccess);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetWaitableTimer(Microsoft.Win32.SafeHandles.SafeWaitHandle timer,
-            ref long dueTime, int period, IntPtr callback, IntPtr state, bool resume);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, uint milliseconds);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern bool EnumDisplaySettings(string deviceName, int modeNumber, ref NativeDisplayMode mode);
-
-        [StructLayout(LayoutKind.Explicit, Size = 220)]
-        private struct NativeDisplayMode
-        {
-            [FieldOffset(68)] internal ushort Size;
-            [FieldOffset(184)] internal uint DisplayFrequency;
-        }
-
-        private static int QueryMonitorHz(Screen screen)
-        {
-            try
-            {
-                Screen target = screen ?? Screen.PrimaryScreen;
-                if (target == null) return 60;
-                NativeDisplayMode mode = new NativeDisplayMode();
-                mode.Size = (ushort)Marshal.SizeOf(typeof(NativeDisplayMode));
-                if (EnumDisplaySettings(target.DeviceName, -1, ref mode) && mode.DisplayFrequency > 1)
-                    return (int)Math.Max(60u, mode.DisplayFrequency);
-            }
-            catch { }
-            return 60;
-        }
-
-        protected bool EnableModalEntrance { get; set; }
-        protected bool DisablePopoverEntrance { get; set; }
         protected bool UseGlassBackdrop { get; set; }
         protected bool AtomicFirstPaint { get; set; }
-        protected bool IsAtomicPresenting { get { return atomicPresenting; } }
+        protected bool IsAtomicPresenting { get { return atomicPresenting || atomicCloakDepth > 0; } }
         protected virtual bool DrawGlassOuterRim { get { return true; } }
         internal bool IsGlassBackdropActive { get; private set; }
 
@@ -103,8 +62,22 @@ namespace UsagePeek
                 OnThemeChanged(args.WasDark);
             }
             finally { ResumeLayout(true); }
-            Invalidate(true);
-            if (Visible && IsHandleCreated) Update();
+            if (Visible && IsHandleCreated)
+            {
+                if (AtomicFirstPaint && !IsAtomicPresenting)
+                {
+                    FlushAtomicPaint();
+                }
+                else
+                {
+                    Invalidate(true);
+                    Update();
+                }
+            }
+            else
+            {
+                Invalidate(true);
+            }
         }
 
         protected virtual void OnThemeChanged(bool wasDark) { }
@@ -136,9 +109,29 @@ namespace UsagePeek
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             bool wasVisible = Visible;
             bool keepOnTop = TopMost;
+            bool holdCloak = AtomicFirstPaint && !wasVisible && !IsDisposed && !Disposing;
+            bool cloaked = false;
+            IntPtr cloakedHandle = IntPtr.Zero;
+            if (holdCloak)
+            {
+                atomicCloakDepth++;
+            }
             try
             {
-                if (!wasVisible) ShowWithPopoverEntrance();
+                if (holdCloak)
+                {
+                    OnBeforeAtomicShow();
+                    if (!IsHandleCreated)
+                    {
+                        IntPtr unused = Handle;
+                    }
+                    if (IsHandleCreated)
+                    {
+                        cloakedHandle = Handle;
+                        cloaked = UiTheme.TrySetCloaked(this, true);
+                    }
+                }
+                if (!wasVisible) Show();
                 if (!keepOnTop) TopMost = true;
                 BringToFront();
                 Activate();
@@ -147,156 +140,30 @@ namespace UsagePeek
             finally
             {
                 if (!keepOnTop && !IsDisposed) TopMost = false;
-            }
-        }
-
-        protected void ShowWithPopoverEntrance(int logicalSlideOffset = 8)
-        {
-            if (Visible || Opacity <= 0.01d || !SystemInformation.UIEffectsEnabled ||
-                !SystemInformation.VirtualScreen.IntersectsWith(Bounds))
-            {
-                if (!Visible) Show();
-                return;
-            }
-            if (UseGlassBackdrop || DisablePopoverEntrance)
-            {
-                // Keep Acrylic or instant-open dialogs stationary without fade/slide transitions.
-                entranceActive = false;
-                modalEntrancePending = false;
-                if (!Visible) Show();
-                return;
-            }
-            entranceTargetTop = Top;
-            int offset = ScaleLogical(logicalSlideOffset);
-            Rectangle workArea = Screen.FromPoint(Location).WorkingArea;
-            entranceStartTop = Math.Min(workArea.Bottom - Height, entranceTargetTop + offset);
-            Top = entranceStartTop;
-            // Start at 0.06 so child controls immediately see Opacity > 0.01 and play synced entrances.
-            Opacity = 0.06d;
-            entranceActive = true;
-            modalEntrancePending = false;
-            Show();
-            StartEntranceClock();
-        }
-
-        private void StartEntranceClock()
-        {
-            entranceWatch.Restart();
-            Interlocked.Exchange(ref entrancePending, 0);
-            int token = Interlocked.Increment(ref entranceToken);
-            int primaryHz = QueryMonitorHz(Screen.PrimaryScreen);
-            int targetHz = IsHandleCreated ? QueryMonitorHz(Screen.FromHandle(Handle)) : primaryHz;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                IntPtr rawTimer = IntPtr.Zero;
-                try { rawTimer = CreateWaitableTimerEx(IntPtr.Zero, null, 2, 0x00100002); }
-                catch { rawTimer = IntPtr.Zero; }
-                using (Microsoft.Win32.SafeHandles.SafeWaitHandle timer = rawTimer != IntPtr.Zero
-                    ? new Microsoft.Win32.SafeHandles.SafeWaitHandle(rawTimer, true) : null)
+                if (holdCloak)
                 {
-                    long lastWake = 0;
-                    while (entranceActive && Volatile.Read(ref entranceToken) == token && !IsDisposed && !Disposing)
+                    try
                     {
-                        if (targetHz > primaryHz && targetHz > 1)
+                        if (!IsDisposed && !Disposing && IsHandleCreated && Visible)
                         {
-                            double intervalMs = 1000.0d / targetHz;
-                            double elapsedMs = lastWake == 0 ? intervalMs : (Stopwatch.GetTimestamp() - lastWake) * 1000d / Stopwatch.Frequency;
-                            double waitMs = intervalMs - elapsedMs;
-                            if (waitMs > 0.15d) SleepTimerMs(timer, waitMs);
-                            lastWake = Stopwatch.GetTimestamp();
-                        }
-                        else
-                        {
-                            long before = Stopwatch.GetTimestamp();
-                            int hr = -1;
-                            try { hr = DwmFlush(); }
-                            catch { hr = -1; }
-                            long after = Stopwatch.GetTimestamp();
-                            double blockMs = (after - before) * 1000d / Stopwatch.Frequency;
-                            double sinceLast = lastWake == 0 ? 1000.0d / Math.Max(60, targetHz) : (after - lastWake) * 1000d / Stopwatch.Frequency;
-                            if (hr != 0 || (blockMs < 0.2d && sinceLast < 0.5d))
+                            FlushAtomicPaint();
+                            if (cloaked && ShouldFlushDwmOnUncloak())
                             {
-                                double intervalMs = 1000.0d / Math.Max(60, targetHz);
-                                SleepTimerMs(timer, Math.Max(0.5d, intervalMs - sinceLast));
-                                after = Stopwatch.GetTimestamp();
+                                try { DwmFlush(); }
+                                catch { }
                             }
-                            lastWake = after;
                         }
-                        if (!entranceActive || Volatile.Read(ref entranceToken) != token || IsDisposed || Disposing || !IsHandleCreated) break;
-                        if (Interlocked.CompareExchange(ref entrancePending, 1, 0) != 0) continue;
-                        try
+                    }
+                    finally
+                    {
+                        atomicCloakDepth = Math.Max(0, atomicCloakDepth - 1);
+                        if (cloaked)
                         {
-                            BeginInvoke((MethodInvoker)delegate
-                            {
-                                try
-                                {
-                                    if (Volatile.Read(ref entranceToken) == token) StepPopoverEntrance();
-                                }
-                                finally { Interlocked.Exchange(ref entrancePending, 0); }
-                            });
-                        }
-                        catch
-                        {
-                            Interlocked.Exchange(ref entrancePending, 0);
-                            break;
+                            UncloakWindow(cloakedHandle);
                         }
                     }
                 }
-            });
-        }
-
-        private static void SleepTimerMs(Microsoft.Win32.SafeHandles.SafeWaitHandle timer, double ms)
-        {
-            if (timer != null && !timer.IsInvalid)
-            {
-                long due = -(long)Math.Ceiling(ms * 10000d);
-                if (SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
-                {
-                    WaitForSingleObject(timer, 50u);
-                    return;
-                }
             }
-            Thread.Sleep(Math.Max(1, (int)Math.Round(ms)));
-        }
-
-        private void StepPopoverEntrance()
-        {
-            if (!entranceActive || IsDisposed || Disposing || !Visible)
-            {
-                StopPopoverEntrance(false);
-                return;
-            }
-            const float durationSeconds = 0.17f;
-            float raw = (float)(entranceWatch.Elapsed.TotalSeconds / durationSeconds);
-            if (raw >= 1f)
-            {
-                Top = entranceTargetTop;
-                if (!UseGlassBackdrop) Opacity = 1d;
-                StopPopoverEntrance(false);
-                return;
-            }
-            float clamped = raw < 0f ? 0f : raw > 1f ? 1f : raw;
-            float inv = 1f - clamped;
-            float eased = 1f - inv * inv * inv * inv;
-            Top = (int)Math.Round(entranceStartTop + (entranceTargetTop - entranceStartTop) * eased);
-            if (!UseGlassBackdrop) Opacity = 0.06d + 0.94d * eased;
-        }
-
-        protected void StopPopoverEntrance(bool snap = true)
-        {
-            if (!entranceActive) return;
-            entranceActive = false;
-            if (snap && !IsDisposed && !Disposing)
-            {
-                Top = entranceTargetTop;
-                if (Opacity > 0.01d) Opacity = 1d;
-            }
-        }
-
-        protected override void OnVisibleChanged(EventArgs e)
-        {
-            base.OnVisibleChanged(e);
-            if (!Visible && entranceActive) StopPopoverEntrance(true);
         }
 
         protected void InitializeDpiLayout()
@@ -386,7 +253,28 @@ namespace UsagePeek
         protected void FlushAtomicPaint()
         {
             if (IsDisposed || Disposing || !IsHandleCreated || !Visible) return;
-            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RdwInvalidate | RdwAllChildren | RdwUpdateNow);
+            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero,
+                RdwInvalidate | RdwErase | RdwAllChildren | RdwUpdateNow | RdwFrame);
+            GdiFlush();
+        }
+
+        private bool ShouldFlushDwmOnUncloak()
+        {
+            return Opacity > 0.01d && SystemInformation.VirtualScreen.IntersectsWith(Bounds);
+        }
+
+        private void UncloakWindow(IntPtr cloakedHandle)
+        {
+            if (!IsDisposed && IsHandleCreated)
+            {
+                UiTheme.TrySetCloaked(this, false);
+                if (cloakedHandle != IntPtr.Zero && cloakedHandle != Handle)
+                    UiTheme.TrySetCloaked(cloakedHandle, false);
+            }
+            else if (cloakedHandle != IntPtr.Zero)
+            {
+                UiTheme.TrySetCloaked(cloakedHandle, false);
+            }
         }
 
         protected override void SetVisibleCore(bool value)
@@ -394,24 +282,33 @@ namespace UsagePeek
             if (AtomicFirstPaint && value && !Visible && !IsDisposed && !Disposing && !atomicPresenting)
             {
                 atomicPresenting = true;
+                bool manageCloak = atomicCloakDepth == 0;
                 bool cloaked = false;
                 IntPtr cloakedHandle = IntPtr.Zero;
                 try
                 {
-                    OnBeforeAtomicShow();
-                    if (!IsHandleCreated)
+                    if (manageCloak)
                     {
-                        IntPtr unused = Handle;
-                    }
-                    if (IsHandleCreated)
-                    {
-                        cloakedHandle = Handle;
-                        cloaked = UiTheme.TrySetCloaked(this, true);
+                        OnBeforeAtomicShow();
+                        if (!IsHandleCreated)
+                        {
+                            IntPtr unused = Handle;
+                        }
+                        if (IsHandleCreated)
+                        {
+                            cloakedHandle = Handle;
+                            cloaked = UiTheme.TrySetCloaked(this, true);
+                        }
                     }
                     base.SetVisibleCore(true);
-                    if (!IsDisposed && !Disposing && IsHandleCreated && Visible)
+                    if (manageCloak && !IsDisposed && !Disposing && IsHandleCreated && Visible)
                     {
                         FlushAtomicPaint();
+                        if (cloaked && ShouldFlushDwmOnUncloak())
+                        {
+                            try { DwmFlush(); }
+                            catch { }
+                        }
                     }
                 }
                 finally
@@ -419,16 +316,7 @@ namespace UsagePeek
                     atomicPresenting = false;
                     if (cloaked)
                     {
-                        if (!IsDisposed && IsHandleCreated)
-                        {
-                            UiTheme.TrySetCloaked(this, false);
-                            if (cloakedHandle != IntPtr.Zero && cloakedHandle != Handle)
-                                UiTheme.TrySetCloaked(cloakedHandle, false);
-                        }
-                        else if (cloakedHandle != IntPtr.Zero)
-                        {
-                            UiTheme.TrySetCloaked(cloakedHandle, false);
-                        }
+                        UncloakWindow(cloakedHandle);
                     }
                 }
                 return;
@@ -453,36 +341,12 @@ namespace UsagePeek
             else if (AtomicFirstPaint && FormBorderStyle == FormBorderStyle.None) UiTheme.TryDisableTransitions(this);
         }
 
-        protected override void OnLoad(EventArgs e)
-        {
-            base.OnLoad(e);
-            if (!UseGlassBackdrop && EnableModalEntrance && !entranceActive && Opacity > 0.01d &&
-                SystemInformation.UIEffectsEnabled &&
-                SystemInformation.VirtualScreen.IntersectsWith(Bounds))
-            {
-                entranceTargetTop = Top;
-                int offset = ScaleLogical(6);
-                Rectangle workArea = Screen.FromPoint(Location).WorkingArea;
-                entranceStartTop = Math.Min(workArea.Bottom - Height, entranceTargetTop + offset);
-                Top = entranceStartTop;
-                Opacity = 0.06d;
-                entranceActive = true;
-                modalEntrancePending = true;
-            }
-        }
-
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             Rectangle currentArea = Screen.FromControl(this).WorkingArea;
             if (lastFittedDpi != currentDpi || lastFittedWorkingArea != currentArea || ClientSize != lastFittedClientSize)
                 FitToWorkingArea(currentArea);
-            if (modalEntrancePending)
-            {
-                modalEntrancePending = false;
-                if (entranceActive && Visible && !IsDisposed && !Disposing)
-                    StartEntranceClock();
-            }
         }
 
         protected override Size SizeFromClientSize(Size clientSize)
@@ -627,7 +491,6 @@ namespace UsagePeek
             if (disposing)
             {
                 UiTheme.Changed -= HandleThemeChanged;
-                entranceActive = false;
             }
             base.Dispose(disposing);
             if (disposing)

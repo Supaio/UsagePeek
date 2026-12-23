@@ -12,6 +12,7 @@ internal static class UpdateRollbackQa
         VerifyApplyAndCommit();
         VerifyBadHashKeepsCurrentVersion();
         VerifyPreviewUpgrade();
+        VerifyBoundedDownload();
 
         if (failures > 0)
         {
@@ -31,6 +32,30 @@ internal static class UpdateRollbackQa
             "the existing stable version is older than the preview");
         Check(!UpdateService.IsNewerRelease(new Version(3, 0, 0), preview, null),
             "an installed stable version does not offer the same release again");
+    }
+
+    private static void VerifyBoundedDownload()
+    {
+        const int limit = 100000;
+        var sourceBytes = new byte[limit];
+        sourceBytes[limit - 1] = 42;
+        using (var source = new MemoryStream(sourceBytes))
+        using (var staged = new MemoryStream())
+        {
+            UpdateService.CopyUpdateAsync(source, staged, limit).GetAwaiter().GetResult();
+            Check(SameBytes(sourceBytes, staged.ToArray()),
+                "update streaming preserves the complete package at the exact size limit");
+        }
+
+        using (var source = new MemoryStream(new byte[limit + 1]))
+        using (var staged = new MemoryStream())
+        {
+            bool rejected = false;
+            try { UpdateService.CopyUpdateAsync(source, staged, limit).GetAwaiter().GetResult(); }
+            catch (InvalidOperationException) { rejected = true; }
+            Check(rejected && staged.Length <= limit,
+                "oversized update is rejected without writing beyond the size limit");
+        }
     }
 
     private static void VerifyApplyAndRollback()

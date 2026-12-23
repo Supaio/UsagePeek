@@ -51,6 +51,7 @@ namespace UsagePeek
         private readonly QuotaHistory history;
         private readonly Func<CancellationToken, UsageSnapshot> readPage;
         private readonly SemaphoreSlim refreshGate = new SemaphoreSlim(1, 1);
+        private long confirmedObservationMilliseconds;
 
         internal GeminiWebQuota(string directory, Func<CancellationToken, UsageSnapshot> readPage)
         {
@@ -65,6 +66,12 @@ namespace UsagePeek
             return snapshot != null && snapshot.ProviderId == ProviderId ? snapshot : null;
         }
 
+        internal bool IsObservationConfirmed(DateTime observedAtUtc)
+        {
+            long milliseconds = observedAtUtc.Ticks / TimeSpan.TicksPerMillisecond;
+            return milliseconds != 0 && milliseconds == Interlocked.Read(ref confirmedObservationMilliseconds);
+        }
+
         public List<QuotaHistorySample> ReadHistory(DateTime fromUtc, DateTime untilUtc)
         {
             return history.Read(fromUtc, untilUtc);
@@ -74,6 +81,7 @@ namespace UsagePeek
         {
             cancellation.ThrowIfCancellationRequested();
             if (!refreshGate.Wait(0)) return null;
+            long previous = Interlocked.Read(ref confirmedObservationMilliseconds);
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             {
                 // A stalled browser can outlive this request. Keep the gate until its read actually ends.
@@ -82,7 +90,11 @@ namespace UsagePeek
                 Task<UsageSnapshot> work = Task.Run(() => ReadAndStore(token));
                 Task completed = await Task.WhenAny(work, Task.Delay(Timeout.Infinite, token)).ConfigureAwait(false);
                 cancellation.ThrowIfCancellationRequested();
-                if (completed != work) return null;
+                if (completed != work)
+                {
+                    Interlocked.CompareExchange(ref confirmedObservationMilliseconds, 0, previous);
+                    return null;
+                }
                 deadline.Cancel();
                 return await work.ConfigureAwait(false);
             }
@@ -90,6 +102,7 @@ namespace UsagePeek
 
         private UsageSnapshot ReadAndStore(CancellationToken cancellation)
         {
+            UsageSnapshot confirmed = null;
             try
             {
                 if (cancellation.IsCancellationRequested) return null;
@@ -102,10 +115,17 @@ namespace UsagePeek
                     (previous == null || !SameWindow(previous.Primary, snapshot.Primary) ||
                         !SameWindow(previous.Secondary, snapshot.Secondary)))
                     history.Record(snapshot);
+                confirmed = snapshot;
                 return snapshot;
             }
             catch (OperationCanceledException) { return null; }
-            finally { refreshGate.Release(); }
+            finally
+            {
+                if (!cancellation.IsCancellationRequested)
+                    Interlocked.Exchange(ref confirmedObservationMilliseconds, confirmed == null
+                        ? 0 : confirmed.FetchedAtUtc.Ticks / TimeSpan.TicksPerMillisecond);
+                refreshGate.Release();
+            }
         }
 
         private static bool SameWindow(UsageWindowSnapshot left, UsageWindowSnapshot right)

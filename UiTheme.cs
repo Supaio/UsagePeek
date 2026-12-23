@@ -55,7 +55,6 @@ namespace UsagePeek
         public static Color SwitchOff { get { return Get(17); } }
         public static Color WeeklyQuota { get { return Get(18); } }
         public static Color AccentCyan { get { return UiTheme.IsDark ? Color.FromArgb(100, 210, 255) : Color.FromArgb(50, 173, 230); } }
-        public static Color WeeklyIndigo { get { return UiTheme.IsDark ? Color.FromArgb(94, 92, 230) : Color.FromArgb(88, 86, 214); } }
         public static Color Sidebar { get { return UiTheme.IsDark ? Color.FromArgb(17, 18, 22) : Color.FromArgb(236, 239, 245); } }
         public static Color SegmentActive { get { return UiTheme.IsDark ? Color.FromArgb(62, 66, 80) : Color.White; } }
 #if USAGEPEEK_QA

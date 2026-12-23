@@ -135,6 +135,8 @@ namespace UsagePeek
         private string lastObservedCcPlanType;
 
         public event EventHandler AntigravityPlanChanged;
+        public event EventHandler AntigravityGroupChanged;
+        public event EventHandler QuotaSnapshotsUpdated;
         public event EventHandler CurrencyToggleRequested;
         public event EventHandler RefreshAllModelsRequested;
         public event EventHandler EstimateAuditRequested;
@@ -197,7 +199,7 @@ namespace UsagePeek
             Visible = false;
 
             // --- Antigravity 3-tier Liquid Glass Bento ---
-            agTrendPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
+            agTrendPage = new SurfacePanel { BackColor = UiColors.Background, Visible = false };
             Controls.Add(agTrendPage);
 
             agHeroCard = new GlassAntigravityHeroCard();
@@ -222,7 +224,7 @@ namespace UsagePeek
             agTrendPage.Controls.Add(agAccountCard);
             agTrendPage.Controls.Add(agCostCard);
 
-            agChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
+            agChartCard = new SurfacePanel { ShowSoftCard = true, CardRadius = 16 };
             agChartCard.Paint += PaintAgChartCardChrome;
             agTrendPage.Controls.Add(agChartCard);
             agRangeChrome = new AnimatedSegmentChrome(agChartCard, delegate
@@ -348,7 +350,7 @@ namespace UsagePeek
             Controls.Add(refresh);
 
             // --- Claude Code 3-tier Liquid Glass Bento ---
-            ccTrendPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
+            ccTrendPage = new SurfacePanel { BackColor = UiColors.Background, Visible = false };
             Controls.Add(ccTrendPage);
 
             ccHeroCard = new GlassQuotaHeroCard { ShowPendingSyncOnExpiry = true };
@@ -373,7 +375,7 @@ namespace UsagePeek
             ccTrendPage.Controls.Add(ccAccountCard);
             ccTrendPage.Controls.Add(ccCostCard);
 
-            ccChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
+            ccChartCard = new SurfacePanel { ShowSoftCard = true, CardRadius = 16 };
             ccChartCard.Paint += PaintCcChartCardChrome;
             ccTrendPage.Controls.Add(ccChartCard);
             ccRangeChrome = new AnimatedSegmentChrome(ccChartCard, delegate
@@ -421,7 +423,7 @@ namespace UsagePeek
             copySetupButton.Visible = false;
 
             // --- Gemini Web Liquid Glass Bento (quota-only, no empty cost block) ---
-            gwPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background, Visible = false };
+            gwPage = new SurfacePanel { BackColor = UiColors.Background, Visible = false };
             Controls.Add(gwPage);
 
             gwPrimaryCard = new GlassWindowQuotaCard("5 小时额度", false)
@@ -437,7 +439,7 @@ namespace UsagePeek
             gwPage.Controls.Add(gwPrimaryCard);
             gwPage.Controls.Add(gwSecondaryCard);
 
-            gwChartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
+            gwChartCard = new SurfacePanel { ShowSoftCard = true, CardRadius = 16 };
             gwChartCard.Paint += PaintGwChartCardChrome;
             gwPage.Controls.Add(gwChartCard);
             gwRangeChrome = new AnimatedSegmentChrome(gwChartCard, delegate
@@ -463,7 +465,7 @@ namespace UsagePeek
             gwPage.Controls.Add(gwStatusBanner);
 
             // --- USTC pending card ---
-            pendingCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16, Bounds = new Rectangle(0, 0, 532, 120) };
+            pendingCard = new SurfacePanel { ShowSoftCard = true, CardRadius = 16, Bounds = new Rectangle(0, 0, 532, 120) };
             AddLabel(pendingCard, "待接入", new Rectangle(18, 18, 460, 34), 15.5f, UiColors.Text, true);
             AddLabel(pendingCard, "科大 DeepSeek 用量接入后会显示在这里。",
                 new Rectangle(18, 58, 460, 30), 10.0f, UiColors.Secondary);
@@ -660,6 +662,8 @@ namespace UsagePeek
                     agActivity.ReplayReveal();
                 antigravityHistoryDirty = true;
                 LoadAntigravityQuotaHistory();
+                EventHandler groupHandler = AntigravityGroupChanged;
+                if (groupHandler != null) groupHandler(this, EventArgs.Empty);
             }
         }
 
@@ -1291,6 +1295,16 @@ namespace UsagePeek
 
         public void SetSource(UsageSource selected)
         {
+            SetSourceCore(selected, false);
+        }
+
+        internal void SetSourceDeferred(UsageSource selected)
+        {
+            SetSourceCore(selected, true);
+        }
+
+        private void SetSourceCore(UsageSource selected, bool deferReadUntilVisible)
+        {
             if (selectedSource == selected) return;
             selectedSource = selected;
 #if USAGEPEEK_QA
@@ -1374,7 +1388,7 @@ namespace UsagePeek
             suppressVisibleRead = true;
             try { Visible = true; }
             finally { suppressVisibleRead = false; }
-            if (connectedSource) ScheduleReadSelectedSource();
+            if (connectedSource && !deferReadUntilVisible) ScheduleReadSelectedSource();
             Invalidate();
             NotifyLiveChartVisibilityChanged();
         }
@@ -1658,7 +1672,8 @@ namespace UsagePeek
                 countdownTimer.Stop();
                 CancelPendingRequests();
             }
-            else if (!suppressVisibleRead && selectedSource != UsageSource.Codex && selectedSource != UsageSource.UstcDeepSeek)
+            else if (!suppressVisibleRead && !quotaTimer.Enabled &&
+                selectedSource != UsageSource.Codex && selectedSource != UsageSource.UstcDeepSeek)
             {
                 ScheduleReadSelectedSource();
             }
@@ -1674,6 +1689,12 @@ namespace UsagePeek
         private void NotifyContentHeightChanged()
         {
             EventHandler handler = ContentHeightChanged;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
+        private void NotifyQuotaSnapshotsUpdated()
+        {
+            EventHandler handler = QuotaSnapshotsUpdated;
             if (handler != null) handler(this, EventArgs.Empty);
         }
 
@@ -2151,6 +2172,7 @@ namespace UsagePeek
             if (selectedSource == UsageSource.GeminiWeb) UpdateGeminiWebSyncStatus();
             EventHandler planHandler = AntigravityPlanChanged;
             if (planHandler != null) planHandler(this, EventArgs.Empty);
+            NotifyQuotaSnapshotsUpdated();
         }
 
 #if USAGEPEEK_QA
@@ -2375,6 +2397,7 @@ namespace UsagePeek
                 EventHandler handler = AntigravityPlanChanged;
                 if (handler != null) handler(this, EventArgs.Empty);
             }
+            NotifyQuotaSnapshotsUpdated();
         }
 
         private void ApplyClaudeCodeQuota(SourceQuotaSnapshot snapshot)
@@ -2401,6 +2424,7 @@ namespace UsagePeek
                 EventHandler handler = AntigravityPlanChanged;
                 if (handler != null) handler(this, EventArgs.Empty);
             }
+            NotifyQuotaSnapshotsUpdated();
         }
 
         private void UpdateAntigravitySyncStatus()

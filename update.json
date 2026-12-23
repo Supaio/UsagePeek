@@ -1,6 +1,6 @@
 {
-  "version": "4.2.0",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.2.0/downloads/UsagePeek.exe",
-  "sha256": "192CBDDA1254F8F2381FBFE632B04B5E60FBCE552C07806F555AE9EF347A7FF6",
-  "notes": "- 更新六款桌宠的移动、起停和互动动画。气泡标明 Codex 或 AGY，使用缓存时悬停可查看上次同步时间。\n- 用量自动同步统一为每 10 分钟一次。断网时暂停并保留上次读数，恢复联网后补同步一次。TPS 和倒计时仍按秒更新。\n- Antigravity 优先读取桌面版，后台查询时隐藏终端窗口。Gemini 网页版仍需打开官方用量页。\n- 优先显示 Codex 额度，增量核对本机账本，分块读取大型会话日志，降低内存峰值。\n- 改善设置、诊断和关于窗口首次打开时的响应速度。\n- 本版自有源码和文档改用 MITNC-1.0。v4.1.2 及更早版本保留原 MIT 许可。"
+  "version": "4.2.1",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.2.1/downloads/UsagePeek.exe",
+  "sha256": "10940AE0FED4C7636270F5BC49C52CB71179D9ECEAC9B53853700419CAD04FED",
+  "notes": "- 新增多平台额度总览。首次打开进入总览，后续记住上次查看的页面。\n- 常规设置与诊断信息按整页绘制。诊断支持预读，刷新期间保留上一份报告。\n- 修正 Clawd 转向时的问号镜像、爪腿断开和小屏气泡定位。\n- 清理废弃代码、旧测试工具和未使用的素材。自动更新在下载时执行文件大小限制。"
 }

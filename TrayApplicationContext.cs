@@ -74,6 +74,7 @@ namespace UsagePeek
             displayPreference = displayModeSettings.Load();
             UiTheme.SetMode(displayPreference.GetThemeMode());
             form = new MainForm(quotaHistory);
+            form.SetInitialDashboardPage(displayPreference.GetDashboardPage());
             petForm = new PetForm();
             petForm.SetAppearance(displayPreference.GetPetAppearance());
             petForm.SetUsageDisplayMode(
@@ -85,6 +86,13 @@ namespace UsagePeek
             petForm.SetAutoMoveEnabled(
                 displayPreference.GetPetAutoMoveEnabled());
             form.RefreshRequested += async delegate { await RefreshAllSourcesAsync(); };
+            form.DashboardPageChanged += delegate
+            {
+                DashboardPage page = form.CurrentDashboardPage;
+                if (displayPreference.GetDashboardPage() == page) return;
+                displayPreference.SetDashboardPage(page);
+                displayModeSettings.Save(displayPreference);
+            };
             form.CurrencyToggleRequested += async delegate { await ToggleCurrencyAsync(); };
             form.RepairRequested += delegate { ShowCodexConnectionHelp(); };
             form.ModelUsageRequested += delegate { ShowModelUsage(); };
@@ -881,23 +889,31 @@ namespace UsagePeek
         {
             secondaryWarmTimer.Stop();
             if (exiting) return;
-            if ((form != null && !form.IsDisposed && form.Visible) ||
-                (secondaryWarmStage == 1 && refreshing))
-            {
-                // Wait for the first scan's daily summary instead of loading a second copy of the ledger.
-                secondaryWarmTimer.Interval = 2500;
-                secondaryWarmTimer.Start();
-                return;
-            }
-            Screen screen = petForm != null && !petForm.IsDisposed && petForm.Visible
-                ? Screen.FromControl(petForm)
-                : Screen.FromPoint(Cursor.Position);
+            bool mainVisible = form != null && !form.IsDisposed && form.Visible;
             if (secondaryWarmStage == 0)
             {
+                bool userBusy = refreshing ||
+                    Control.MouseButtons != MouseButtons.None ||
+                    (menu != null && menu.Visible) ||
+                    estimateDialog != null ||
+                    (historyDialog != null && historyDialog.Visible) ||
+                    (settingsDialog != null && !settingsDialog.IsDisposed && settingsDialog.Visible);
+                if (userBusy)
+                {
+                    secondaryWarmTimer.Interval = 1500;
+                    secondaryWarmTimer.Start();
+                    return;
+                }
                 secondaryWarmStage = 1;
+                Screen settingsScreen = mainVisible
+                    ? Screen.FromControl(form)
+                    : petForm != null && !petForm.IsDisposed && petForm.Visible
+                        ? Screen.FromControl(petForm)
+                        : Screen.FromPoint(Cursor.Position);
                 try
                 {
-                    if (settingsDialog == null) EnsureSettingsDialog(screen, true);
+                    if (settingsDialog == null || settingsDialog.IsDisposed)
+                        EnsureSettingsDialog(settingsScreen);
                 }
                 catch
                 {
@@ -914,6 +930,16 @@ namespace UsagePeek
                 }
                 return;
             }
+            if (mainVisible || (secondaryWarmStage == 1 && refreshing))
+            {
+                // Wait for the first scan's daily summary instead of loading a second copy of the ledger.
+                secondaryWarmTimer.Interval = 2500;
+                secondaryWarmTimer.Start();
+                return;
+            }
+            Screen screen = petForm != null && !petForm.IsDisposed && petForm.Visible
+                ? Screen.FromControl(petForm)
+                : Screen.FromPoint(Cursor.Position);
             if (secondaryWarmStage == 1)
             {
                 secondaryWarmStage = 2;
@@ -1029,23 +1055,38 @@ namespace UsagePeek
             }
 
             Screen targetScreen = Screen.FromPoint(Cursor.Position);
-            SettingsForm dialog = EnsureSettingsDialog(targetScreen, false);
-            dialog.SetSelection(ReadSettingsSelection());
+            SettingsSelection selection = ReadSettingsSelection();
+            bool created;
+            SettingsForm dialog = EnsureSettingsDialog(targetScreen, selection, out created);
+            if (!created)
+            {
+                dialog.SetSelection(selection);
+            }
             dialog.ShowGeneralSettings();
-            dialog.PlaceNearCursor();
+            dialog.PlaceOnScreen(targetScreen, false);
             dialog.BringToForeground();
+            dialog.ScheduleDiagnosticsPrefetch();
         }
 
-        private SettingsForm EnsureSettingsDialog(Screen screen = null, bool warmPaint = true)
+        private SettingsForm EnsureSettingsDialog(Screen screen = null)
+        {
+            bool created;
+            return EnsureSettingsDialog(screen, null, out created);
+        }
+
+        private SettingsForm EnsureSettingsDialog(
+            Screen screen, SettingsSelection initialSelection, out bool created)
         {
             if (settingsDialog != null && !settingsDialog.IsDisposed)
             {
-                settingsDialog.PrepareForDisplayOnScreen(screen, warmPaint);
+                created = false;
+                settingsDialog.PrepareForDisplayOnScreen(screen);
                 return settingsDialog;
             }
 
+            created = true;
             settingsDialog = new SettingsForm(
-                ReadSettingsSelection(), BuildDiagnosticsSnapshotAsync);
+                initialSelection ?? ReadSettingsSelection(), BuildDiagnosticsSnapshotAsync);
             settingsDialog.SettingsChanged += delegate
             {
                 ApplySettingsChange(settingsDialog);
@@ -1071,7 +1112,7 @@ namespace UsagePeek
                     }
                 }
             };
-            settingsDialog.PrepareForDisplayOnScreen(screen, warmPaint);
+            settingsDialog.PrepareForDisplayOnScreen(screen);
             return settingsDialog;
         }
 

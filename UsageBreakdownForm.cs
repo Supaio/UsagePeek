@@ -26,7 +26,6 @@ namespace UsagePeek
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
             DoubleBuffered = true;
-            EnableModalEntrance = true;
             UseGlassBackdrop = true;
             AtomicFirstPaint = true;
 
@@ -140,7 +139,6 @@ namespace UsagePeek
             SurfacePanel panel = new SurfacePanel
             {
                 Bounds = new Rectangle(18, nextTop, 484, 39 + rows.Count * 24),
-                ShowTopRule = false,
                 ShowSoftCard = true,
                 CardRadius = 15
             };

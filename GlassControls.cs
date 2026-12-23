@@ -1365,19 +1365,6 @@ namespace UsagePeek
             ToggleDetails();
         }
 
-        internal void ClickEstimateAuditForTesting()
-        {
-            EventHandler audit = EstimateAuditRequested;
-            if (audit != null) audit(this, EventArgs.Empty);
-        }
-
-        internal void ClickCurrencyToggleForTesting()
-        {
-            if (currencyLoading) return;
-            EventHandler toggle = CurrencyToggleRequested;
-            if (toggle != null) toggle(this, EventArgs.Empty);
-        }
-
         internal string DescribeDetailsForTesting()
         {
             List<string> parts = new List<string>();

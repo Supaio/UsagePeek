@@ -64,6 +64,11 @@ namespace UsagePeek
         private const int WindowDesignWidth = 220;
         private const int WindowDesignHeight = 310;
         private const int ClawdWindowDesignHeight = 253;
+        private const float ClawdHorizontalMarginDesign = 6f;
+        private const float ClawdHappyHorizontalMarginDesign = 1f;
+        private const float ClawdBubbleClearanceDesignY = 76f;
+        private const float ClawdHappyBubbleClearanceDesignY = 74f;
+        private const float ClawdBottomSafeDesignY = 249f;
         private const int PetHintDesignHeight = 20;
         private const int PettingAnimationDurationMilliseconds = 960;
         private const int PettingGestureTimeoutMilliseconds = 700;
@@ -111,6 +116,13 @@ namespace UsagePeek
         private PetGifAnimation clawdTyping;
         private PetGifAnimation currentClawdAnimation;
         private double clawdAnimationStartedAt;
+        private PetGifAnimation lastRenderedClawdClip;
+        private bool lastRenderedClawdMirror;
+        private bool hasLastClawdBodyPosition;
+        private float lastClawdBodyDesignX;
+        private float lastClawdBodyBottomDesignY;
+        private float clawdCatchOffsetX;
+        private float clawdCatchOffsetY;
         private SolidBrush workEffectBrush;
         private Pen workEffectPen;
         private readonly Timer displayRecoveryTimer;
@@ -621,11 +633,11 @@ namespace UsagePeek
         {
             if (value == PetAppearance.Clawd && clawdIdle == null)
             {
-                clawdWalking = new PetGifAnimation("clawd-crab-walking.gif", 1.12f, 64, 77, true);
-                clawdHappy = new PetGifAnimation("clawd-happy.gif", 1.70f, 64, 108);
-                clawdNervous = new PetGifAnimation("clawd-working-confused.gif", 1.68f, 76, 109);
-                clawdTyping = new PetGifAnimation("clawd-working-typing.gif", 1.70f, 60, 120);
-                clawdIdle = new PetGifAnimation("clawd-idle-living.gif", 1.34f, 64, 84);
+                clawdWalking = new PetGifAnimation("clawd-crab-walking.gif", 1.08f, 64.5f, 77f, true);
+                clawdHappy = new PetGifAnimation("clawd-happy.gif", 1.70f, 64.0f, 108f, false, 16);
+                clawdNervous = new PetGifAnimation("clawd-working-confused.gif", 1.44f, 81.0f, 109f, false, 0, true, true);
+                clawdTyping = new PetGifAnimation("clawd-working-typing.gif", 1.46f, 59.5f, 120f);
+                clawdIdle = new PetGifAnimation("clawd-idle-living.gif", 1.30f, 64.0f, 84f, false, 0, true, false);
                 clawdAverageColor = CalculateArtworkAverageColor(clawdIdle.FrameAt(0d));
             }
             InvalidateUsageBubble();
@@ -996,6 +1008,35 @@ namespace UsagePeek
                 double elapsed = currentClawdAnimation == clip && !pettingActive
                     ? animationSeconds - clawdAnimationStartedAt : 0d;
                 return clip.FrameIndexAt(elapsed);
+            }
+        }
+
+        internal bool ClawdUsesMirroredSymbolFrameForTesting
+        {
+            get
+            {
+                if (petAppearance != PetAppearance.Clawd || clawdIdle == null) return false;
+                PetGifAnimation clip = SelectClawdAnimation();
+                bool mirror = MirrorArtwork != clip.FacesLeft;
+                return mirror && clip.HasMirroredSymbolFrameForTesting(ClawdFrameIndexForTesting);
+            }
+        }
+
+        internal int ClawdConnectedLimbFrameCountForTesting
+        {
+            get
+            {
+                if (petAppearance != PetAppearance.Clawd || clawdIdle == null) return 0;
+                return SelectClawdAnimation().ConnectedLimbFrameCountForTesting;
+            }
+        }
+
+        internal int ClawdMirroredSymbolFrameCountForTesting
+        {
+            get
+            {
+                if (petAppearance != PetAppearance.Clawd || clawdIdle == null) return 0;
+                return SelectClawdAnimation().MirroredSymbolFrameCountForTesting;
             }
         }
 
@@ -1437,6 +1478,10 @@ namespace UsagePeek
             clawdTransitionTime = -1d;
             if (resetBlends)
             {
+                lastRenderedClawdClip = null;
+                hasLastClawdBodyPosition = false;
+                clawdCatchOffsetX = 0f;
+                clawdCatchOffsetY = 0f;
                 walkingBlend = 0f;
                 workingBlend = 0f;
                 nervousBlend = mood == PetMood.Nervous ? 1f : 0f;
@@ -1866,6 +1911,14 @@ namespace UsagePeek
                 StepDampedSpring(ref inertiaY, ref inertiaVelY, 0f, 54f, 8.8f, elapsed);
                 turnImpulse *= (float)Math.Exp(-elapsed * 8.5d);
                 if (Math.Abs(turnImpulse) < 0.001f) turnImpulse = 0f;
+                if (clawdCatchOffsetX != 0f || clawdCatchOffsetY != 0f)
+                {
+                    float clawdDecay = (float)Math.Exp(-elapsed * 14d);
+                    clawdCatchOffsetX *= clawdDecay;
+                    clawdCatchOffsetY *= clawdDecay;
+                    if (Math.Abs(clawdCatchOffsetX) < 0.15f) clawdCatchOffsetX = 0f;
+                    if (Math.Abs(clawdCatchOffsetY) < 0.15f) clawdCatchOffsetY = 0f;
+                }
             }
 
             if (petAppearance == PetAppearance.Clawd && clawdIdle != null)
@@ -1975,14 +2028,83 @@ namespace UsagePeek
                     ScaleDesign(PetHintDesignHeight, scale);
                 Bitmap characterImage;
                 bool mirror = MirrorArtwork;
+                int clawdFrameIndex = 0;
+                int clawdShiftScreenX = 0;
+                int clawdShiftScreenY = 0;
                 if (clip != null)
                 {
                     SyncClawdClip(clip);
-                    characterImage = clip.FrameAt(pettingActive ? 0d :
-                        animationSeconds - clawdAnimationStartedAt);
-                    petWidth = Math.Max(1, (int)Math.Round(characterImage.Width * clip.DesignScale * scale));
-                    petHeight = Math.Max(1, (int)Math.Round(characterImage.Height * clip.DesignScale * scale));
+                    clawdFrameIndex = pettingActive ? 0 :
+                        clip.FrameIndexAt(animationSeconds - clawdAnimationStartedAt);
                     mirror = mirror != clip.FacesLeft;
+                    characterImage = clip.FrameAtIndex(clawdFrameIndex, mirror);
+
+                    float groundDesignY = DesignHeight - PetHintDesignHeight;
+                    bool isHappyClip = clip == clawdHappy;
+                    float horizontalMargin = isHappyClip
+                        ? ClawdHappyHorizontalMarginDesign : ClawdHorizontalMarginDesign;
+                    float topSafeY = isHappyClip
+                        ? ClawdHappyBubbleClearanceDesignY : ClawdBubbleClearanceDesignY;
+                    float effectiveDesignScale = clip.ResolveDesignScale(
+                        WindowDesignWidth, groundDesignY,
+                        topSafeY, ClawdBottomSafeDesignY,
+                        horizontalMargin);
+                    float localBodyOffsetX =
+                        (clip.BodyCenterXAtFrame(clawdFrameIndex) - clip.CenterX) * effectiveDesignScale;
+                    float nominalBodyDesignX = WindowDesignWidth * 0.5f +
+                        (mirror ? -localBodyOffsetX : localBodyOffsetX);
+                    float nominalBodyBottomDesignY = groundDesignY +
+                        (clip.BodyBottomYAtFrame(clawdFrameIndex) - clip.GroundY) * effectiveDesignScale;
+
+                    if (hasLastClawdBodyPosition &&
+                        (lastRenderedClawdClip != clip || lastRenderedClawdMirror != mirror))
+                    {
+                        if (pettingActive)
+                        {
+                            clawdCatchOffsetX = 0f;
+                            clawdCatchOffsetY = 0f;
+                        }
+                        else
+                        {
+                            clawdCatchOffsetX = lastClawdBodyDesignX - nominalBodyDesignX;
+                            clawdCatchOffsetY = lastClawdBodyBottomDesignY - nominalBodyBottomDesignY;
+                        }
+                    }
+                    else if (pettingActive)
+                    {
+                        clawdCatchOffsetX = 0f;
+                        clawdCatchOffsetY = 0f;
+                    }
+
+                    float minShiftX, maxShiftX, minShiftY, maxShiftY;
+                    clip.GetSafeDesignShiftRange(
+                        effectiveDesignScale, mirror,
+                        WindowDesignWidth, groundDesignY,
+                        topSafeY, ClawdBottomSafeDesignY,
+                        horizontalMargin,
+                        out minShiftX, out maxShiftX, out minShiftY, out maxShiftY);
+                    clawdCatchOffsetX = Math.Max(minShiftX, Math.Min(maxShiftX, clawdCatchOffsetX));
+                    clawdCatchOffsetY = Math.Max(minShiftY, Math.Min(maxShiftY, clawdCatchOffsetY));
+
+                    float totalDesignShiftY = clawdCatchOffsetY +
+                        (pettingActive ? 0f : EvaluateClawdBeatDesignOffsetY());
+                    totalDesignShiftY = Math.Max(minShiftY, Math.Min(maxShiftY, totalDesignShiftY));
+
+                    clawdShiftScreenX = (int)Math.Round(clawdCatchOffsetX * scale, MidpointRounding.AwayFromZero);
+                    clawdShiftScreenY = (int)Math.Round(totalDesignShiftY * scale, MidpointRounding.AwayFromZero);
+
+                    petWidth = Math.Max(1, (int)Math.Round(
+                        characterImage.Width * effectiveDesignScale * scale,
+                        MidpointRounding.AwayFromZero));
+                    petHeight = Math.Max(1, (int)Math.Round(
+                        characterImage.Height * effectiveDesignScale * scale,
+                        MidpointRounding.AwayFromZero));
+
+                    lastRenderedClawdClip = clip;
+                    lastRenderedClawdMirror = mirror;
+                    hasLastClawdBodyPosition = true;
+                    lastClawdBodyDesignX = nominalBodyDesignX + clawdCatchOffsetX;
+                    lastClawdBodyBottomDesignY = nominalBodyBottomDesignY + clawdCatchOffsetY;
                 }
                 else
                 {
@@ -2003,9 +2125,14 @@ namespace UsagePeek
                     petHeight * pose.ScaleY,
                     MidpointRounding.AwayFromZero));
                 int petLeft = clip == null ? (width - petWidth) / 2 :
-                    width / 2 - clip.CenterX * petWidth / characterImage.Width;
+                    (int)Math.Round(width * 0.5d - clip.CenterX * petWidth / (double)characterImage.Width,
+                        MidpointRounding.AwayFromZero) +
+                    (mirror ? -clawdShiftScreenX : clawdShiftScreenX);
                 int petTop = petBottom + ScaleDesign(pose.OffsetY, scale) -
-                    (clip == null ? petHeight : clip.GroundY * petHeight / characterImage.Height);
+                    (clip == null ? petHeight :
+                        (int)Math.Round(clip.GroundY * petHeight / (double)characterImage.Height,
+                            MidpointRounding.AwayFromZero)) +
+                    (clip == null ? 0 : clawdShiftScreenY);
                 if (!pettingActive)
                 {
                     if (petAppearance == PetAppearance.PhoebeChibi)
@@ -2026,10 +2153,6 @@ namespace UsagePeek
                     {
                         double glideFloat = 0.55d + 0.45d * Math.Sin(animationSeconds * 1.05d * Math.PI * 2d - 0.65d);
                         petTop -= (int)Math.Round(4.2d * walkingBlend * glideFloat * scale, MidpointRounding.AwayFromZero);
-                    }
-                    else if (clip != null)
-                    {
-                        petTop += ScaleDesign(EvaluateClawdBeatDesignOffsetY(), scale);
                     }
                 }
                 if (clip == null && mood == PetMood.Happy)
@@ -2059,7 +2182,7 @@ namespace UsagePeek
                     petLeft, petTop, petWidth, petHeight, characterImage.Size) : PointF.Empty;
                 overlayAnchors[0] = sweatAnchor;
                 overlayAnchors[1] = MapCharacterAnchor(clip == null ? GetHeadSourcePoint() :
-                    new PointF(clip.CenterX, clip.GroundY - 64),
+                    clip.HeadAnchorAtFrame(clawdFrameIndex),
                     petLeft, petTop, petWidth, petHeight, characterImage.Size);
                 using (Matrix characterTransform = graphics.Transform)
                     characterTransform.TransformPoints(overlayAnchors);
@@ -2094,9 +2217,11 @@ namespace UsagePeek
                 graphics.CompositingMode = CompositingMode.SourceOver;
                 if (pettingActive)
                 {
+                    float contactNudge = petAppearance == PetAppearance.Clawd
+                        ? (pettingContactXRatio - 0.50f) * 6f * scale
+                        : (pettingContactXRatio - 0.52f) * 8f * scale;
                     DrawPettingHand(graphics,
-                        currentHeadAnchor.X - sceneShiftX +
-                            (pettingContactXRatio - 0.52f) * 8f * scale,
+                        currentHeadAnchor.X - sceneShiftX + contactNudge,
                         currentHeadAnchor.Y,
                         scale, pettingProgress);
                 }
@@ -2310,16 +2435,20 @@ namespace UsagePeek
                 return;
             }
 
-            int handWidth = Math.Max(1, ScaleDesign(196, scale));
+            bool isClawd = petAppearance == PetAppearance.Clawd;
+            int handDesignWidth = isClawd ? 152 : 196;
+            float contactOffsetXRatio = isClawd ? 0.66f : 0.70f;
+            float contactOffsetYRatio = isClawd ? 0.91f : 0.82f;
+            int handWidth = Math.Max(1, ScaleDesign(handDesignWidth, scale));
             int handHeight = Math.Max(1, (int)Math.Round(
                 handWidth * PettingHandContentBounds.Height /
                     (double)PettingHandContentBounds.Width,
                 MidpointRounding.AwayFromZero));
             int handLeft = (int)Math.Round(
-                contactX - (handWidth * 0.70f),
+                contactX - (handWidth * contactOffsetXRatio),
                 MidpointRounding.AwayFromZero);
             int handTop = (int)Math.Round(
-                contactY - (handHeight * 0.82f) +
+                contactY - (handHeight * contactOffsetYRatio) +
                     (verticalOffset * scale),
                 MidpointRounding.AwayFromZero);
             Rectangle destination = new Rectangle(

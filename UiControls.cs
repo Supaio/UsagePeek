@@ -29,11 +29,6 @@ namespace UsagePeek
             return value < 0f ? 0f : value > 1f ? 1f : value;
         }
 
-        public static double Clamp01(double value)
-        {
-            return value < 0d ? 0d : value > 1d ? 1d : value;
-        }
-
         public static float EaseOutQuint(float t)
         {
             float inv = 1f - Clamp01(t);
@@ -626,14 +621,6 @@ namespace UsagePeek
             float pixelSize = Math.Max(1f, adjustedPointSize * 96f / 72f);
             return new Font(resolvedFamily, pixelSize,
                 resolvedStyle, GraphicsUnit.Pixel);
-        }
-
-        public static Font LogicalFont(Control control, Font source)
-        {
-            return new Font(source.FontFamily,
-                Math.Max(1f, source.SizeInPoints * 96f / 72f),
-                source.Style, GraphicsUnit.Pixel,
-                source.GdiCharSet, source.GdiVerticalFont);
         }
 
         public static void StyleButton(Button button, bool primary)
@@ -1289,32 +1276,6 @@ namespace UsagePeek
         }
     }
 
-    internal sealed class GlassDivider : Control
-    {
-        public bool CardSurface { get; set; }
-
-        public GlassDivider()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.OptimizedDoubleBuffer |
-                ControlStyles.ResizeRedraw |
-                ControlStyles.UserPaint, true);
-            TabStop = false;
-        }
-
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-            UiDrawing.FillControlBackdrop(this, e.Graphics, e.ClipRectangle, CardSurface);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Color lineColor = UiDrawing.IsGlassHost(this) ? UiColors.GlassDivider : UiColors.Border;
-            using (SolidBrush brush = new SolidBrush(lineColor))
-                e.Graphics.FillRectangle(brush, ClientRectangle);
-        }
-    }
-
     internal sealed class GlassFlowLayoutPanel : FlowLayoutPanel
     {
         public GlassFlowLayoutPanel()
@@ -1551,10 +1512,8 @@ namespace UsagePeek
 
     internal sealed class SurfacePanel : Panel
     {
-        public bool ShowTopRule { get; set; }
         public bool ShowSoftCard { get; set; }
         public int CardRadius { get; set; }
-        public Color AccentStripeColor { get; set; }
 
         public SurfacePanel()
         {
@@ -1564,9 +1523,7 @@ namespace UsagePeek
                 ControlStyles.SupportsTransparentBackColor |
                 ControlStyles.UserPaint, true);
             BackColor = UiColors.Background;
-            ShowTopRule = true;
             CardRadius = 14;
-            AccentStripeColor = Color.Empty;
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -1582,13 +1539,13 @@ namespace UsagePeek
                 using (SolidBrush brush = new SolidBrush(solidBg))
                     e.Graphics.FillRectangle(brush, e.ClipRectangle);
             }
-            if (!ShowTopRule && !ShowSoftCard) return;
+            if (!ShowSoftCard) return;
             GraphicsState state = e.Graphics.Save();
             UiDrawing.BeginLogicalPaint(this, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int w = UiDrawing.LogicalWidth(this);
             int h = UiDrawing.LogicalHeight(this);
-            if (ShowSoftCard && w > 4 && h > 4)
+            if (w > 4 && h > 4)
             {
                 Rectangle card = new Rectangle(0, 0, w - 1, h - 2);
                 if (glass)
@@ -1614,19 +1571,6 @@ namespace UsagePeek
                         }
                     }
                 }
-                if (!AccentStripeColor.IsEmpty)
-                {
-                    Color stripe = UiColors.Normalize(AccentStripeColor);
-                    using (GraphicsPath bar = UiDrawing.RoundedRectangle(
-                        new Rectangle(5, 12, 3, Math.Max(8, h - 25)), 2))
-                    using (SolidBrush brush = new SolidBrush(stripe))
-                        e.Graphics.FillPath(brush, bar);
-                }
-            }
-            else if (ShowTopRule)
-            {
-                using (Pen divider = new Pen(UiDrawing.WithAlpha(UiColors.Border, UiTheme.IsDark ? 120 : 155)))
-                    e.Graphics.DrawLine(divider, 0, 1, w, 1);
             }
             e.Graphics.Restore(state);
         }
@@ -2638,7 +2582,6 @@ namespace UsagePeek
             float cx = circle.X + circle.Width * 0.5f;
             float cy = circle.Y + circle.Height * 0.5f;
             using (Pen pen = new Pen(color, 1.55f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-            using (SolidBrush brush = new SolidBrush(color))
             {
                 if (string.Equals(kind, "pin", StringComparison.Ordinal))
                 {

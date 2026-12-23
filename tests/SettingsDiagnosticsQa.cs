@@ -26,6 +26,7 @@ internal static class SettingsDiagnosticsQa
         VerifySelectorPopupLifecycle();
         VerifyDiagnosticsOverview();
         VerifyAsyncDiagnostics();
+        VerifyDiagnosticPrefetchReuse();
         VerifyMemoryFailureReport();
 
         if (failures > 0)
@@ -218,6 +219,9 @@ internal static class SettingsDiagnosticsQa
                 "a late canceled probe cannot replace the current diagnostic report");
 
             Task closing = form.RefreshDiagnosticsAsync();
+            Check(!closing.IsCompleted && form.DiagnosticsLoadingForTesting &&
+                form.CopyDiagnosticsEnabledForTesting && form.DiagnosticsTextForTesting.Contains("v9.0.2"),
+                "refresh leaves the last complete diagnostic report available while the new probe is pending");
             form.Dispose();
             Check(cancellations[2].IsCancellationRequested,
                 "disposing settings cancels a running diagnostic probe");
@@ -237,6 +241,53 @@ internal static class SettingsDiagnosticsQa
         if (!task.IsCompleted)
             throw new TimeoutException("Diagnostic refresh did not complete.");
         if (!task.IsCanceled) task.GetAwaiter().GetResult();
+    }
+
+    private static void VerifyDiagnosticPrefetchReuse()
+    {
+        var pending = new TaskCompletionSource<DiagnosticsSnapshot>();
+        int requests = 0;
+        CancellationToken cancellation = CancellationToken.None;
+        using (var form = new SettingsForm(null, delegate(CancellationToken token)
+        {
+            requests++;
+            cancellation = token;
+            return pending.Task;
+        }))
+        {
+            form.Opacity = 0d;
+            form.Location = new Point(-10000, -10000);
+            form.Show();
+            form.ScheduleDiagnosticsPrefetch();
+            Application.DoEvents();
+            Check(requests == 1 && !form.DiagnosticsPageVisibleForTesting,
+                "opening general settings prefetches diagnostics without switching pages");
+
+            Task refresh = form.ShowDiagnosticsForTestingAsync();
+            Check(requests == 1 && !cancellation.IsCancellationRequested &&
+                !refresh.IsCompleted && form.DiagnosticsLoadingForTesting,
+                "opening diagnostics reuses the local probe already in progress");
+
+            form.Hide();
+            Check(cancellation.IsCancellationRequested,
+                "hiding the window cancels the reused local diagnostic probe");
+            pending.SetResult(CreateDiagnostics());
+            FinishDiagnosticsRefresh(refresh);
+            Check(!form.DiagnosticsTextForTesting.Contains("UsagePeek 诊断信息"),
+                "a late prefetch cannot update the hidden diagnostic page");
+
+            pending = new TaskCompletionSource<DiagnosticsSnapshot>();
+            form.ShowGeneralSettings();
+            form.Show();
+            form.ScheduleDiagnosticsPrefetch();
+            Application.DoEvents();
+            pending.SetResult(CreateDiagnostics());
+            FinishDiagnosticsRefresh(form.CurrentDiagnosticsTaskForTesting);
+            FinishDiagnosticsRefresh(form.ShowDiagnosticsForTestingAsync());
+            Check(requests == 2 && form.CopyDiagnosticsEnabledForTesting &&
+                form.DiagnosticsTextForTesting.Contains("UsagePeek 诊断信息"),
+                "the first diagnostic view can display a completed prefetch immediately");
+        }
     }
 
     private static void VerifySwitchRepaint()

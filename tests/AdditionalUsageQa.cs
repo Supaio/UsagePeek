@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -48,6 +49,7 @@ internal static class AdditionalUsageQa
             VerifyAntigravityDesktopStatus();
             VerifyAntigravityQuotaHistory(Path.Combine(root, "quota-history"));
             VerifyGeminiWebQuota(Path.Combine(root, "gemini-web"));
+            VerifyQuotaOverview();
             VerifyAntigravityTps(Path.Combine(root, "tps"));
             Console.WriteLine("Additional usage QA passed.");
             return 0;
@@ -958,6 +960,7 @@ internal static class AdditionalUsageQa
         var provider = new GeminiWebQuota(directory, cancellation => visible);
         Func<UsageSnapshot> refresh = () => provider.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
         Check(provider.Load() == null && refresh() == quota && provider.Load().IsStale &&
+            provider.IsObservationConfirmed(quota.FetchedAtUtc) &&
             provider.ReadHistory(now, now.AddHours(1)).Count == 1,
             "Gemini web: reading an open usage page saves a separate quota snapshot and history");
         UsageSnapshot cached = provider.Load();
@@ -970,12 +973,94 @@ internal static class AdditionalUsageQa
             "Gemini web: rereading an unchanged page updates capture time without duplicating history");
         visible = null;
         Check(refresh() == null && refresh() == null && provider.Load().FetchedAtUtc == now.AddMinutes(2) &&
+            !provider.IsObservationConfirmed(now.AddMinutes(2)) &&
             provider.ReadHistory(now, now.AddHours(1)).Count == 1,
             "Gemini web: a closed or unreadable page preserves the snapshot and history");
         visible = GeminiWebQuota.ParsePage(page.Replace("43.25% used", "50% used"), now.AddMinutes(3), timeZone);
         Check(refresh() == visible && provider.Load().Primary.RemainingPercentExact == 50m &&
+            provider.IsObservationConfirmed(visible.FetchedAtUtc) &&
             provider.ReadHistory(now, now.AddHours(1)).Count == 2,
             "Gemini web: reopening the official page accepts the next quota reading");
+    }
+
+    private static void VerifyQuotaOverview()
+    {
+        DateTime now = new DateTime(2026, 12, 20, 13, 30, 0, DateTimeKind.Utc);
+        var codex = new UsageSnapshot
+        {
+            PlanType = "pro",
+            FetchedAtUtc = now,
+            Primary = new UsageWindowSnapshot { WindowDurationMinutes = 300, UsedPercent = 80, ResetsAtUtc = now.AddSeconds(1) },
+            Secondary = new UsageWindowSnapshot { WindowDurationMinutes = 10080, UsedPercent = 100, ResetsAtUtc = now.AddDays(1) }
+        };
+        var gemini = new UsageSnapshot
+        {
+            PlanType = "Google AI Pro",
+            FetchedAtUtc = now.AddSeconds(-1),
+            Primary = new UsageWindowSnapshot { WindowDurationMinutes = 300, RemainingPercentExact = 72m, ResetsAtUtc = now.AddMinutes(4) },
+            Secondary = new UsageWindowSnapshot { WindowDurationMinutes = 10080, RemainingPercentExact = 100m, ResetsAtUtc = now.AddSeconds(2) }
+        };
+        var antigravity = new SourceQuotaSnapshot
+        {
+            PlanType = "Google AI Pro",
+            ObservedAtUtc = now.AddSeconds(-2),
+            Windows = new List<SourceQuotaWindow>
+            {
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.GeminiFiveHours, RemainingPercent = 0.3m, ResetsAtUtc = now.AddMinutes(2) },
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.GeminiWeekly, RemainingPercent = 63m, ResetsAtUtc = now.AddDays(6) },
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptWeekly, RemainingPercent = 0m, ResetsAtUtc = now.AddDays(2) }
+            }
+        };
+        var claude = new SourceQuotaSnapshot
+        {
+            ObservedAtUtc = now.AddSeconds(-3),
+            ClaudeSpendLimit = new ClaudeCodeSpendLimit { UsedPercent = 99m }
+        };
+
+        QuotaOverviewSnapshot result = QuotaOverview.Build(codex, gemini, antigravity, claude);
+        Check(result.Entries.Select(row => row.Source).SequenceEqual(new[]
+            {
+                QuotaOverviewSource.Codex, QuotaOverviewSource.GeminiWeb,
+                QuotaOverviewSource.AntigravityGemini, QuotaOverviewSource.AntigravityClaudeGpt
+            }),
+            "Overview: all visible groups are distinct and a Claude spend limit alone is not a quota");
+        Check(result.Entries[0].FiveHours == null && result.Entries[0].Weekly.RemainingPercent == 0m &&
+            result.Entries[0].GetStatus(now) == QuotaOverviewStatus.Exhausted && codex.Primary != null,
+            "Overview: Codex Pro suppresses 5h without changing its input snapshot or hiding real zero");
+        Check(result.Entries[2].FiveHours.RemainingPercent == 0.3m &&
+            result.Entries[2].GetStatus(now) == QuotaOverviewStatus.Low &&
+            result.Entries[3].FiveHours == null && result.Entries[3].Weekly.RemainingPercent == 0m,
+            "Overview: Antigravity groups preserve fractional and zero values without inventing missing windows");
+
+        QuotaOverviewReset next = result.GetNextReset(now);
+        Check(next != null && next.Entry.Source == QuotaOverviewSource.AntigravityGemini &&
+            next.Window == next.Entry.FiveHours && next.ResetsAtUtc == now.AddMinutes(2),
+            "Overview: earliest upcoming reset skips hidden and already-full windows");
+        DateTime atReset = next.ResetsAtUtc;
+        Check(next.Window.GetStatus(atReset) == QuotaOverviewStatus.AwaitingSync &&
+            next.Window.RemainingPercent == 0.3m &&
+            result.GetNextReset(atReset).Entry.Source == QuotaOverviewSource.GeminiWeb,
+            "Overview: reaching a reset time keeps the last percentage and moves the next-reset marker");
+
+        claude.Windows = new List<SourceQuotaWindow>
+        {
+            new SourceQuotaWindow { Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName, RemainingPercent = 77.5m }
+        };
+        result = QuotaOverview.Build(codex, gemini, antigravity, claude, online: false);
+        Check(result.Entries.Count == 5 && result.Entries.Take(4).All(row => row.GetStatus(now) == QuotaOverviewStatus.AwaitingSync) &&
+            result.Entries[4].GetStatus(now) == QuotaOverviewStatus.Available && result.Entries[4].FiveHours == null &&
+            result.Entries[2].ObservedAtUtc == antigravity.ObservedAtUtc && result.GetNextReset(now) == null,
+            "Overview: going offline preserves group observations while Claude's locally reported data remains readable");
+        result = QuotaOverview.Build(codex, gemini, antigravity, claude, antigravityIsStale: true, geminiWebIsStale: true);
+        Check(result.Entries[1].GetStatus(now) == QuotaOverviewStatus.AwaitingSync &&
+            result.Entries[3].GetStatus(now) == QuotaOverviewStatus.AwaitingSync &&
+            result.GetNextReset(now).Entry.Source == QuotaOverviewSource.Codex &&
+            result.Entries[4].GetStatus(now.AddMinutes(12)) == QuotaOverviewStatus.AwaitingSync,
+            "Overview: failed reads and old statusline samples cannot confirm a reset");
+        result = QuotaOverview.Build(null, null, null, null);
+        Check(result.Entries.All(row => row.GetStatus(now) == QuotaOverviewStatus.Unavailable &&
+            !row.ObservedAtUtc.HasValue) && result.GetNextReset(now) == null,
+            "Overview: missing data stays distinct from zero usage or zero remaining");
     }
 
     private static void VerifyAntigravityTps(string root)

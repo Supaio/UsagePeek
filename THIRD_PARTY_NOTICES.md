@@ -76,14 +76,8 @@ UsagePeek with the built-in imagegen tool using user-supplied visual references.
 Their generation prompts are saved alongside the PNG files as
 `assets/pet-claude-girl.prompt.txt` and `assets/pet-milk-frog.prompt.txt`.
 
-The five early frame-animation studies in `assets/animations/` were generated with
-the built-in imagegen tool using the existing character artwork as references.
-Their prompt set and packing details are recorded in `assets/animations/PROMPTS.md`.
-The whale-maid and Phoebe character credits and artwork rights above also apply
-to their derived animation frames. The project license excludes those frames.
-These studies are kept as design references and are not embedded in the current
-executable. The continuous 2D rig uses the original character PNGs as textures;
-their existing artwork credits and rights continue to apply.
+The continuous 2D rig uses the original character PNGs as textures. The
+artwork credits and rights above apply to those textures.
 
 The petting-hand overlay is embedded as `assets/petpet-hand-v2.png`. The
 repository does not document its artwork license.

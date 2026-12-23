@@ -45,7 +45,6 @@ namespace UsagePeek
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
-            EnableModalEntrance = true;
             UseGlassBackdrop = true;
             AtomicFirstPaint = true;
 
@@ -238,7 +237,6 @@ namespace UsagePeek
                 emptyLabel.TextAlign = ContentAlignment.MiddleCenter;
                 emptyLabel.Text = "刷新后会按模型显示 Token 数量与百分比";
                 SurfacePanel emptyCard = new SurfacePanel();
-                emptyCard.ShowTopRule = false;
                 emptyCard.ShowSoftCard = true;
                 emptyCard.CardRadius = 14;
                 emptyCard.Size = new Size(382, 86);

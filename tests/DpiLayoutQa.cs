@@ -32,6 +32,8 @@ internal static class DpiLayoutQa
         VerifyConversationRankingForm();
         VerifyUsageBreakdowns();
         VerifyUsageSourceSidebar();
+        VerifyQuotaOverview();
+        VerifyRememberedDashboardPage();
         VerifyGeminiWebMainPanel();
         VerifyClaudeCodeFirstClass();
         VerifyAboutForm();
@@ -64,6 +66,7 @@ internal static class DpiLayoutQa
             using (MainForm form = new MainForm())
             {
                 form.Opacity = 0d;
+                form.SetInitialDashboardPage(DashboardPage.Codex);
                 PillLabelControl pill = FindControl<PillLabelControl>(form);
                 Label title = FindControl<Label>(form, "Codex");
                 GlyphButtonControl history = FindControl<GlyphButtonControl>(form, "用量历史");
@@ -577,10 +580,139 @@ internal static class DpiLayoutQa
         }
     }
 
+    private static void VerifyRememberedDashboardPage()
+    {
+        Rectangle area = Screen.PrimaryScreen.WorkingArea;
+        Rectangle anchor = new Rectangle(area.Right - 120, area.Bottom - 140, 96, 120);
+        using (MainForm form = new MainForm())
+        {
+            form.Opacity = 0d;
+            form.SetInitialDashboardPage(DashboardPage.Overview);
+            var changes = new List<DashboardPage>();
+            DashboardPage? firstPage = null;
+            form.DashboardPageChanged += delegate { changes.Add(form.CurrentDashboardPage); };
+            form.VisibleChanged += delegate
+            {
+                if (form.Visible && !firstPage.HasValue) firstPage = form.CurrentDashboardPage;
+            };
+            form.ShowNearAnchor(anchor);
+            AssertEqual<DashboardPage?>(DashboardPage.Overview, firstPage,
+                "the first visible pane opens on overview from the pet");
+            AssertEqual(0, changes.Count, "the first overview does not rewrite the saved page");
+
+            form.SetAntigravityPreviewForTesting(null, null);
+            form.ShowSource(UsageSource.Antigravity);
+            AdditionalUsagePanel additional = FindControl<AdditionalUsagePanel>(form);
+            additional.SelectAntigravityQuotaGroup(AntigravityQuotaGroup.ClaudeGpt);
+            AssertEqual(true, changes.SequenceEqual(new[]
+                { DashboardPage.AntigravityGemini, DashboardPage.AntigravityClaudeGpt }),
+                "navigation reports the last provider and subsequently selected Antigravity group");
+            form.Hide();
+            form.ShowNearTray();
+            AssertEqual(DashboardPage.AntigravityClaudeGpt, form.CurrentDashboardPage,
+                "hiding the panel and then opening from the tray keeps the current group");
+            AssertEqual(2, changes.Count, "reopening the remembered page does not generate duplicate saves");
+        }
+
+        using (MainForm form = new MainForm())
+        {
+            form.Opacity = 0d;
+            form.SetAntigravityPreviewForTesting(null, null);
+            form.SetInitialDashboardPage(DashboardPage.AntigravityClaudeGpt);
+            int changes = 0;
+            form.DashboardPageChanged += delegate { changes++; };
+            form.ShowNearTray();
+            AssertEqual(DashboardPage.AntigravityClaudeGpt, form.CurrentDashboardPage,
+                "a new window restores the previous Antigravity group from its saved preference");
+            AssertEqual(0, changes, "restoring a saved provider does not change the preference");
+        }
+
+        using (MainForm form = new MainForm())
+        {
+            form.Opacity = 0d;
+            form.SetInitialDashboardPage(DashboardPage.AntigravityClaudeGpt);
+            form.ShowSource(UsageSource.Codex);
+            form.ShowNearTray();
+            AssertEqual(DashboardPage.Codex, form.CurrentDashboardPage,
+                "an explicit provider selected before the first show overrides the remembered page");
+        }
+    }
+
+    private static void VerifyQuotaOverview()
+    {
+        DateTime now = DateTime.UtcNow;
+        var codex = new UsageSnapshot
+        {
+            PlanType = "Pro",
+            FetchedAtUtc = now,
+            Secondary = new UsageWindowSnapshot { WindowDurationMinutes = 10080, UsedPercent = 32, ResetsAtUtc = now.AddDays(4) }
+        };
+        var gemini = new UsageSnapshot
+        {
+            IsStale = true,
+            FetchedAtUtc = now.AddMinutes(-5),
+            Primary = new UsageWindowSnapshot { WindowDurationMinutes = 300, UsedPercent = 30, ResetsAtUtc = now.AddMinutes(1) }
+        };
+        var antigravity = new SourceQuotaSnapshot
+        {
+            ObservedAtUtc = now,
+            Windows = new List<SourceQuotaWindow>
+            {
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.GeminiFiveHours, RemainingPercent = 0.3m, ResetsAtUtc = now.AddHours(1) },
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptWeekly, RemainingPercent = 0m, ResetsAtUtc = now.AddDays(3) }
+            }
+        };
+        var claude = new SourceQuotaSnapshot
+        {
+            ObservedAtUtc = now,
+            Windows = new List<SourceQuotaWindow>
+            {
+                new SourceQuotaWindow { Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName, RemainingPercent = 50m }
+            }
+        };
+        QuotaOverviewSnapshot overview = QuotaOverview.Build(codex, gemini, antigravity, claude);
+        using (MainForm form = new MainForm())
+        {
+            form.Opacity = 0d;
+            form.Show();
+            form.SetAntigravityPreviewForTesting(antigravity, null);
+            UsageSourceButton overviewButton = FindControl<UsageSourceButton>(form, "总览");
+            overviewButton.PerformClick();
+            form.SetOverviewSnapshotForTesting(overview);
+            GlassQuotaOverviewControl view = form.OverviewControlForTesting;
+            AssertEqual(true, form.IsOverviewSelected && view.Visible && view.EntryCount == 5,
+                "the overview button opens the real five-row overview in the main window");
+            AssertEqual(true, view.FormatEntrySummaryForTesting(1).Contains("待同步") &&
+                view.FormatEntrySummaryForTesting(2).Contains("<1%") &&
+                view.FormatEntrySummaryForTesting(3).Contains("0%") &&
+                view.NextResetSummaryForTesting.Contains("AGY · Gemini"),
+                "overview renders stale, fractional, and exhausted quotas with the correct next reset");
+            foreach (int dpi in new[] { 96, 120, 144, 192 })
+            {
+                form.ApplyDpiForTesting(dpi);
+                Rectangle content = view.RectangleToScreen(view.ClientRectangle);
+                AccessibleObject lastRow = view.AccessibilityObject.GetChild(4);
+                AssertEqual(true, lastRow != null && !lastRow.Bounds.IsEmpty && content.Contains(lastRow.Bounds),
+                    "the last of five overview rows fits within the view at DPI " + dpi);
+            }
+            form.ActivateOverviewEntryForTesting(3);
+            AssertEqual(true, !form.IsOverviewSelected && form.CurrentSource == UsageSource.Antigravity &&
+                form.SelectedAntigravityGroup == AntigravityQuotaGroup.ClaudeGpt,
+                "the Claude/GPT row opens the corresponding Antigravity group");
+            overviewButton.PerformClick();
+            form.SetOverviewSnapshotForTesting(overview);
+            form.ActivateOverviewEntryForTesting(2);
+            AssertEqual(true, !form.IsOverviewSelected && form.CurrentSource == UsageSource.Antigravity &&
+                form.SelectedAntigravityGroup == AntigravityQuotaGroup.Gemini,
+                "returning to overview and opening Gemini selects the other Antigravity group");
+        }
+    }
+
     private static void VerifyUsageSourceSidebar()
     {
         using (MainForm form = new MainForm())
         {
+            UsageSourceButton overview = FindControl<UsageSourceButton>(form, "总览");
             UsageSourceButton codex = FindControl<UsageSourceButton>(form, "Codex");
             UsageSourceButton geminiWeb = FindControl<UsageSourceButton>(form, "Gemini Web");
             UsageSourceButton antigravity = FindControl<UsageSourceButton>(form, "Antigravity");
@@ -588,17 +720,17 @@ internal static class DpiLayoutQa
             UsageSourceButton ustc = FindControl<UsageSourceButton>(form, "中科大 DeepSeek");
             GlyphButtonControl historyButton = FindControl<GlyphButtonControl>(form, "用量历史");
             AssertEqual(true, codex.Selected, "the initial page selects Codex");
-            AssertEqual(true, codex.Left < geminiWeb.Left && geminiWeb.Left < antigravity.Left &&
+            AssertEqual(true, overview.Left < codex.Left && codex.Left < geminiWeb.Left && geminiWeb.Left < antigravity.Left &&
                 antigravity.Left < claude.Left && claude.Left < ustc.Left,
-                "Codex, Gemini Web, Antigravity, Claude Code and USTC are in the requested order");
-            foreach (int dpi in new[] { 96, 144, 192 })
+                "Overview leads Codex, Gemini Web, Antigravity, Claude Code and USTC without changing provider order");
+            foreach (int dpi in new[] { 96, 120, 144, 192 })
             {
                 form.ApplyDpiForTesting(dpi);
                 float scale = dpi / 96f;
-                AssertEqual(new Size(Scale(108, scale), Scale(34, scale)), ustc.Size,
+                AssertEqual(new Size(Scale(96, scale), Scale(34, scale)), ustc.Size,
                     "sidebar glass capsule hit targets scale at DPI " + dpi);
-                AssertEqual(true, codex.Parent.Top > historyButton.Bottom,
-                    "five-source glass capsule dock sits cleanly below top utility row at DPI " + dpi);
+                AssertEqual(true, codex.Parent.Top > historyButton.Bottom && ustc.Right <= codex.Parent.ClientSize.Width,
+                    "the six-tab dock stays below the utility row and inside the panel at DPI " + dpi);
             }
 
             form.ApplyDpiForTesting(96);
@@ -2221,6 +2353,7 @@ internal static class DpiLayoutQa
             form.Opacity = 0d;
             form.PrepareForDisplay();
             ModernNumberControl scale = FindControl<ModernNumberControl>(form);
+            Button testConnection = FindControl<Button>(form, "测试连接");
             UsageThemeMode original = UiTheme.Mode;
             try
             {
@@ -2239,7 +2372,7 @@ internal static class DpiLayoutQa
                         form.ApplyDpiForTesting(dpi);
                         using (Bitmap frame = new Bitmap(form.Width, form.Height))
                             form.DrawToBitmap(frame, new Rectangle(Point.Empty, frame.Size));
-                        AssertEqual(true, !form.DiagnosticsPageVisibleForTesting && scale.Visible &&
+                        AssertEqual(true, !form.DiagnosticsPageVisibleForTesting && !testConnection.Visible && scale.Visible &&
                             scale.Value == initial.PetScalePercent && form.VisibleControlsReadyForTesting,
                             "settings redraws the general page after reopening in " + theme + " at " + dpi + " DPI");
                         form.Hide();

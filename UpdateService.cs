@@ -142,38 +142,66 @@ namespace UsagePeek
             }
 
             EnsureTargetDirectoryWritable(Application.ExecutablePath);
-            byte[] bytes;
-            using (WebClient client = CreateClient())
-            {
-                bytes = await client.DownloadDataTaskAsync(update.DownloadUri);
-            }
-
-            if (bytes == null || bytes.Length < 2 ||
-                bytes.Length > MaximumDownloadBytes ||
-                bytes[0] != (byte)'M' || bytes[1] != (byte)'Z')
-            {
-                throw new InvalidOperationException("下载内容不是有效的 Windows 程序。");
-            }
-
-            string actualHash = ExecutableIntegrity.ComputeSha256(bytes);
-            if (!string.Equals(actualHash, update.Sha256,
-                StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(
-                    "更新文件 SHA-256 校验失败，已拒绝安装。");
-            }
-
             Directory.CreateDirectory(updateRoot);
             string staged = Path.Combine(updateRoot,
-                "UsagePeek-" + update.LatestVersion + ".exe");
-            File.WriteAllBytes(staged, bytes);
-            return new PreparedUpdate
+                "UsagePeek-" + update.LatestVersion + "-" + Guid.NewGuid().ToString("N") + ".exe");
+            try
             {
-                StagedPath = staged,
-                TargetPath = Application.ExecutablePath,
-                Version = update.LatestVersion,
-                Sha256 = update.Sha256
-            };
+                using (WebClient client = CreateClient())
+                using (Stream response = await client.OpenReadTaskAsync(update.DownloadUri))
+                using (FileStream file = new FileStream(staged, FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None, 81920, true))
+                {
+                    await CopyUpdateAsync(response, file, MaximumDownloadBytes);
+                }
+
+                using (FileStream file = File.OpenRead(staged))
+                {
+                    if (file.ReadByte() != 'M' || file.ReadByte() != 'Z')
+                    {
+                        throw new InvalidOperationException("下载内容不是有效的 Windows 程序。");
+                    }
+                }
+
+                string actualHash = await ExecutableIntegrity.ComputeSha256Async(
+                    staged, CancellationToken.None);
+                if (!string.Equals(actualHash, update.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        "更新文件 SHA-256 校验失败，已拒绝安装。");
+                }
+
+                return new PreparedUpdate
+                {
+                    StagedPath = staged,
+                    TargetPath = Application.ExecutablePath,
+                    Version = update.LatestVersion,
+                    Sha256 = update.Sha256
+                };
+            }
+            catch
+            {
+                try { File.Delete(staged); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                throw;
+            }
+        }
+
+        internal static async Task CopyUpdateAsync(Stream response, Stream destination, int maximumBytes)
+        {
+            byte[] buffer = new byte[81920];
+            int total = 0;
+            int count;
+            while ((count = await response.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) != 0)
+            {
+                if (count > maximumBytes - total)
+                {
+                    throw new InvalidOperationException("更新文件超过大小上限。");
+                }
+                await destination.WriteAsync(buffer, 0, count).ConfigureAwait(false);
+                total += count;
+            }
         }
 
         public void LaunchUpdater(PreparedUpdate update)

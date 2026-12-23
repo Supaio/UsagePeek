@@ -43,6 +43,9 @@ internal static class PetModeQa
             VerifyFrogGlance();
             VerifyClawd();
             VerifyClawdPixelEdges();
+            VerifyClawdSideMargins();
+            VerifyClawdCelebration();
+            VerifyClawdNervousArt();
             VerifyContinuousAnimations();
             VerifyDesktopActivity();
             VerifyAutoMovementSwitch();
@@ -93,6 +96,8 @@ internal static class PetModeQa
             "new installs do not force the pet above other windows");
         Check(initial.GetPetAutoMoveEnabled(),
             "new installs allow automatic pet movement");
+        Check(initial.GetDashboardPage() == DashboardPage.Overview,
+            "first-time dashboard opens default to the overview");
 
         initial.SetDisplayMode(UsageDisplayMode.Pet);
         initial.SetPetLocation(new Point(321, 654));
@@ -101,6 +106,7 @@ internal static class PetModeQa
         initial.SetPetScalePercent(137);
         initial.SetPetAlwaysOnTop(true);
         initial.SetPetAutoMoveEnabled(false);
+        initial.SetDashboardPage(DashboardPage.AntigravityClaudeGpt);
         settings.Save(initial);
 
         DisplayModePreference restored = settings.Load();
@@ -119,10 +125,15 @@ internal static class PetModeQa
             "optional pet topmost mode survives restart");
         Check(!restored.GetPetAutoMoveEnabled(),
             "disabled automatic movement survives restart");
+        Check(restored.GetDashboardPage() == DashboardPage.AntigravityClaudeGpt,
+            "the last Antigravity dashboard group survives restart");
+        restored.SetDashboardPage(DashboardPage.AntigravityGemini);
         restored.SetPetAutoMoveEnabled(true);
         settings.Save(restored);
         Check(settings.Load().GetPetAutoMoveEnabled(),
             "automatic movement can be enabled again and survives restart");
+        Check(settings.Load().GetDashboardPage() == DashboardPage.AntigravityGemini,
+            "switching Antigravity groups updates the remembered page");
 
         string legacyPath = Path.Combine(root, "legacy-display.json");
         File.WriteAllText(legacyPath, "{\"Mode\":\"pet\",\"PetAlwaysOnTop\":true}");
@@ -131,6 +142,9 @@ internal static class PetModeQa
             "older preferences without the movement option retain automatic walking and existing settings");
         Check(legacy.GetPetUsageDisplayMode() == PetUsageDisplayMode.Remaining,
             "older preferences without a quota display mode default to remaining");
+        Check(legacy.GetDashboardPage() == DashboardPage.Overview &&
+            new DisplayModePreference { DashboardPageId = "retired-page" }.GetDashboardPage() == DashboardPage.Overview,
+            "legacy and unrecognized dashboard pages fall back to the overview");
         Check(new DisplayModePreference { PetUsageMode = "unknown" }.GetPetUsageDisplayMode() ==
                 PetUsageDisplayMode.Remaining,
             "unrecognized quota display modes default to remaining");
@@ -2191,6 +2205,219 @@ internal static class PetModeQa
                 }
             }
         }
+    }
+
+    private static void VerifyClawdSideMargins()
+    {
+        Rectangle workArea = new Rectangle(0, 0, 1920, 1080);
+        foreach (int dpi in new[] { 96, 144, 192 })
+            foreach (bool faceLeft in new[] { false, true })
+            {
+                using (PetForm form = new PetForm())
+                {
+                    form.SetAppearance(PetAppearance.Clawd);
+                    form.ApplyDpiForTesting(dpi);
+                    form.Location = new Point(680, 330);
+                    Point cursor = new Point(faceLeft ? 30 : 1750, 300);
+                    form.AdvanceDesktopMotionForTesting(false, cursor, workArea, 0d, false);
+
+                    foreach (bool typing in new[] { true, false })
+                    {
+                        form.SetCodexTps(typing, typing ? (double?)30d : null, false);
+                        form.SetMoodForTesting(typing ? PetMood.Normal : PetMood.Nervous, 0.35f);
+                        form.AdvanceDesktopMotionForTesting(false, cursor, workArea, 0d, false);
+                        double sample = typing ? 1.24d : 1.92d;
+                        for (double remaining = sample; remaining > 0.00001d; remaining -= 0.1d)
+                            form.AdvanceDesktopMotionForTesting(false, cursor, workArea, Math.Min(remaining, 0.1d), false);
+
+                        string context = (typing ? "typing" : "confused") +
+                            " at " + dpi + " DPI facing " + (faceLeft ? "left" : "right");
+                        Check(form.FacingLeftForTesting == faceLeft &&
+                            form.ClawdFrameIndexForTesting == (typing ? 15 : 10),
+                            "Clawd reaches the edge-case frame for " + context);
+                        using (Bitmap image = form.RenderImageForTesting())
+                        {
+                            bool paintedAtEdge = false;
+                            for (int y = 0; y < image.Height && !paintedAtEdge; y++)
+                                paintedAtEdge = image.GetPixel(0, y).A != 0 || image.GetPixel(image.Width - 1, y).A != 0;
+                            Check(!paintedAtEdge, "Clawd leaves a transparent side margin for " + context);
+                        }
+                    }
+                }
+            }
+    }
+
+    private static void VerifyClawdCelebration()
+    {
+        Rectangle workArea = new Rectangle(0, 0, 1920, 1080);
+        double[] times = { 0.52d, 1.08d, 1.80d };
+        int bodyOrange = Color.FromArgb(208, 128, 96).ToArgb();
+        int sparkleGold = Color.FromArgb(240, 240, 144).ToArgb();
+        foreach (bool faceLeft in new[] { false, true })
+        {
+            using (PetForm form = new PetForm())
+            {
+                form.SetAppearance(PetAppearance.Clawd);
+                form.ApplyDpiForTesting(96);
+                form.Location = new Point(680, 330);
+                Point cursor = new Point(faceLeft ? 30 : 1750, 300);
+                form.AdvanceDesktopMotionForTesting(false, cursor, workArea, 0d, false);
+                form.SetMoodForTesting(PetMood.Happy, 0.35f);
+                form.AdvanceDesktopMotionForTesting(false, cursor, workArea, 0d, false);
+                int[] bodyTops = new int[times.Length];
+                int visibleSparkles = 0;
+                bool sparkleOverQuota = false;
+                double sampled = 0d;
+                for (int index = 0; index < times.Length; index++)
+                {
+                    for (double remaining = times[index] - sampled; remaining > 0.00001d; remaining -= 0.1d)
+                        form.AdvanceDesktopMotionForTesting(false, cursor, workArea, Math.Min(remaining, 0.1d), false);
+                    sampled = times[index];
+                    using (Bitmap image = form.RenderImageForTesting())
+                    {
+                        bodyTops[index] = image.Height;
+                        for (int y = 0; y < image.Height; y++)
+                            for (int x = 0; x < image.Width; x++)
+                            {
+                                int pixel = image.GetPixel(x, y).ToArgb();
+                                if (pixel == bodyOrange && y >= 73 && y < bodyTops[index])
+                                    bodyTops[index] = y;
+                                if (index == 1 && pixel == sparkleGold)
+                                {
+                                    visibleSparkles++;
+                                    if (y < 73) sparkleOverQuota = true;
+                                }
+                            }
+                    }
+                }
+                string facing = faceLeft ? "left" : "right";
+                // The original GIF's frame 7 and frame 23 body tops differ by 55 source pixels.
+                int jumpHeight = bodyTops[2] - bodyTops[0];
+                Check(jumpHeight >= 92 && jumpHeight <= 95,
+                    "Clawd preserves its original celebration jump height facing " + facing + ": " + jumpHeight + " px");
+                Check(visibleSparkles >= 240 && !sparkleOverQuota,
+                    "Clawd celebration sparkles remain visible below the bubble facing " + facing);
+            }
+        }
+    }
+
+    private static void VerifyClawdNervousArt()
+    {
+        Rectangle workArea = new Rectangle(0, 0, 1920, 1080);
+        foreach (int dpi in new[] { 96, 144, 192 })
+            foreach (int size in new[] { 50, 100, 200 })
+                foreach (bool faceLeft in new[] { false, true })
+                {
+                    using (PetForm form = new PetForm())
+                    {
+                        form.SetAppearance(PetAppearance.Clawd);
+                        form.ApplyDpiForTesting(dpi);
+                        form.SetScalePercent(size);
+                        form.Location = new Point(680, 330);
+                        Point cursor = new Point(faceLeft ? 30 : 1750, 300);
+                        form.AdvanceDesktopMotionForTesting(false, cursor, workArea, 0d, false);
+                        form.SetMoodForTesting(PetMood.Nervous, 0.35f);
+                        form.AdvanceDesktopMotionForTesting(false, cursor, workArea, 0d, false);
+                        string scenario = dpi + " DPI, " + size + "%, " + (faceLeft ? "left" : "right");
+                        using (Bitmap first = form.RenderImageForTesting())
+                            CheckClawdNervousPixels(first, faceLeft, "opening claw pose at " + scenario, false);
+
+                        // Frame nine is the held pose in the user's screenshot.
+                        for (double remaining = 1.51d; remaining > 0.00001d; remaining -= 0.1d)
+                            form.AdvanceDesktopMotionForTesting(false, cursor, workArea, Math.Min(remaining, 0.1d), false);
+
+                        Check(form.FacingLeftForTesting == faceLeft && form.ClawdFrameIndexForTesting == 8,
+                            "Clawd reaches the reported nervous pose at " + scenario);
+                        using (Bitmap image = form.RenderImageForTesting())
+                            CheckClawdNervousPixels(image, faceLeft, scenario);
+                    }
+                }
+    }
+
+    private static void CheckClawdNervousPixels(
+        Bitmap image, bool faceLeft, string scenario, bool expectQuestion = true)
+    {
+        var questionPixels = new List<Point>();
+        var actorPixels = new HashSet<Point>();
+        Rectangle orangeBounds = Rectangle.Empty;
+        int firstArtRow = (int)Math.Ceiling(73d * image.Height / 253d);
+        for (int y = firstArtRow; y < image.Height; y++)
+            for (int x = 0; x < image.Width; x++)
+            {
+                Color pixel = image.GetPixel(x, y);
+                if (pixel.A < 128) continue;
+                Point point = new Point(x, y);
+                if (pixel.B >= 175 && pixel.B - pixel.R >= 100 && pixel.G - pixel.R >= 80)
+                {
+                    questionPixels.Add(point);
+                    continue;
+                }
+                if (pixel.R >= 176 && pixel.R - pixel.G >= 40 && pixel.B >= 70 && pixel.B <= 145)
+                {
+                    Rectangle onPixel = new Rectangle(x, y, 1, 1);
+                    orangeBounds = orangeBounds.IsEmpty ? onPixel : Rectangle.Union(orangeBounds, onPixel);
+                    actorPixels.Add(point);
+                }
+                else if (pixel.R < 80 && pixel.G < 80 && pixel.B < 80)
+                {
+                    actorPixels.Add(point);
+                }
+            }
+
+        if (expectQuestion)
+        {
+            int top = image.Height, bottom = -1;
+            double questionCenter = 0d;
+            foreach (Point point in questionPixels)
+            {
+                top = Math.Min(top, point.Y);
+                bottom = Math.Max(bottom, point.Y);
+                questionCenter += point.X;
+            }
+            Check(questionPixels.Count > 0 &&
+                (questionCenter / questionPixels.Count > image.Width / 2d) == faceLeft,
+                "Clawd's question mark follows the facing side at " + scenario);
+            double capX = 0d, dotX = 0d;
+            int capCount = 0, dotCount = 0;
+            int sampleRows = Math.Max(1, (bottom - top + 1) / 6);
+            foreach (Point point in questionPixels)
+            {
+                if (point.Y < top + sampleRows) { capX += point.X; capCount++; }
+                if (point.Y > bottom - sampleRows) { dotX += point.X; dotCount++; }
+            }
+            Check(capCount > 0 && dotCount > 0 && capX / capCount > dotX / dotCount + 0.5d,
+                "Clawd's question mark stays readable at " + scenario);
+        }
+        else
+        {
+            Check(questionPixels.Count == 0, "Clawd's question mark is absent before its first frame at " + scenario);
+        }
+
+        actorPixels.RemoveWhere(point => !orangeBounds.Contains(point));
+        Point[] steps = { new Point(-1, 0), new Point(1, 0), new Point(0, -1), new Point(0, 1) };
+        int components = 0;
+        var connected = new Stack<Point>();
+        while (actorPixels.Count > 0)
+        {
+            Point seed = Point.Empty;
+            foreach (Point point in actorPixels) { seed = point; break; }
+            actorPixels.Remove(seed);
+            connected.Push(seed);
+            int count = 0;
+            while (connected.Count > 0)
+            {
+                Point point = connected.Pop();
+                count++;
+                foreach (Point step in steps)
+                {
+                    Point next = new Point(point.X + step.X, point.Y + step.Y);
+                    if (actorPixels.Remove(next)) connected.Push(next);
+                }
+            }
+            if (count >= 4) components++;
+        }
+        Check(components == 1, "Clawd's nervous body and limbs stay connected at " + scenario +
+            " (visible components " + components + ")");
     }
 
     private static void VerifyTravelDirectionAcrossAppearances()

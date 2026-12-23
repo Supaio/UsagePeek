@@ -70,6 +70,8 @@ $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
     (Join-Path $root 'AntigravityCliQuota.cs') `
     (Join-Path $root 'GeminiWebQuota.cs') `
     (Join-Path $root 'GeminiWebUsagePage.cs') `
+    (Join-Path $root 'QuotaOverview.cs') `
+    (Join-Path $root 'QuotaOverviewControl.cs') `
     (Join-Path $root 'ModelUsageForm.cs') `
     (Join-Path $root 'UsageHistoryForm.cs') `
     (Join-Path $root 'UsageBreakdownForm.cs') `

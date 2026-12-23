@@ -16,8 +16,10 @@ namespace UsagePeek
         private const int HtCaption = 0x2;
         internal const string OpenUsageCredit =
             "产品构思、用量展示与交互思路";
+#if USAGEPEEK_QA
         internal const string CharacterCredit =
             "鲸鱼娘形象 · ZipZipPipe";
+#endif
 
         internal string ExecutableSha256 { get; private set; }
         private readonly BrandMarkControl brandMark;
@@ -82,8 +84,6 @@ namespace UsagePeek
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
             AutoScroll = true;
-            EnableModalEntrance = false;
-            DisablePopoverEntrance = true;
             UseGlassBackdrop = false;
             AtomicFirstPaint = true;
 
@@ -138,7 +138,6 @@ namespace UsagePeek
                 8.1f, FontStyle.Regular, UiColors.Secondary, true);
             descriptionLabel.Multiline = true;
             appInfoCard = new SurfacePanel();
-            appInfoCard.ShowTopRule = false;
             appInfoCard.ShowSoftCard = true;
             appInfoCard.CardRadius = 14;
             appInfoCard.BackColor = UiColors.Background;
@@ -554,7 +553,6 @@ namespace UsagePeek
         private static SurfacePanel CreateCreditCard(Point location)
         {
             SurfacePanel panel = new SurfacePanel();
-            panel.ShowTopRule = false;
             panel.ShowSoftCard = true;
             panel.CardRadius = 14;
             panel.BackColor = UiColors.Background;

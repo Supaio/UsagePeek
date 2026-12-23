@@ -191,7 +191,6 @@ namespace UsagePeek
             SurfacePanel tokenCard = new SurfacePanel
             {
                 Bounds = new Rectangle(18, 118, 484, 329),
-                ShowTopRule = false,
                 ShowSoftCard = true,
                 CardRadius = 15
             };
@@ -293,7 +292,6 @@ namespace UsagePeek
             {
                 Name = "ConversationUsageRanking",
                 Bounds = new Rectangle(18, RankingTop, 484, RankingHeight),
-                ShowTopRule = false,
                 ShowSoftCard = true,
                 CardRadius = 15
             };
@@ -336,7 +334,6 @@ namespace UsagePeek
             SurfacePanel accountCard = new SurfacePanel
             {
                 Bounds = new Rectangle(18, AccountTop, 484, 130),
-                ShowTopRule = false,
                 ShowSoftCard = true,
                 CardRadius = 15
             };
@@ -367,7 +364,6 @@ namespace UsagePeek
             SurfacePanel card = new SurfacePanel
             {
                 Bounds = new Rectangle(18, top, 484, QuotaCardHeight),
-                ShowTopRule = false,
                 ShowSoftCard = true,
                 CardRadius = 15
             };

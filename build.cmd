@@ -58,7 +58,7 @@ if not "%~1"=="" set "OUTPUT=%~1"
   Program.cs UsageModels.cs IUsageProvider.cs CodexResponseParser.cs ^
   CodexExecutableLocator.cs CodexUsageProvider.cs CodexTpsMonitor.cs LocalUsageScanner.cs OpenAiModelPrices.cs AntigravityModelPrices.cs UsageCache.cs DisplayFormatting.cs ^
   AdditionalUsageReader.cs AntigravityUsageDatabase.cs AntigravityTpsMonitor.cs ClaudeCodeTpsMonitor.cs AntigravityDesktopStatus.cs AntigravityCliQuota.cs SourceQuotaStatusLine.cs AdditionalUsagePanel.cs UsageSourceButton.cs ^
-  GeminiWebQuota.cs GeminiWebUsagePage.cs ^
+  GeminiWebQuota.cs GeminiWebUsagePage.cs QuotaOverview.cs QuotaOverviewControl.cs ^
   ExchangeRateService.cs StartupManager.cs ExecutableIntegrity.cs UpdateService.cs ^
   DisplayModeSettings.cs DiagnosticsSnapshot.cs SettingsForm.cs ^
   PetRigAnimation.cs PetGifAnimation.cs AnimationFrameClock.cs LayeredPetSurface.cs ^

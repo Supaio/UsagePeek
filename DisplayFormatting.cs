@@ -56,22 +56,6 @@ namespace UsagePeek
             return projection;
         }
 
-        public static string FormatResetCompact(DateTime? resetsAtUtc)
-        {
-            if (!resetsAtUtc.HasValue)
-            {
-                return "重置时间未知";
-            }
-
-            TimeSpan remaining = resetsAtUtc.Value - DateTime.UtcNow;
-            if (remaining.TotalSeconds <= 0)
-            {
-                return "等待额度重置";
-            }
-
-            return FormatDuration(remaining) + "后重置";
-        }
-
         public static string FormatPace(UsageWindowSnapshot window)
         {
             UsageProjectionSnapshot projection = ProjectUsage(window, DateTime.UtcNow);
@@ -236,24 +220,6 @@ namespace UsagePeek
                 CultureInfo.InvariantCulture);
         }
 
-        public static string FormatLifetimeTokens(UsageSnapshot snapshot)
-        {
-            if (snapshot != null && snapshot.AccountTokenUsage != null &&
-                snapshot.AccountTokenUsage.LifetimeTokens.HasValue)
-            {
-                return FormatTokens(snapshot.AccountTokenUsage.LifetimeTokens.Value) +
-                    " tokens";
-            }
-
-            TokenPeriodSnapshot local = snapshot == null ||
-                snapshot.LocalTokenUsage == null
-                ? null
-                : snapshot.LocalTokenUsage.Lifetime;
-            return local != null && local.HasData
-                ? FormatTokens(local.TotalTokens) + " tokens"
-                : "暂无数据";
-        }
-
         public static string FormatLifetimeScope(UsageSnapshot snapshot)
         {
             if (snapshot != null && snapshot.AccountTokenUsage != null &&
@@ -288,25 +254,6 @@ namespace UsagePeek
 
             return string.Format(CultureInfo.InvariantCulture,
                 "{0}分", Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes)));
-        }
-
-        public static string FormatReset(DateTime? resetsAtUtc)
-        {
-            if (!resetsAtUtc.HasValue)
-            {
-                return "未提供重置时间";
-            }
-
-            TimeSpan remaining = resetsAtUtc.Value - DateTime.UtcNow;
-            if (remaining.TotalSeconds <= 0)
-            {
-                return "等待服务器更新额度";
-            }
-
-            string relative = FormatDuration(remaining);
-
-            return string.Format(CultureInfo.CurrentCulture,
-                "{0} 后重置 · {1:M月d日 HH:mm}", relative, resetsAtUtc.Value.ToLocalTime());
         }
 
         public static string FormatFetched(DateTime fetchedAtUtc)

@@ -31,6 +31,16 @@ internal static class RenderQa
         if (dark) mode = mode.Substring(0, mode.Length - 5);
         UiTheme.SetMode(dark ? UsageThemeMode.Dark : UsageThemeMode.Light);
         int dpi = args.Length > 2 ? int.Parse(args[2]) : 0;
+        if (string.Equals(mode, "pet-clawd", StringComparison.OrdinalIgnoreCase))
+        {
+            RenderClawdPreview(output, dpi);
+            return;
+        }
+        if (string.Equals(mode, "pet-clawd-nervous-directions", StringComparison.OrdinalIgnoreCase))
+        {
+            RenderClawdNervousDirections(output, dpi);
+            return;
+        }
         bool settings = string.Equals(mode, "settings",
             StringComparison.OrdinalIgnoreCase) ||
             mode.StartsWith("diagnostics", StringComparison.OrdinalIgnoreCase);
@@ -418,6 +428,14 @@ internal static class RenderQa
 
         using (MainForm form = new MainForm())
         {
+            if (string.Equals(mode, "quota-overview", StringComparison.OrdinalIgnoreCase))
+            {
+                form.ShowOverview();
+                form.SetOverviewSnapshotForTesting(CreateOverviewPreview(snapshot));
+                Render(form, output, dpi);
+                return;
+            }
+
             bool quotaChart = mode.StartsWith("chart-", StringComparison.OrdinalIgnoreCase);
             bool liveChart = mode.StartsWith("live", StringComparison.OrdinalIgnoreCase);
             bool offline = string.Equals(mode, "offline",
@@ -907,6 +925,141 @@ internal static class RenderQa
                 ResetsAtUtc = reset
             }
         };
+    }
+
+    private static void RenderClawdNervousDirections(string output, int dpi)
+    {
+        const int padding = 12;
+        const int titleHeight = 26;
+        Rectangle area = new Rectangle(0, 0, 1920, 1080);
+        var rendered = new Bitmap[2];
+        try
+        {
+            for (int index = 0; index < rendered.Length; index++)
+                using (PetForm form = new PetForm())
+                {
+                    form.SetAppearance(PetAppearance.Clawd);
+                    form.ApplyDpiForTesting(dpi > 0 ? dpi : 96);
+                    form.Location = new Point(680, 330);
+                    Point cursor = new Point(index == 0 ? 1750 : 30, 300);
+                    form.AdvanceDesktopMotionForTesting(false, cursor, area, 0d, false);
+                    form.SetMoodForTesting(PetMood.Nervous, 0.35f);
+                    form.AdvanceDesktopMotionForTesting(false, cursor, area, 0d, false);
+                    for (double left = 1.51d; left > 0.00001d; left -= 0.1d)
+                        form.AdvanceDesktopMotionForTesting(false, cursor, area, Math.Min(left, 0.1d), false);
+                    rendered[index] = form.RenderImageForTesting();
+                    Console.WriteLine("Nervous frame {0}, facing {1}",
+                        form.ClawdFrameIndexForTesting + 1, form.FacingLeftForTesting ? "left" : "right");
+                }
+
+            int tileWidth = rendered[0].Width + 2 * padding;
+            using (Bitmap sheet = new Bitmap(tileWidth * 2,
+                rendered[0].Height + titleHeight + 2 * padding, PixelFormat.Format32bppPArgb))
+            using (Graphics graphics = Graphics.FromImage(sheet))
+            using (Font font = new Font("Microsoft YaHei UI", 11f))
+            using (Brush ink = new SolidBrush(Color.FromArgb(26, 41, 62)))
+            {
+                graphics.Clear(Color.FromArgb(233, 240, 248));
+                for (int index = 0; index < rendered.Length; index++)
+                {
+                    int x = padding + tileWidth * index;
+                    graphics.DrawString(index == 0 ? "朝右" : "朝左", font, ink, x, padding);
+                    graphics.DrawImageUnscaled(rendered[index], x, padding + titleHeight);
+                }
+                sheet.Save(output, ImageFormat.Png);
+            }
+        }
+        finally
+        {
+            foreach (Bitmap image in rendered)
+                if (image != null) image.Dispose();
+        }
+    }
+
+    private static void RenderClawdPreview(string output, int dpi)
+    {
+        string[] labels = { "待机", "走路", "打字", "紧张", "开心", "摸头" };
+        double[] sampleTimes = { 0d, 0.44d, 1.24d, 1.92d, 1.08d, 0d };
+        const int padding = 12;
+        const int titleHeight = 26;
+        Rectangle workArea = new Rectangle(0, 0, 1920, 1080);
+        Point cursor = new Point(1750, 300);
+        using (PetForm form = new PetForm())
+        {
+            form.SetAppearance(PetAppearance.Clawd);
+            if (dpi > 0) form.ApplyDpiForTesting(dpi);
+            form.Location = new Point(680, 330);
+            form.SetUsage(new UsageSnapshot
+            {
+                PlanType = "Plus",
+                Primary = new UsageWindowSnapshot { UsedPercent = 40, ResetsAtUtc = DateTime.UtcNow.AddHours(2) },
+                Secondary = new UsageWindowSnapshot { UsedPercent = 26, ResetsAtUtc = DateTime.UtcNow.AddDays(3) }
+            });
+            int tileWidth = form.Width + 2 * padding;
+            int tileHeight = form.Height + titleHeight + 2 * padding;
+            using (Bitmap sheet = new Bitmap(tileWidth * 3, tileHeight * 2, PixelFormat.Format32bppPArgb))
+            using (Graphics graphics = Graphics.FromImage(sheet))
+            using (Font labelFont = new Font("Microsoft YaHei UI", 11f, FontStyle.Regular))
+            using (Brush labelInk = new SolidBrush(Color.FromArgb(26, 41, 62)))
+            {
+                graphics.Clear(Color.FromArgb(233, 240, 248));
+                for (int index = 0; index < labels.Length; index++)
+                {
+                    bool walking = index == 1;
+                    form.SetCodexTps(index == 2, index == 2 ? (double?)30d : null, false);
+                    form.SetMoodForTesting(index == 3 ? PetMood.Nervous : index == 4 ? PetMood.Happy : PetMood.Normal, 0.35f);
+                    form.AdvanceDesktopMotionForTesting(walking, cursor, workArea, 0d, false);
+                    for (double remaining = sampleTimes[index]; remaining > 0.00001d; remaining -= 0.1d)
+                        form.AdvanceDesktopMotionForTesting(walking, cursor, workArea, Math.Min(remaining, 0.1d), false);
+                    if (index == 5) form.SetPettingProgressForTesting(0.16f);
+
+                    int x = tileWidth * (index % 3) + padding;
+                    int y = tileHeight * (index / 3) + padding;
+                    graphics.DrawString(labels[index], labelFont, labelInk, x, y);
+                    using (Bitmap image = form.RenderImageForTesting())
+                        graphics.DrawImageUnscaled(image, x, y + titleHeight);
+                    Console.WriteLine("{0}: {1}, frame {2}", labels[index],
+                        form.ClawdAnimationNameForTesting, form.ClawdFrameIndexForTesting + 1);
+                }
+                sheet.Save(output, ImageFormat.Png);
+            }
+        }
+    }
+
+    private static QuotaOverviewSnapshot CreateOverviewPreview(UsageSnapshot codex)
+    {
+        DateTime now = DateTime.UtcNow;
+        codex.PlanType = "Pro";
+        var gemini = new UsageSnapshot
+        {
+            PlanType = "Google AI Pro",
+            FetchedAtUtc = now.AddMinutes(-18),
+            IsStale = true,
+            Primary = new UsageWindowSnapshot { WindowDurationMinutes = 300, UsedPercent = 31, ResetsAtUtc = now.AddHours(2) },
+            Secondary = new UsageWindowSnapshot { WindowDurationMinutes = 10080, UsedPercent = 24, ResetsAtUtc = now.AddDays(4) }
+        };
+        var antigravity = new SourceQuotaSnapshot
+        {
+            PlanType = "Google AI Pro",
+            ObservedAtUtc = now.AddMinutes(-2),
+            Windows = new List<SourceQuotaWindow>
+            {
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.GeminiFiveHours, RemainingPercent = 8.5m, ResetsAtUtc = now.AddMinutes(37) },
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.GeminiWeekly, RemainingPercent = 72m, ResetsAtUtc = now.AddDays(5) },
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptFiveHours, RemainingPercent = 36m, ResetsAtUtc = now.AddHours(2) },
+                new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptWeekly, RemainingPercent = 0m, ResetsAtUtc = now.AddDays(2) }
+            }
+        };
+        var claude = new SourceQuotaSnapshot
+        {
+            ObservedAtUtc = now.AddMinutes(-1),
+            Windows = new List<SourceQuotaWindow>
+            {
+                new SourceQuotaWindow { Name = SourceQuotaSnapshot.ClaudeCodeFiveHoursName, RemainingPercent = 91m, ResetsAtUtc = now.AddHours(2) },
+                new SourceQuotaWindow { Name = SourceQuotaSnapshot.ClaudeCodeWeeklyName, RemainingPercent = 84m, ResetsAtUtc = now.AddDays(6) }
+            }
+        };
+        return QuotaOverview.Build(codex, gemini, antigravity, claude);
     }
 
     private static DiagnosticsSnapshot CreateDiagnosticsPreview(string mode)

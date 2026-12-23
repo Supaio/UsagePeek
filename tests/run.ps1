@@ -54,6 +54,7 @@ $usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
     (Join-Path $root 'AntigravityCliQuota.cs') `
     (Join-Path $root 'GeminiWebQuota.cs') `
     (Join-Path $root 'GeminiWebUsagePage.cs') `
+    (Join-Path $root 'QuotaOverview.cs') `
     (Join-Path $root 'UsageModels.cs') `
     (Join-Path $root 'UsageCache.cs') `
     (Join-Path $root 'LocalUsageScanner.cs') `

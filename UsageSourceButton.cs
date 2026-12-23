@@ -18,10 +18,12 @@ namespace UsagePeek
     internal sealed class UsageSourceButton : Button
     {
         private const string GeminiSparkleResource = "GeminiSparkle";
+        private const string OverviewGridResource = "OverviewGrid";
         private readonly Bitmap mark;
         private readonly Rectangle artwork;
         private readonly bool circular;
         private readonly bool geminiSparkle;
+        private readonly bool overviewGrid;
         private Bitmap bakedDockIcon;
         private float bakedIconScale;
         private int bakedIconLogicalSize;
@@ -47,7 +49,8 @@ namespace UsagePeek
             this.artwork = artwork;
             this.circular = circular;
             geminiSparkle = string.Equals(resource, GeminiSparkleResource, StringComparison.Ordinal);
-            if (!geminiSparkle && !string.IsNullOrEmpty(resource))
+            overviewGrid = string.Equals(resource, OverviewGridResource, StringComparison.Ordinal);
+            if (!geminiSparkle && !overviewGrid && !string.IsNullOrEmpty(resource))
             {
                 using (Stream stream = typeof(UsageSourceButton).Assembly.GetManifestResourceStream("UsagePeek.Assets." + resource))
                 {
@@ -152,12 +155,12 @@ namespace UsagePeek
 
         internal void WarmDockIcon(Control host)
         {
-            EnsureBakedDockIcon(host, circular ? 19 : 18);
+            EnsureBakedDockIcon(host, overviewGrid ? 16 : (circular ? 18 : 17));
         }
 
         private Bitmap EnsureBakedDockIcon(Control host, int logicalSize)
         {
-            if (mark == null && !geminiSparkle) return null;
+            if (mark == null && !geminiSparkle && !overviewGrid) return null;
             DpiAwareForm form = host as DpiAwareForm ?? (host == null ? null : host.FindForm() as DpiAwareForm);
             float dpiScale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
             if (bakedDockIcon != null && bakedIconLogicalSize == logicalSize &&
@@ -169,10 +172,10 @@ namespace UsagePeek
                 bakedDockIcon.Dispose();
                 bakedDockIcon = null;
             }
-            if (geminiSparkle)
+            if (geminiSparkle || overviewGrid)
             {
                 int side = Math.Max(16, (int)Math.Round(logicalSize * dpiScale));
-                bakedDockIcon = CreateGeminiSparkleBitmap(side);
+                bakedDockIcon = geminiSparkle ? CreateGeminiSparkleBitmap(side) : CreateOverviewGridBitmap(side);
                 bakedIconLogicalSize = logicalSize;
                 bakedIconScale = dpiScale;
                 return bakedDockIcon;
@@ -204,6 +207,47 @@ namespace UsagePeek
             bakedIconLogicalSize = logicalSize;
             bakedIconScale = dpiScale;
             return bakedDockIcon;
+        }
+
+        internal static Bitmap CreateGeminiSparkleIcon(int side)
+        {
+            return CreateGeminiSparkleBitmap(side);
+        }
+
+        private static Bitmap CreateOverviewGridBitmap(int side)
+        {
+            Bitmap baked = new Bitmap(side, side, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(baked))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+                float pad = Math.Max(1f, side * 0.09f);
+                float gap = Math.Max(1.4f, side * 0.12f);
+                float cell = (side - pad * 2f - gap) * 0.5f;
+                float radius = Math.Max(1.4f, cell * 0.30f);
+                Color[] fills = new[]
+                {
+                    Color.FromArgb(10, 132, 255),
+                    Color.FromArgb(48, 209, 88),
+                    Color.FromArgb(148, 102, 255),
+                    Color.FromArgb(255, 159, 10)
+                };
+                RectangleF[] cells = new[]
+                {
+                    new RectangleF(pad, pad, cell, cell),
+                    new RectangleF(pad + cell + gap, pad, cell, cell),
+                    new RectangleF(pad, pad + cell + gap, cell, cell),
+                    new RectangleF(pad + cell + gap, pad + cell + gap, cell, cell)
+                };
+                for (int i = 0; i < cells.Length; i++)
+                {
+                    using (GraphicsPath path = UiDrawing.RoundedRectangleF(cells[i], radius))
+                    using (SolidBrush brush = new SolidBrush(fills[i]))
+                        g.FillPath(brush, path);
+                }
+            }
+            return baked;
         }
 
         private static Bitmap CreateGeminiSparkleBitmap(int side)
@@ -315,16 +359,18 @@ namespace UsagePeek
             }
 
             bool showLabel = width >= 54f;
+            bool compactPill = width < 116f;
             float expandT = showLabel ? 1f : UiMotion.Clamp01((width - MainForm.DockCollapsedWidth) /
                 (float)Math.Max(1, MainForm.DockExpandedWidth - MainForm.DockCollapsedWidth));
-            int iconLogical = circular ? 19 : 18;
-            float iconCenter = showLabel ? (x + 17f) : (x + UiMotion.Lerp(width / 2f, 17f, expandT));
+            int iconLogical = overviewGrid ? 16 : (circular ? (compactPill ? 18 : 19) : (compactPill ? 17 : 18));
+            float settledIconCenter = compactPill ? 14.5f : 17f;
+            float iconCenter = showLabel ? (x + settledIconCenter) : (x + UiMotion.Lerp(width / 2f, settledIconCenter, expandT));
             Bitmap baked = EnsureBakedDockIcon(host, iconLogical);
             if (baked != null)
             {
                 float iw;
                 float ih;
-                if (geminiSparkle)
+                if (geminiSparkle || overviewGrid)
                 {
                     iw = ih = iconLogical;
                 }
@@ -359,9 +405,12 @@ namespace UsagePeek
                 TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
                 if (width >= 106f) flags |= TextFormatFlags.EndEllipsis;
-                UiDrawing.DrawCrispText(host, graphics, shortTitle, "Microsoft YaHei UI", 9.6f, FontStyle.Bold,
-                    textColor, new Rectangle((int)Math.Round(x + 30f), (int)Math.Round(y),
-                        Math.Max(1, (int)Math.Round(width - 35f)), (int)Math.Round(height)), flags);
+                float textOffset = compactPill ? 26f : 30f;
+                float textMargin = compactPill ? 30f : 35f;
+                float fontSize = compactPill ? 9.2f : 9.6f;
+                UiDrawing.DrawCrispText(host, graphics, shortTitle, "Microsoft YaHei UI", fontSize, FontStyle.Bold,
+                    textColor, new Rectangle((int)Math.Round(x + textOffset), (int)Math.Round(y),
+                        Math.Max(1, (int)Math.Round(width - textMargin)), (int)Math.Round(height)), flags);
             }
         }
 

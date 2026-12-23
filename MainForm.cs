@@ -19,6 +19,8 @@ namespace UsagePeek
         private const int DockGap = 4;
         private const int DockInset = 0;
         private const int DockSourceCount = 5;
+        private const int DockTabCount = 6;
+        private const int OverviewPollIntervalMs = 20000;
         private const int ContentInset = 14;
         private const int ContentWidth = DashboardWidth - ContentInset * 2;
         private const int BentoGap = 10;
@@ -27,8 +29,8 @@ namespace UsagePeek
         private const int WmNclButtonDown = 0xA1;
         private const int HtCaption = 0x2;
 
-        // Fixed capsule widths for the 5-provider row (sum + 4*4px gaps = 532px = ContentWidth)
-        private static readonly int[] DockPillWidths = { 84, 90, 114, 120, 108 };
+        // Fixed capsule widths for the 6-tab row: Overview + 5 providers (sum + 5*4px gaps = 532px = ContentWidth)
+        private static readonly int[] DockPillWidths = { 64, 76, 82, 112, 82, 96 };
 
         private readonly PillLabelControl planPill;
         private readonly GlassLabel statusLabel;
@@ -39,6 +41,11 @@ namespace UsagePeek
         private readonly GlyphButtonControl historyButton;
         private readonly GlyphButtonControl pinButton;
         private readonly GlyphButtonControl closeButton;
+        private readonly Panel overviewPanel;
+        private readonly GlassQuotaOverviewControl overviewControl;
+        private readonly GlassLabel overviewStatusLabel;
+        private readonly GlyphButtonControl overviewRefreshButton;
+        private readonly Timer overviewPollTimer;
         private readonly GlassQuotaHeroCard quotaHeroCard;
         private readonly GlassAccountCard accountCard;
         private readonly GlassCostSparklineCard costSparklineCard;
@@ -59,7 +66,9 @@ namespace UsagePeek
         private readonly GlyphButtonControl[] liveStyleTabs = new GlyphButtonControl[3];
         private readonly UsageActivityControl activity;
         private readonly AdditionalUsagePanel additionalUsagePanel;
+        private readonly UsageSourceButton overviewButton;
         private readonly UsageSourceButton[] sourceButtons = new UsageSourceButton[DockSourceCount];
+        private readonly UsageSourceButton[] dockButtons = new UsageSourceButton[DockTabCount];
         private readonly ToolTip sourceToolTip = new ToolTip();
         private readonly QuotaHistory quotaHistory;
         private readonly AnimatedSegmentChrome chartRangeChrome;
@@ -68,6 +77,17 @@ namespace UsagePeek
         private bool dockAnimating;
         private bool additionalHandlesWarmed;
         private bool planPillShown;
+        private bool overviewSelected;
+        private bool overviewLoading;
+        private bool syncRefreshing;
+        private int overviewReadGeneration;
+        private QuotaOverviewSnapshot currentOverviewSnapshot;
+        private DashboardPage initialDashboardPage = DashboardPage.Overview;
+        private bool initialDashboardPagePending = true;
+        private bool suppressingDashboardPageChanged;
+#if USAGEPEEK_QA
+        private bool overviewPreviewPinned;
+#endif
         private int suppressDeactivateUntilTick;
         private UsageSource currentSource;
         private UsageSnapshot currentSnapshot;
@@ -87,14 +107,31 @@ namespace UsagePeek
         public event EventHandler EstimateAuditRequested;
         public event EventHandler SettingsRequested;
         public event EventHandler LiveChartVisibilityChanged;
+        public event EventHandler DashboardPageChanged;
 
         public UsageSource CurrentSource { get { return currentSource; } }
+#if USAGEPEEK_QA
+        public bool IsOverviewSelected { get { return overviewSelected; } }
+#endif
+
+        public DashboardPage CurrentDashboardPage
+        {
+            get
+            {
+                return overviewSelected ? DashboardPage.Overview : ResolveDashboardPage(currentSource);
+            }
+        }
+
+        internal void SetInitialDashboardPage(DashboardPage page)
+        {
+            initialDashboardPage = NormalizeDashboardPage(page);
+        }
 
         public bool IsLiveChartVisible
         {
             get
             {
-                return Visible && currentSource == UsageSource.Codex &&
+                return Visible && !overviewSelected && currentSource == UsageSource.Codex &&
                     !heatmapSelected && activity.Period == UsageChartPeriod.LiveTps;
             }
         }
@@ -103,7 +140,7 @@ namespace UsagePeek
         {
             get
             {
-                return Visible && currentSource == UsageSource.Antigravity &&
+                return Visible && !overviewSelected && currentSource == UsageSource.Antigravity &&
                     additionalUsagePanel != null && additionalUsagePanel.IsAntigravityLiveChartVisible;
             }
         }
@@ -112,7 +149,7 @@ namespace UsagePeek
         {
             get
             {
-                return Visible && currentSource == UsageSource.ClaudeCode &&
+                return Visible && !overviewSelected && currentSource == UsageSource.ClaudeCode &&
                     additionalUsagePanel != null && additionalUsagePanel.IsClaudeCodeLiveChartVisible;
             }
         }
@@ -235,14 +272,25 @@ namespace UsagePeek
             sourceToolTip.SetToolTip(closeButton, "收起面板");
             Controls.Add(closeButton);
 
-            // --- Row 2: 5-Provider Liquid Glass Capsule Dock ---
-            sidebar = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
+            // --- Row 2: Overview + 5-Provider Liquid Glass Capsule Dock ---
+            sidebar = new SurfacePanel { BackColor = UiColors.Background, TabIndex = 3 };
             sidebar.Paint += PaintProviderDock;
             Controls.Add(sidebar);
             dockThumbChrome = new AnimatedSegmentChrome(sidebar, delegate
             {
                 sidebar.Invalidate();
             }, 380f, 34f);
+
+            overviewButton = new UsageSourceButton("总览", "OverviewGrid", new Rectangle(0, 0, 64, 64), false)
+            {
+                DockMode = true,
+                ExternalDockThumb = false,
+                AccessibleDescription = "查看多平台剩余额度总览与最早重置"
+            };
+            overviewButton.Click += delegate { ShowOverview(); };
+            dockButtons[0] = overviewButton;
+            sourceToolTip.SetToolTip(overviewButton, "多平台额度总览（Alt+← 返回）");
+            sidebar.Controls.Add(overviewButton);
 
             AddSourceButton(sidebar, UsageSource.Codex, "Codex", "ProviderCodex.png", new Rectangle(6, 6, 91, 92));
             AddSourceButton(sidebar, UsageSource.GeminiWeb, "Gemini Web", "GeminiSparkle", new Rectangle(0, 0, 64, 64));
@@ -251,10 +299,40 @@ namespace UsagePeek
             AddSourceButton(sidebar, UsageSource.UstcDeepSeek, "中科大 DeepSeek", "ProviderUstc.jpg", new Rectangle(14, 32, 624, 624));
             sourceButtons[(int)UsageSource.Codex].Selected = true;
 
+            // --- Row 3a: Multi-Platform Quota Overview ---
+            overviewPanel = new SurfacePanel { BackColor = UiColors.Background, Visible = false, TabIndex = 4 };
+            Controls.Add(overviewPanel);
+
+            overviewControl = new GlassQuotaOverviewControl { TabIndex = 0 };
+            overviewControl.EntryActivated += delegate(object sender, QuotaOverviewEntryEventArgs args)
+            {
+                OpenOverviewEntry(args.Entry);
+            };
+            overviewControl.BackgroundDragRequested += DragWindow;
+            overviewPanel.Controls.Add(overviewControl);
+
+            overviewStatusLabel = CreateLabel(overviewPanel, "正在准备读取本地额度…", Rectangle.Empty, 9.0f, false);
+            overviewStatusLabel.ForeColor = UiColors.Muted;
+
+            overviewRefreshButton = new GlyphButtonControl("↻  刷新", false)
+            {
+                VisualStyle = GlyphButtonStyle.CircleIcon,
+                IconKind = "refresh",
+                AccessibleName = "刷新全部平台额度",
+                TabIndex = 1
+            };
+            overviewRefreshButton.Click += delegate
+            {
+                EventHandler handler = RefreshRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            sourceToolTip.SetToolTip(overviewRefreshButton, "刷新全部平台额度");
+            overviewPanel.Controls.Add(overviewRefreshButton);
+
             // --- Row 3: Codex 3-Tier Liquid Glass Bento ---
-            codexPanel = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
+            codexPanel = new SurfacePanel { BackColor = UiColors.Background };
             Controls.Add(codexPanel);
-            trendPage = new SurfacePanel { ShowTopRule = false, BackColor = UiColors.Background };
+            trendPage = new SurfacePanel { BackColor = UiColors.Background };
             codexPanel.Controls.Add(trendPage);
 
             // Tier 1: Wide Quota + Token KPI Card (left) & Account + Reset Credit Card (right)
@@ -277,13 +355,13 @@ namespace UsagePeek
             };
             costSparklineCard.DetailsExpandedChanged += delegate
             {
-                if (currentSource == UsageSource.Codex) UpdateExpandedLayout();
+                if (!overviewSelected && currentSource == UsageSource.Codex) UpdateExpandedLayout();
             };
             sourceToolTip.SetToolTip(costSparklineCard, "点击左侧查看估值对账 · 拖动中部查看历史 · 点击右侧切换币种或展开明细");
             trendPage.Controls.Add(costSparklineCard);
 
             // Tier 3: Full-width Token Activity Heatmap / Live TPS / 5h / 7d Glass Card
-            chartCard = new SurfacePanel { ShowTopRule = false, ShowSoftCard = true, CardRadius = 16 };
+            chartCard = new SurfacePanel { ShowSoftCard = true, CardRadius = 16 };
             chartCard.Paint += PaintChartCardChrome;
             trendPage.Controls.Add(chartCard);
 
@@ -393,6 +471,18 @@ namespace UsagePeek
             // --- Additional Sources Panel (Gemini Web / Antigravity / Claude Code / USTC) ---
             additionalUsagePanel = new AdditionalUsagePanel();
             additionalUsagePanel.AntigravityPlanChanged += delegate { UpdateHeaderPlanPill(); };
+            additionalUsagePanel.AntigravityGroupChanged += delegate
+            {
+                if (!suppressingDashboardPageChanged && !overviewSelected && currentSource == UsageSource.Antigravity)
+                {
+                    initialDashboardPagePending = false;
+                    NotifyDashboardPageChanged();
+                }
+            };
+            additionalUsagePanel.QuotaSnapshotsUpdated += delegate
+            {
+                if (overviewSelected && Visible) Observe(RefreshOverviewAsync(false));
+            };
             additionalUsagePanel.RefreshAllModelsRequested += delegate
             {
                 EventHandler handler = RefreshRequested;
@@ -433,6 +523,7 @@ namespace UsagePeek
             // Drag & keyboard handling
             MouseDown += DragWindow;
             sidebar.MouseDown += HandleSidebarMouseDown;
+            overviewPanel.MouseDown += DragWindow;
             codexPanel.MouseDown += DragWindow;
             trendPage.MouseDown += DragWindow;
             chartCard.MouseDown += DragWindow;
@@ -445,21 +536,49 @@ namespace UsagePeek
                     args.SuppressKeyPress = true;
                     Hide();
                 }
+                else if (args.Alt && args.KeyCode == Keys.Left && !overviewSelected)
+                {
+                    args.Handled = true;
+                    args.SuppressKeyPress = true;
+                    ShowOverview();
+                }
             };
 
             countdownTimer = new Timer();
             countdownTimer.Interval = 1000;
             countdownTimer.Tick += delegate
             {
-                if (!Visible || currentSource != UsageSource.Codex) return;
+                if (!Visible) return;
+                if (overviewSelected)
+                {
+                    if (overviewControl != null) overviewControl.Invalidate();
+                    return;
+                }
+                if (currentSource != UsageSource.Codex) return;
                 quotaHeroCard.Invalidate();
             };
             countdownTimer.Start();
 
+            overviewPollTimer = new Timer { Interval = OverviewPollIntervalMs };
+            overviewPollTimer.Tick += delegate
+            {
+                if (Visible && overviewSelected) Observe(RefreshOverviewAsync(false));
+            };
+
             Resize += delegate { UpdateRoundedRegion(); };
             VisibleChanged += delegate
             {
-                if (!Visible) FinishDockAnimation();
+                if (!Visible)
+                {
+                    FinishDockAnimation();
+                    overviewReadGeneration++;
+                    overviewPollTimer.Stop();
+                }
+                else if (overviewSelected)
+                {
+                    overviewPollTimer.Start();
+                    Observe(RefreshOverviewAsync(!overviewControl.HasSnapshot));
+                }
                 if (quotaChartReadAtUtc < DateTime.UtcNow.AddMinutes(-1)) quotaChartDirty = true;
                 LoadQuotaChart();
                 OnLiveChartVisibilityChanged();
@@ -467,11 +586,21 @@ namespace UsagePeek
             Deactivate += delegate
             {
                 if (unchecked(Environment.TickCount - suppressDeactivateUntilTick) < 0) return;
-                if (Visible && !TopMost && !refreshButton.Focused) Hide();
+                if (Visible && !TopMost && !refreshButton.Focused && !overviewRefreshButton.Focused) Hide();
             };
             LayoutDashboard();
             UpdateRoundedRegion();
             InitializeDpiLayout();
+        }
+
+        private static void Observe(Task task)
+        {
+            if (task == null) return;
+        }
+
+        private int ActiveDockIndex()
+        {
+            return overviewSelected ? 0 : (int)currentSource + 1;
         }
 
         private void AddSourceButton(Panel container, UsageSource source, string title, string resource, Rectangle artwork)
@@ -484,13 +613,259 @@ namespace UsagePeek
             };
             button.Click += delegate { ShowSource(source); };
             sourceButtons[(int)source] = button;
+            dockButtons[(int)source + 1] = button;
             sourceToolTip.SetToolTip(button, title);
             container.Controls.Add(button);
         }
 
+        private DashboardPage ResolveDashboardPage(UsageSource source)
+        {
+            switch (source)
+            {
+                case UsageSource.GeminiWeb: return DashboardPage.GeminiWeb;
+                case UsageSource.Antigravity:
+                    return SelectedAntigravityGroup == AntigravityQuotaGroup.ClaudeGpt
+                        ? DashboardPage.AntigravityClaudeGpt
+                        : DashboardPage.AntigravityGemini;
+                case UsageSource.ClaudeCode: return DashboardPage.ClaudeCode;
+                case UsageSource.UstcDeepSeek: return DashboardPage.UstcDeepSeek;
+                default: return DashboardPage.Codex;
+            }
+        }
+
+        private static DashboardPage NormalizeDashboardPage(DashboardPage page)
+        {
+            switch (page)
+            {
+                case DashboardPage.Overview:
+                case DashboardPage.Codex:
+                case DashboardPage.GeminiWeb:
+                case DashboardPage.AntigravityGemini:
+                case DashboardPage.AntigravityClaudeGpt:
+                case DashboardPage.ClaudeCode:
+                case DashboardPage.UstcDeepSeek:
+                    return page;
+                default:
+                    return DashboardPage.Overview;
+            }
+        }
+
+        private void NotifyDashboardPageChanged()
+        {
+            if (suppressingDashboardPageChanged) return;
+            EventHandler handler = DashboardPageChanged;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
+        private void EnsureInitialDashboardPageApplied()
+        {
+            if (!initialDashboardPagePending) return;
+            initialDashboardPagePending = false;
+            bool previousSuppress = suppressingDashboardPageChanged;
+            suppressingDashboardPageChanged = true;
+            try
+            {
+                ApplyInitialDashboardPage(initialDashboardPage);
+            }
+            finally
+            {
+                suppressingDashboardPageChanged = previousSuppress;
+            }
+        }
+
+        private void ApplyInitialDashboardPage(DashboardPage page)
+        {
+            switch (page)
+            {
+                case DashboardPage.Overview:
+                    Observe(ShowOverviewCore(false, false, false, Visible));
+                    break;
+                case DashboardPage.Codex:
+                    ShowSourceCore(UsageSource.Codex, false, false, false);
+                    break;
+                case DashboardPage.GeminiWeb:
+                    ShowSourceCore(UsageSource.GeminiWeb, false, false, !Visible);
+                    break;
+                case DashboardPage.AntigravityGemini:
+                    if (additionalUsagePanel != null)
+                        additionalUsagePanel.SelectAntigravityQuotaGroup(AntigravityQuotaGroup.Gemini);
+                    ShowSourceCore(UsageSource.Antigravity, false, false, !Visible);
+                    break;
+                case DashboardPage.AntigravityClaudeGpt:
+                    if (additionalUsagePanel != null)
+                        additionalUsagePanel.SelectAntigravityQuotaGroup(AntigravityQuotaGroup.ClaudeGpt);
+                    ShowSourceCore(UsageSource.Antigravity, false, false, !Visible);
+                    break;
+                case DashboardPage.ClaudeCode:
+                    ShowSourceCore(UsageSource.ClaudeCode, false, false, !Visible);
+                    break;
+                case DashboardPage.UstcDeepSeek:
+                    ShowSourceCore(UsageSource.UstcDeepSeek, false, false, false);
+                    break;
+            }
+        }
+
+        public void ShowOverview()
+        {
+            bool hadPending = initialDashboardPagePending;
+            DashboardPage previousPage = hadPending ? initialDashboardPage : CurrentDashboardPage;
+            initialDashboardPagePending = false;
+            if (overviewSelected)
+            {
+                if (hadPending && previousPage != DashboardPage.Overview) NotifyDashboardPageChanged();
+                return;
+            }
+            Observe(ShowOverviewCore(false, UiMotion.ShouldAnimate(sidebar), previousPage != DashboardPage.Overview, true));
+        }
+
+        private Task ShowOverviewCore(bool forceRefresh, bool allowAnimate, bool raiseChanged, bool triggerRefresh)
+        {
+            if (overviewSelected && !forceRefresh) return Task.FromResult(0);
+#if USAGEPEEK_QA
+            overviewPreviewPinned = false;
+#endif
+            overviewSelected = true;
+
+            SuspendLayout();
+            try
+            {
+                AutoScrollPosition = Point.Empty;
+                overviewButton.Selected = true;
+                foreach (UsageSourceButton button in sourceButtons)
+                    button.Selected = false;
+                sourceTitle.Text = "额度总览";
+                sourceTitle.AccessibleName = "当前视图 · 额度总览";
+                codexPanel.Visible = false;
+                additionalUsagePanel.SetSource(UsageSource.Codex);
+                overviewPanel.Visible = true;
+                UpdateHeaderPlanPill();
+                UpdateSourceHeaderAndBody();
+                UpdateOverviewFooterStatus();
+                settingsButton.BringToFront();
+            }
+            finally { ResumeLayout(true); }
+            if (CurrentExtraBodyHeight() != appliedExtraBodyHeight)
+            {
+                UpdateExpandedLayout();
+            }
+            AnimateDockToCurrentSource(allowAnimate);
+            OnLiveChartVisibilityChanged();
+            if (Visible) overviewPollTimer.Start();
+            else overviewPollTimer.Stop();
+            if (raiseChanged) NotifyDashboardPageChanged();
+            return triggerRefresh ? RefreshOverviewAsync(!overviewControl.HasSnapshot) : Task.FromResult(0);
+        }
+
+        private async Task RefreshOverviewAsync(bool showLoadingIfEmpty)
+        {
+#if USAGEPEEK_QA
+            if (overviewPreviewPinned) return;
+#endif
+            if (IsDisposed || Disposing || !overviewSelected) return;
+            int generation = ++overviewReadGeneration;
+            UsageSnapshot codex = currentSnapshot;
+            UsageSnapshot geminiWeb = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentGeminiWebQuota;
+            SourceQuotaSnapshot antigravity = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentAntigravityQuota;
+            overviewLoading = true;
+            if (showLoadingIfEmpty && !overviewControl.HasSnapshot)
+            {
+                overviewControl.SetLoading(true);
+            }
+            UpdateOverviewFooterStatus();
+            try
+            {
+                QuotaOverviewSnapshot snapshot = await QuotaOverview.ReadAsync(codex, geminiWeb, antigravity);
+                if (IsDisposed || Disposing || generation != overviewReadGeneration || !overviewSelected) return;
+#if USAGEPEEK_QA
+                if (overviewPreviewPinned) return;
+#endif
+                overviewLoading = false;
+                currentOverviewSnapshot = snapshot;
+                overviewControl.SetSnapshot(snapshot);
+                UpdateHeaderPlanPill();
+                UpdateOverviewFooterStatus();
+            }
+            catch
+            {
+                if (IsDisposed || Disposing || generation != overviewReadGeneration || !overviewSelected) return;
+                overviewLoading = false;
+                if (!overviewControl.HasSnapshot)
+                {
+                    overviewControl.SetLoadError("暂时无法读取本地额度总览");
+                }
+                UpdateOverviewFooterStatus();
+            }
+        }
+
+        private void OpenOverviewEntry(QuotaOverviewEntry entry)
+        {
+            if (entry == null) return;
+            switch (entry.Source)
+            {
+                case QuotaOverviewSource.Codex:
+                    ShowSource(UsageSource.Codex);
+                    break;
+                case QuotaOverviewSource.GeminiWeb:
+                    ShowSource(UsageSource.GeminiWeb);
+                    break;
+                case QuotaOverviewSource.AntigravityGemini:
+                    if (additionalUsagePanel != null)
+                        additionalUsagePanel.SelectAntigravityQuotaGroup(AntigravityQuotaGroup.Gemini);
+                    ShowSource(UsageSource.Antigravity);
+                    break;
+                case QuotaOverviewSource.AntigravityClaudeGpt:
+                    if (additionalUsagePanel != null)
+                        additionalUsagePanel.SelectAntigravityQuotaGroup(AntigravityQuotaGroup.ClaudeGpt);
+                    ShowSource(UsageSource.Antigravity);
+                    break;
+                case QuotaOverviewSource.ClaudeCode:
+                    ShowSource(UsageSource.ClaudeCode);
+                    break;
+            }
+        }
+
+        private void UpdateOverviewFooterStatus()
+        {
+            if (overviewStatusLabel == null) return;
+            if (syncRefreshing)
+            {
+                overviewStatusLabel.ForeColor = UiColors.Muted;
+                overviewStatusLabel.Text = "正在同步各平台额度…";
+                return;
+            }
+            if (overviewLoading && !overviewControl.HasSnapshot)
+            {
+                overviewStatusLabel.ForeColor = UiColors.Muted;
+                overviewStatusLabel.Text = "正在读取本地额度快照…";
+                return;
+            }
+            int count = overviewControl == null ? 0 : overviewControl.EntryCount;
+            overviewStatusLabel.ForeColor = UiColors.Muted;
+            overviewStatusLabel.Text = count > 0
+                ? "共 " + count + " 组 · 点击或按 Enter 查看详情"
+                : "本地暂无已读取额度 · 点击刷新或切换来源";
+        }
+
         public void ShowSource(UsageSource source)
         {
-            if (currentSource == source) return;
+            bool hadPending = initialDashboardPagePending;
+            DashboardPage previousPage = hadPending ? initialDashboardPage : CurrentDashboardPage;
+            initialDashboardPagePending = false;
+            DashboardPage targetPage = ResolveDashboardPage(source);
+            if (!overviewSelected && currentSource == source)
+            {
+                if (hadPending && previousPage != targetPage) NotifyDashboardPageChanged();
+                return;
+            }
+            ShowSourceCore(source, UiMotion.ShouldAnimate(sidebar), previousPage != targetPage, false);
+        }
+
+        private void ShowSourceCore(UsageSource source, bool allowAnimate, bool raiseChanged, bool deferAdditionalRead)
+        {
+            if (!overviewSelected && currentSource == source) return;
+            overviewSelected = false;
+            overviewReadGeneration++;
+            if (overviewPollTimer != null) overviewPollTimer.Stop();
             currentSource = source;
             bool showCodex = source == UsageSource.Codex;
             bool showGeminiWeb = source == UsageSource.GeminiWeb;
@@ -501,12 +876,15 @@ namespace UsagePeek
             try
             {
                 AutoScrollPosition = Point.Empty;
+                overviewButton.Selected = false;
+                overviewPanel.Visible = false;
                 foreach (UsageSourceButton button in sourceButtons)
                     button.Selected = button == sourceButtons[(int)source];
                 sourceTitle.Text = sourceButtons[(int)source].Text;
                 sourceTitle.AccessibleName = "当前用量来源 · " + sourceButtons[(int)source].Text;
                 codexPanel.Visible = showCodex;
-                additionalUsagePanel.SetSource(source);
+                if (deferAdditionalRead) additionalUsagePanel.SetSourceDeferred(source);
+                else additionalUsagePanel.SetSource(source);
                 UpdateHeaderPlanPill();
                 UpdateSourceHeaderAndBody();
                 settingsButton.BringToFront();
@@ -516,17 +894,18 @@ namespace UsagePeek
             {
                 UpdateExpandedLayout();
             }
-            AnimateDockToCurrentSource(UiMotion.ShouldAnimate(sidebar));
+            AnimateDockToCurrentSource(allowAnimate);
             if (showCodex)
             {
-                quotaHeroCard.ReplayEntrance();
+                if (allowAnimate) quotaHeroCard.ReplayEntrance();
                 LoadQuotaChart();
             }
-            else if (showGeminiWeb || showAntigravity || showClaudeCode)
+            else if (allowAnimate && (showGeminiWeb || showAntigravity || showClaudeCode))
             {
                 additionalUsagePanel.ReplayRingsEntrance(45);
             }
             OnLiveChartVisibilityChanged();
+            if (raiseChanged) NotifyDashboardPageChanged();
         }
 
         private static GlassLabel CreateLabel(Control parent, string text, Rectangle bounds, float size, bool bold,
@@ -719,7 +1098,8 @@ namespace UsagePeek
                 float px = DockPillX(i);
                 if (lx >= px && lx <= px + DockPillWidths[i])
                 {
-                    ShowSource((UsageSource)i);
+                    if (i == 0) ShowOverview();
+                    else ShowSource((UsageSource)(i - 1));
                     return;
                 }
             }
@@ -731,12 +1111,13 @@ namespace UsagePeek
             sidebar.SuspendLayout();
             try
             {
-                for (int i = 0; i < sourceButtons.Length; i++)
+                for (int i = 0; i < dockButtons.Length; i++)
                 {
+                    if (dockButtons[i] == null) continue;
                     int x = (int)Math.Round(DockPillX(i));
                     int w = DockPillWidths[i];
                     Rectangle target = new Rectangle(ScaleLogical(x), ScaleLogical(1), ScaleLogical(w), ScaleLogical(34));
-                    if (sourceButtons[i].Bounds != target) sourceButtons[i].Bounds = target;
+                    if (dockButtons[i].Bounds != target) dockButtons[i].Bounds = target;
                 }
             }
             finally { sidebar.ResumeLayout(false); }
@@ -744,7 +1125,7 @@ namespace UsagePeek
 
         private void AnimateDockToCurrentSource(bool allowAnimate)
         {
-            int active = (int)currentSource;
+            int active = ActiveDockIndex();
             float targetX = DockPillX(active);
             float targetW = DockPillWidths[active];
             if (!allowAnimate)
@@ -757,8 +1138,8 @@ namespace UsagePeek
             sidebar.SuspendLayout();
             try
             {
-                for (int i = 0; i < sourceButtons.Length; i++)
-                    if (sourceButtons[i] != null && sourceButtons[i].Visible) sourceButtons[i].Visible = false;
+                for (int i = 0; i < dockButtons.Length; i++)
+                    if (dockButtons[i] != null && dockButtons[i].Visible) dockButtons[i].Visible = false;
             }
             finally { sidebar.ResumeLayout(false); }
             UiMotionHub.Register(dockThumbChrome, sidebar, StepDockGlide);
@@ -769,11 +1150,11 @@ namespace UsagePeek
         {
             UiMotionHub.Unregister(dockThumbChrome);
             dockAnimating = false;
-            int active = (int)currentSource;
+            int active = ActiveDockIndex();
             dockThumbChrome.SetTargetExternal(DockPillX(active), DockPillWidths[active], true);
             ApplySettledDockButtonBounds();
-            for (int i = 0; i < sourceButtons.Length; i++)
-                if (sourceButtons[i] != null && !sourceButtons[i].Visible) sourceButtons[i].Visible = true;
+            for (int i = 0; i < dockButtons.Length; i++)
+                if (dockButtons[i] != null && !dockButtons[i].Visible) dockButtons[i].Visible = true;
             sidebar.Invalidate();
         }
 
@@ -820,7 +1201,7 @@ namespace UsagePeek
             UiDrawing.BeginLogicalPaint(sidebar, e.Graphics);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             int h = UiDrawing.LogicalHeight(sidebar);
-            int active = (int)currentSource;
+            int active = ActiveDockIndex();
 
             // Compute gliding active capsule first and clip it out of inactive slots so glass alpha never doubles
             RectangleF thumb = dockThumbChrome.CurrentThumb(1, h - 2);
@@ -830,7 +1211,7 @@ namespace UsagePeek
             {
                 GraphicsState slotState = e.Graphics.Save();
                 e.Graphics.SetClip(thumbPath, CombineMode.Exclude);
-                for (int i = 0; i < sourceButtons.Length; i++)
+                for (int i = 0; i < dockButtons.Length; i++)
                 {
                     RectangleF slot = new RectangleF(DockPillX(i) + 1f, 2f, DockPillWidths[i] - 2f, h - 4f);
                     UiDrawing.DrawGlassCapsule(e.Graphics, slot, false, false, false);
@@ -842,11 +1223,11 @@ namespace UsagePeek
             UiDrawing.DrawGlassCapsule(e.Graphics, thumbPill, true, false, false);
 
             // Paint icons + labels cleanly on top (drawOwnPill=false so capsules are never double-painted)
-            for (int i = 0; i < sourceButtons.Length; i++)
+            for (int i = 0; i < dockButtons.Length; i++)
             {
-                if (sourceButtons[i] != null)
+                if (dockButtons[i] != null)
                 {
-                    sourceButtons[i].PaintDockContent(
+                    dockButtons[i].PaintDockContent(
                         e.Graphics, sidebar, new RectangleF(DockPillX(i), 1f, DockPillWidths[i], h - 2f),
                         i == active, false, false, false, true);
                 }
@@ -892,14 +1273,26 @@ namespace UsagePeek
         public void ReceiveAntigravityQuota(SourceQuotaSnapshot snapshot)
         {
             if (additionalUsagePanel != null) additionalUsagePanel.ReceiveAntigravityQuotaSnapshot(snapshot);
-            if (currentSource == UsageSource.Antigravity) UpdateHeaderPlanPill();
+            if (overviewSelected)
+            {
+                if (Visible) Observe(RefreshOverviewAsync(false));
+            }
+            else if (currentSource == UsageSource.Antigravity)
+            {
+                UpdateHeaderPlanPill();
+            }
         }
 
-        public Task RefreshAdditionalSourcesAsync()
+        public async Task RefreshAdditionalSourcesAsync()
         {
-            return additionalUsagePanel == null
-                ? Task.FromResult(0)
-                : additionalUsagePanel.RefreshAllModelsAsync();
+            if (additionalUsagePanel != null)
+            {
+                await additionalUsagePanel.RefreshAllModelsAsync();
+            }
+            if (!IsDisposed && !Disposing && overviewSelected && Visible)
+            {
+                await RefreshOverviewAsync(false);
+            }
         }
 
         internal void WarmForInstantOpen(Screen screen)
@@ -910,8 +1303,8 @@ namespace UsagePeek
             {
                 CreateChildHandles(this);
                 additionalHandlesWarmed = true;
-                for (int i = 0; i < sourceButtons.Length; i++)
-                    if (sourceButtons[i] != null) sourceButtons[i].WarmDockIcon(sidebar);
+                for (int i = 0; i < dockButtons.Length; i++)
+                    if (dockButtons[i] != null) dockButtons[i].WarmDockIcon(sidebar);
                 WarmPaintPipeline();
             }
         }
@@ -922,7 +1315,8 @@ namespace UsagePeek
             {
                 WarmControlPaint(historyButton);
                 WarmControlPaint(planPill);
-                if (sourceButtons.Length > 0) WarmControlPaint(sourceButtons[0]);
+                if (dockButtons.Length > 0) WarmControlPaint(dockButtons[0]);
+                WarmControlPaint(overviewControl);
                 WarmControlPaint(quotaHeroCard);
                 WarmControlPaint(accountCard);
                 WarmControlPaint(costSparklineCard);
@@ -963,7 +1357,15 @@ namespace UsagePeek
             string planText = null;
             Color planAccent = UiColors.Accent;
 
-            if (currentSource == UsageSource.Codex)
+            if (overviewSelected)
+            {
+                int entryCount = currentOverviewSnapshot == null || currentOverviewSnapshot.Entries == null
+                    ? 0 : currentOverviewSnapshot.Entries.Count;
+                show = true;
+                planText = entryCount > 0 ? entryCount + " 组平台" : "多平台";
+                planAccent = ResolveOverviewPlanAccent(currentOverviewSnapshot, DateTime.UtcNow);
+            }
+            else if (currentSource == UsageSource.Codex)
             {
                 if (currentSnapshot != null && !string.IsNullOrWhiteSpace(currentSnapshot.PlanType))
                 {
@@ -1038,6 +1440,24 @@ namespace UsagePeek
             planPill.Visible = showPill;
         }
 
+        private static Color ResolveOverviewPlanAccent(QuotaOverviewSnapshot snapshot, DateTime nowUtc)
+        {
+            if (snapshot == null || snapshot.Entries == null || snapshot.Entries.Count == 0)
+                return UiColors.Accent;
+            bool anyAvailable = false;
+            bool anyWarning = false;
+            foreach (QuotaOverviewEntry entry in snapshot.Entries)
+            {
+                if (entry == null) continue;
+                QuotaOverviewStatus st = entry.GetStatus(nowUtc);
+                if (st == QuotaOverviewStatus.Exhausted) return UiColors.Danger;
+                if (st == QuotaOverviewStatus.Low || st == QuotaOverviewStatus.AwaitingSync) anyWarning = true;
+                else if (st == QuotaOverviewStatus.Available) anyAvailable = true;
+            }
+            if (anyWarning) return UiColors.Warning;
+            return anyAvailable ? UiColors.Success : UiColors.Accent;
+        }
+
         private static Color ResolveAntigravityPlanAccent(SourceQuotaSnapshot snapshot)
         {
             decimal? lowest = null;
@@ -1065,7 +1485,7 @@ namespace UsagePeek
         private async void LoadQuotaChart()
         {
             if (quotaHistory == null || !quotaChartDirty || readingQuotaChart ||
-                heatmapSelected || !Visible || currentSource != UsageSource.Codex ||
+                overviewSelected || heatmapSelected || !Visible || currentSource != UsageSource.Codex ||
                 (activity.Period != UsageChartPeriod.SessionQuota && activity.Period != UsageChartPeriod.WeeklyQuota))
                 return;
             readingQuotaChart = true;
@@ -1144,10 +1564,62 @@ namespace UsagePeek
             additionalUsagePanel.PollGeminiWebCacheForTesting();
         }
 
+        internal GlassQuotaOverviewControl OverviewControlForTesting
+        {
+            get { return overviewControl; }
+        }
+
+        internal bool IsInitialDashboardPagePendingForTesting
+        {
+            get { return initialDashboardPagePending; }
+        }
+
+        internal void ApplyInitialDashboardPageForTesting()
+        {
+            EnsureInitialDashboardPageApplied();
+        }
+
+        internal void SelectAntigravityGroupForTesting(AntigravityQuotaGroup group)
+        {
+            if (additionalUsagePanel != null) additionalUsagePanel.SelectAntigravityQuotaGroup(group);
+        }
+
+        internal Task ShowOverviewForTestingAsync()
+        {
+            initialDashboardPagePending = false;
+            return ShowOverviewCore(true, UiMotion.ShouldAnimate(sidebar), false, true);
+        }
+
+        internal Task RefreshOverviewForTestingAsync()
+        {
+            overviewPreviewPinned = false;
+            return RefreshOverviewAsync(false);
+        }
+
+        internal void SetOverviewSnapshotForTesting(QuotaOverviewSnapshot snapshot)
+        {
+            overviewPreviewPinned = true;
+            overviewReadGeneration++;
+            overviewLoading = false;
+            currentOverviewSnapshot = snapshot;
+            overviewControl.SetSnapshot(snapshot);
+            if (overviewSelected)
+            {
+                UpdateHeaderPlanPill();
+                UpdateOverviewFooterStatus();
+            }
+        }
+
+        internal void ActivateOverviewEntryForTesting(int index)
+        {
+            overviewControl.ActivateEntryForTesting(index);
+        }
+
         internal GlassCostSparklineCard ActiveCostCardForTesting
         {
             get
             {
+                if (overviewSelected) return null;
                 if (currentSource == UsageSource.Codex) return costSparklineCard;
                 return additionalUsagePanel == null ? null : additionalUsagePanel.ActiveCostCardForTesting;
             }
@@ -1157,6 +1629,7 @@ namespace UsagePeek
         {
             get
             {
+                if (overviewSelected) return null;
                 if (currentSource == UsageSource.Codex) return accountCard;
                 return additionalUsagePanel == null ? null : additionalUsagePanel.ActiveAccountCardForTesting;
             }
@@ -1165,6 +1638,7 @@ namespace UsagePeek
 
         private int CurrentExtraBodyHeight()
         {
+            if (overviewSelected) return 0;
             if (currentSource == UsageSource.Codex)
             {
                 return costSparklineCard == null
@@ -1274,12 +1748,18 @@ namespace UsagePeek
             SetBounds(pinButton, DashboardWidth - ContentInset - 66, 12, 30, 30);
             SetBounds(closeButton, DashboardWidth - ContentInset - 30, 12, 30, 30);
 
-            // Row 2: 5-provider glass capsule dock
+            // Row 2: Overview + 5-provider glass capsule dock
             SetBounds(sidebar, ContentInset, 50, ContentWidth, 36);
             if (snapDock && !dockAnimating)
             {
                 FinishDockAnimation();
             }
+
+            // Row 3a: Multi-platform quota overview
+            SetBounds(overviewPanel, ContentInset, BodyTop, ContentWidth, BodyHeight);
+            SetBounds(overviewControl, 0, 0, ContentWidth, 544);
+            SetBounds(overviewStatusLabel, 2, 554, ContentWidth - 88, 30);
+            SetBounds(overviewRefreshButton, ContentWidth - 78, 552, 34, 34);
 
             // Row 3: Codex 3-tier Liquid Glass Bento
             SetBounds(codexPanel, ContentInset, BodyTop, ContentWidth, BodyHeight + codexExtra);
@@ -1360,8 +1840,8 @@ namespace UsagePeek
             if (!additionalHandlesWarmed && Opacity > 0.01d)
             {
                 additionalHandlesWarmed = true;
-                for (int i = 0; i < sourceButtons.Length; i++)
-                    if (sourceButtons[i] != null) sourceButtons[i].WarmDockIcon(sidebar);
+                for (int i = 0; i < dockButtons.Length; i++)
+                    if (dockButtons[i] != null) dockButtons[i].WarmDockIcon(sidebar);
             }
         }
 
@@ -1421,6 +1901,7 @@ namespace UsagePeek
 
         public void ShowNearTray()
         {
+            EnsureInitialDashboardPageApplied();
             Screen screen = Screen.FromPoint(Cursor.Position);
             PrepareForScreen(screen);
             UpdateHeaderPlanPill();
@@ -1431,7 +1912,7 @@ namespace UsagePeek
 
             suppressDeactivateUntilTick = Environment.TickCount + 260;
             bool wasVisible = Visible;
-            if (!wasVisible) ShowWithPopoverEntrance(8);
+            if (!wasVisible) Show();
             if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
             BringToFront();
             Activate();
@@ -1439,16 +1920,17 @@ namespace UsagePeek
             if (!wasVisible)
             {
                 FlushInitialPaint();
-                if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
-                else if (currentSource == UsageSource.GeminiWeb ||
+                if (!overviewSelected && currentSource == UsageSource.Codex) ReplayCodexEntrance();
+                else if (!overviewSelected && (currentSource == UsageSource.GeminiWeb ||
                     currentSource == UsageSource.Antigravity ||
-                    currentSource == UsageSource.ClaudeCode)
+                    currentSource == UsageSource.ClaudeCode))
                     additionalUsagePanel.ReplayEntrance();
             }
         }
 
         public void ShowNearAnchor(Rectangle anchor)
         {
+            EnsureInitialDashboardPageApplied();
             Screen screen = Screen.FromRectangle(anchor);
             PrepareForScreen(screen);
             UpdateHeaderPlanPill();
@@ -1461,7 +1943,7 @@ namespace UsagePeek
 
             suppressDeactivateUntilTick = Environment.TickCount + 260;
             bool wasVisible = Visible;
-            if (!wasVisible) ShowWithPopoverEntrance(8);
+            if (!wasVisible) Show();
             if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
             BringToFront();
             Activate();
@@ -1469,10 +1951,10 @@ namespace UsagePeek
             if (!wasVisible)
             {
                 FlushInitialPaint();
-                if (currentSource == UsageSource.Codex) ReplayCodexEntrance();
-                else if (currentSource == UsageSource.GeminiWeb ||
+                if (!overviewSelected && currentSource == UsageSource.Codex) ReplayCodexEntrance();
+                else if (!overviewSelected && (currentSource == UsageSource.GeminiWeb ||
                     currentSource == UsageSource.Antigravity ||
-                    currentSource == UsageSource.ClaudeCode)
+                    currentSource == UsageSource.ClaudeCode))
                     additionalUsagePanel.ReplayEntrance();
             }
         }
@@ -1485,13 +1967,24 @@ namespace UsagePeek
 
         public void SetLoading(bool loading)
         {
+            syncRefreshing = loading;
             refreshButton.Enabled = !loading;
+            if (overviewRefreshButton != null)
+            {
+                overviewRefreshButton.Enabled = !loading;
+                overviewRefreshButton.DisplayText = loading ? "同步中…" : "↻  刷新";
+            }
             if (repairButton.Visible) repairButton.Enabled = !loading;
             refreshButton.DisplayText = loading ? "同步中…" : "↻  刷新";
             if (loading && currentSnapshot == null)
             {
                 statusLabel.ForeColor = UiColors.Muted;
                 statusLabel.Text = "正在读取 Codex 额度…";
+            }
+            UpdateOverviewFooterStatus();
+            if (!loading && overviewSelected && Visible)
+            {
+                Observe(RefreshOverviewAsync(false));
             }
         }
 
@@ -1526,7 +2019,7 @@ namespace UsagePeek
 
             snapshot.NormalizeQuotaWindows();
             currentSnapshot = snapshot;
-            if (currentSource == UsageSource.Codex) UpdateHeaderPlanPill();
+            if (!overviewSelected && currentSource == UsageSource.Codex) UpdateHeaderPlanPill();
             ApplyChartSwitcherLayout();
             quotaHeroCard.SetSnapshot(snapshot);
             accountCard.SetSnapshot(snapshot);
@@ -1561,6 +2054,10 @@ namespace UsagePeek
                 statusLabel.Text = txt;
                 sourceToolTip.SetToolTip(statusLabel, txt);
             }
+            if (overviewSelected && Visible)
+            {
+                Observe(RefreshOverviewAsync(false));
+            }
         }
 
         public void ShowError(string message)
@@ -1588,6 +2085,7 @@ namespace UsagePeek
             if (disposing)
             {
                 if (countdownTimer != null) countdownTimer.Dispose();
+                if (overviewPollTimer != null) overviewPollTimer.Dispose();
                 UiMotionHub.Unregister(dockThumbChrome);
                 if (dockThumbChrome != null) dockThumbChrome.Dispose();
                 if (chartRangeChrome != null) chartRangeChrome.Dispose();
@@ -1730,6 +2228,13 @@ namespace UsagePeek
                 Region = new Region(path);
                 if (oldRegion != null) oldRegion.Dispose();
             }
+        }
+
+        protected override void OnThemeChanged(bool wasDark)
+        {
+            base.OnThemeChanged(wasDark);
+            UpdateHeaderPlanPill();
+            UpdateOverviewFooterStatus();
         }
 
         protected override void OnDpiScaleChanged()
