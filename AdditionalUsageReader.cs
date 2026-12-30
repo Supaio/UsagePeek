@@ -145,13 +145,13 @@ namespace UsagePeek
             }
         }
 
-        private static string AntigravityLedgerPath()
+        internal static string AntigravityLedgerPath()
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "UsagePeek", "antigravity-usage-ledger.json");
         }
 
-        private static string ClaudeCodeLedgerPath()
+        internal static string ClaudeCodeLedgerPath()
         {
             return Path.Combine(Path.GetDirectoryName(AntigravityLedgerPath()), "claude-code-usage-ledger.json");
         }

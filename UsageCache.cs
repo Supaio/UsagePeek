@@ -56,7 +56,7 @@ namespace UsagePeek
             TrySave(snapshot);
         }
 
-        internal bool TrySave(UsageSnapshot snapshot)
+        internal bool TrySave(UsageSnapshot snapshot, bool requireAtomicReplace = false)
         {
             if (snapshot == null)
             {
@@ -74,9 +74,9 @@ namespace UsagePeek
                     if (File.Exists(cachePath)) File.Replace(temporaryPath, cachePath, null);
                     else File.Move(temporaryPath, cachePath);
                 }
-                catch (IOException) { CopyWithBackup(temporaryPath); }
-                catch (UnauthorizedAccessException) { CopyWithBackup(temporaryPath); }
-                catch (PlatformNotSupportedException) { CopyWithBackup(temporaryPath); }
+                catch (IOException) { if (requireAtomicReplace) return false; CopyWithBackup(temporaryPath); }
+                catch (UnauthorizedAccessException) { if (requireAtomicReplace) return false; CopyWithBackup(temporaryPath); }
+                catch (PlatformNotSupportedException) { if (requireAtomicReplace) return false; CopyWithBackup(temporaryPath); }
                 return true;
             }
             catch
@@ -84,6 +84,32 @@ namespace UsagePeek
                 // A cache failure must never prevent fresh usage from being displayed.
                 return false;
             }
+            finally
+            {
+                try { File.Delete(temporaryPath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        internal static bool PreserveQuota(string quotaPath, DateTime observedAtUtc, object snapshot)
+        {
+            string archive = Path.Combine(Path.GetDirectoryName(quotaPath), "previous-plans");
+            string path = Path.Combine(archive, Path.GetFileNameWithoutExtension(quotaPath) + "-" +
+                observedAtUtc.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".json");
+            if (File.Exists(path)) return true;
+
+            string temporaryPath = path + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(archive);
+                var writer = new JavaScriptSerializer { MaxJsonLength = 2 * 1024 * 1024, RecursionLimit = 48 };
+                File.WriteAllText(temporaryPath, writer.Serialize(snapshot), Encoding.UTF8);
+                File.Move(temporaryPath, path);
+                return true;
+            }
+            catch (IOException) { return File.Exists(path); }
+            catch (UnauthorizedAccessException) { return false; }
             finally
             {
                 try { File.Delete(temporaryPath); }

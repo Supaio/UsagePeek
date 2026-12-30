@@ -47,15 +47,19 @@ namespace UsagePeek
                 string quotas = Query(endpoint.Port, endpoint.Csrf, "RetrieveUserQuotaSummary",
                     "{\"request\":{},\"forceRefresh\":false}", cancellation);
                 SourceQuotaSnapshot snapshot = SourceQuotaStatusLine.ParseAntigravityDesktop(user, quotas, DateTime.UtcNow);
-                if (snapshot != null) return snapshot;
+                if (snapshot == null) continue;
+                snapshot.DesktopPort = endpoint.Port;
+                snapshot.DesktopProcessId = endpoint.ProcessId;
+                return snapshot;
             }
             return null;
         }
 
-        public static AntigravityCreditsSnapshot ReadCredits(CancellationToken cancellation)
+        public static AntigravityCreditsSnapshot ReadCredits(int port, int processId, CancellationToken cancellation)
         {
             foreach (DesktopEndpoint endpoint in FindEndpoints(cancellation))
             {
+                if (endpoint.Port != port || endpoint.ProcessId != processId) continue;
                 string response = Query(endpoint.Port, endpoint.Csrf, "GetLoadCodeAssist", UserMetadata, cancellation);
                 AntigravityCreditsSnapshot snapshot = SourceQuotaStatusLine.ParseAntigravityDesktopCredits(response, DateTime.UtcNow);
                 if (snapshot != null) return snapshot;
@@ -89,13 +93,14 @@ namespace UsagePeek
                 if (string.IsNullOrWhiteSpace(csrf) || csrf.Length > 256 || csrf.IndexOfAny(new[] { '\r', '\n' }) >= 0)
                     continue;
 
-                yield return new DesktopEndpoint { Port = port, Csrf = csrf };
+                yield return new DesktopEndpoint { Port = port, ProcessId = owner, Csrf = csrf };
             }
         }
 
         private struct DesktopEndpoint
         {
             public int Port;
+            public int ProcessId;
             public string Csrf;
         }
 

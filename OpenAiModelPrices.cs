@@ -12,7 +12,8 @@ namespace UsagePeek
     internal sealed class ModelTokenPrice
     {
         public ModelTokenPrice(decimal input, decimal? cached, decimal? cacheWrite, decimal output,
-            decimal? longInput, decimal? longCached, decimal? longCacheWrite, decimal? longOutput)
+            decimal? longInput, decimal? longCached, decimal? longCacheWrite, decimal? longOutput,
+            int longContextThreshold = 272000, DateTime? effectiveUtc = null, ModelTokenPrice earlier = null)
         {
             Input = input;
             Cached = cached;
@@ -22,6 +23,9 @@ namespace UsagePeek
             LongCached = longCached;
             LongCacheWrite = longCacheWrite;
             LongOutput = longOutput;
+            LongContextThreshold = longContextThreshold;
+            EffectiveUtc = effectiveUtc;
+            Earlier = earlier;
         }
 
         public decimal Input { get; private set; }
@@ -32,11 +36,22 @@ namespace UsagePeek
         public decimal? LongCached { get; private set; }
         public decimal? LongCacheWrite { get; private set; }
         public decimal? LongOutput { get; private set; }
+        public int LongContextThreshold { get; private set; }
+        private DateTime? EffectiveUtc { get; set; }
+        private ModelTokenPrice Earlier { get; set; }
+        internal bool HasSchedule { get { return EffectiveUtc.HasValue; } }
+
+        internal ModelTokenPrice At(DateTime eventUtc)
+        {
+            return EffectiveUtc.HasValue && eventUtc < EffectiveUtc.Value ? Earlier : this;
+        }
     }
 
     internal class PublishedModelPrices
     {
-        protected const int MaximumDocumentLength = 512 * 1024;
+        internal const int TimeoutMilliseconds = 6000;
+        internal const int MaximumDocumentLength = 512 * 1024;
+        private static readonly TimeSpan CatalogLifetime = TimeSpan.FromDays(1);
         private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(false);
 
         private readonly object sync = new object();
@@ -45,6 +60,7 @@ namespace UsagePeek
         private readonly Func<string, Dictionary<string, ModelTokenPrice>> parse;
         private IReadOnlyDictionary<string, ModelTokenPrice> current;
         private DateTime nextAttemptUtc;
+        private DateTime nextReviewUtc;
         private Task<bool> refresh;
 
         public PublishedModelPrices(string cachePath, string endpoint,
@@ -64,13 +80,17 @@ namespace UsagePeek
             }
         }
 
-        public Task<bool> RefreshIfDueAsync()
+        public Task<bool> RefreshIfDueAsync(bool routineCheck = false)
         {
             lock (sync)
             {
                 if (current == null) current = LoadCache();
                 if (refresh != null && !refresh.IsCompleted) return refresh;
-                if (DateTime.UtcNow < nextAttemptUtc) return Task.FromResult(false);
+                // Normal scans periodically check even a complete catalog. Missing models
+                // can request it sooner, sharing the same in-flight request and cooldown.
+                DateTime now = DateTime.UtcNow;
+                if (now < nextAttemptUtc || (routineCheck && now < nextReviewUtc)) return Task.FromResult(false);
+                nextAttemptUtc = now + UsageRefreshPolicy.Interval;
                 refresh = Task.Run(new Func<bool>(Refresh));
                 return refresh;
             }
@@ -86,7 +106,9 @@ namespace UsagePeek
                     if (parsed.Count > 0)
                     {
                         DateTime savedAtUtc = File.GetLastWriteTimeUtc(cachePath);
-                        nextAttemptUtc = (savedAtUtc < DateTime.UtcNow ? savedAtUtc : DateTime.UtcNow) + UsageRefreshPolicy.Interval;
+                        if (savedAtUtc > DateTime.UtcNow) savedAtUtc = DateTime.UtcNow;
+                        nextAttemptUtc = savedAtUtc + UsageRefreshPolicy.Interval;
+                        nextReviewUtc = savedAtUtc + CatalogLifetime;
                         return parsed;
                     }
                 }
@@ -112,8 +134,11 @@ namespace UsagePeek
             lock (sync)
             {
                 bool succeeded = parsed != null && parsed.Count > 0;
-                if (succeeded) current = parsed;
-                nextAttemptUtc = DateTime.UtcNow + UsageRefreshPolicy.Interval;
+                if (succeeded)
+                {
+                    current = parsed;
+                    nextReviewUtc = DateTime.UtcNow + CatalogLifetime;
+                }
                 return succeeded;
             }
         }
@@ -142,15 +167,15 @@ namespace UsagePeek
             }
         }
 
-        private static string DownloadDocument(string endpoint)
+        internal static string DownloadDocument(string endpoint)
         {
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
             HttpWebRequest request = (HttpWebRequest)WebRequest.Create(endpoint);
             request.Accept = "text/markdown";
             request.UserAgent = "UsagePeek";
             request.AllowAutoRedirect = false;
-            request.Timeout = 6000;
-            request.ReadWriteTimeout = 6000;
+            request.Timeout = TimeoutMilliseconds;
+            request.ReadWriteTimeout = TimeoutMilliseconds;
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
             {
@@ -173,7 +198,7 @@ namespace UsagePeek
     {
         private const string Endpoint = "https://developers.openai.com/api/docs/pricing.md";
         private static readonly Regex ModelIdPattern = new Regex(
-            @"^(?:gpt-|codex-|chat-|o[0-9])[a-z0-9.-]{0,75}\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+            @"^(?:gpt-|codex-|chat-|chatgpt-|o[0-9])[a-z0-9.-]{0,75}\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         public OpenAiModelPrices(string cachePath, Func<string> download = null)
             : base(cachePath, Endpoint, Parse, download)
@@ -228,6 +253,9 @@ namespace UsagePeek
             for (; index < lines.Length; index++)
             {
                 string line = lines[index].Trim();
+                // The short-only table follows the long-context table after a blank line.
+                if (line.Length == 0 && index + 1 < lines.Length &&
+                    lines[index + 1].TrimStart().StartsWith("| Model |", StringComparison.Ordinal)) continue;
                 if (!line.StartsWith("|", StringComparison.Ordinal) || !line.EndsWith("|", StringComparison.Ordinal)) break;
                 string[] cells = Array.ConvertAll(line.Trim('|').Split('|'), cell => cell.Trim());
                 if (cells[0] == "Model" || cells[0] == "Category")

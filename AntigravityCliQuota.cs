@@ -10,6 +10,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace UsagePeek
 {
+    internal enum AntigravityModelAccess { Unknown, Basic, Paid }
+
     internal static class AntigravityCliQuota
     {
         private const int MaximumOutputLength = 128 * 1024;
@@ -39,11 +41,42 @@ namespace UsagePeek
                 string arguments = QuotaArguments(Run(executable, "--version", name, 4000, cancellation));
                 if (arguments == null) return null;
                 string response = Run(executable, arguments, name, 24000, cancellation);
-                return SourceQuotaStatusLine.ParseAntigravityCli(response, DateTime.UtcNow);
+                SourceQuotaSnapshot quota = SourceQuotaStatusLine.ParseAntigravityCli(response, DateTime.UtcNow);
+                if (quota != null && arguments == "usage --json" &&
+                    quota.FindWindow(AntigravityQuotaBuckets.GeminiWeekly) != null)
+                {
+                    // Model availability is optional. A failed lookup must not discard a good balance.
+                    try { quota.ModelAccess = ReadModelAccess(Run(executable, "models", name, 6000, cancellation)); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                return quota;
             }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
             finally { CloseDesktop(desktop); }
+        }
+
+        internal static AntigravityModelAccess ReadModelAccess(string output)
+        {
+            // "agy models" lists available IDs in column one. Never match descriptions,
+            // model names from past sessions or the word "Pro" in a Gemini model name.
+            bool helium = false, hydrogen = false, unknown = false;
+            using (var lines = new StringReader(output ?? string.Empty))
+            {
+                string line;
+                while ((line = lines.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    string id = line.Trim().Split(new[] { '\t', ' ' }, 2)[0].ToLowerInvariant();
+                    if (Regex.IsMatch(id, @"^(?:gemini-(?:4-)?(?:neon|carbon)|claude-(?:sonnet|opus)|gpt-[0-9])(?:[.-][a-z0-9.-]+)?$"))
+                        return AntigravityModelAccess.Paid;
+                    if (Regex.IsMatch(id, @"^gemini-(?:4-)?helium(?:-(?:low|medium|high|xhigh))?$")) helium = true;
+                    else if (Regex.IsMatch(id, @"^gemini-(?:4-)?hydrogen(?:-(?:low|medium|high|xhigh))?$")) hydrogen = true;
+                    else unknown = true;
+                }
+            }
+            return helium && hydrogen && !unknown ? AntigravityModelAccess.Basic : AntigravityModelAccess.Unknown;
         }
 
         internal static string QuotaArguments(string output)

@@ -2,9 +2,12 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using UsagePeek;
 
@@ -31,6 +34,55 @@ internal static class RenderQa
         if (dark) mode = mode.Substring(0, mode.Length - 5);
         UiTheme.SetMode(dark ? UsageThemeMode.Dark : UsageThemeMode.Light);
         int dpi = args.Length > 2 ? int.Parse(args[2]) : 0;
+        if (args.Length == 0 && string.Equals(Path.GetFileNameWithoutExtension(Application.ExecutablePath),
+            "UsagePeek-Holiday-Preview", StringComparison.OrdinalIgnoreCase))
+        {
+            PreviewHolidays();
+            return;
+        }
+        if (mode.StartsWith("pet-holiday-", StringComparison.Ordinal))
+        {
+            DateTime date = DateTime.ParseExact(mode.Substring(12), "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+            using (var petForm = new PetForm())
+            using (var sheet = HolidaySheet(petForm, date, Math.Max(96, dpi)))
+                sheet.Save(output, ImageFormat.Png);
+            return;
+        }
+        if (args.Length == 0 && string.Equals(Path.GetFileNameWithoutExtension(Application.ExecutablePath),
+            "UsagePeek-Annual-Preview", StringComparison.OrdinalIgnoreCase))
+        {
+            UiTheme.SetMode(new DisplayModeSettings().Load().GetThemeMode());
+            using (Icon icon = IconFactory.Create())
+            using (var report = new AnnualReportForm())
+            {
+                report.Text = "UsagePeek · 年度报告（只读预览）";
+                report.StartPosition = FormStartPosition.CenterScreen;
+                report.ShowInTaskbar = true;
+                report.Icon = icon;
+                Application.Run(report);
+            }
+            return;
+        }
+        if (mode == "annual-local")
+        {
+            AnnualUsage year = AnnualUsage.ReadLocal(CancellationToken.None)[0];
+            if (year.Total == 0) throw new InvalidOperationException("No dated usage found.");
+            using (var image = new AnnualReportPoster(year, dark).Render(AnnualReportPoster.Width * 2))
+                image.Save(output, ImageFormat.Png);
+            return;
+        }
+        bool interactiveEntitlements = args.Length == 0 && string.Equals(
+            Path.GetFileNameWithoutExtension(Application.ExecutablePath), "UsagePeek-Quota-Preview", StringComparison.OrdinalIgnoreCase);
+        if (interactiveEntitlements)
+        {
+            PreviewCurrentMembership();
+            return;
+        }
+        if (mode.StartsWith("entitlements-", StringComparison.OrdinalIgnoreCase))
+        {
+            PreviewEntitlements(output, mode, dpi);
+            return;
+        }
         if (string.Equals(mode, "pet-clawd", StringComparison.OrdinalIgnoreCase))
         {
             RenderClawdPreview(output, dpi);
@@ -538,6 +590,9 @@ internal static class RenderQa
             }
             if (mode.StartsWith("antigravity", StringComparison.OrdinalIgnoreCase))
             {
+                bool backgroundMode = mode == "antigravity-background" || mode == "antigravity-background-overview";
+                bool freeMode = mode == "antigravity-free" || backgroundMode;
+                if (freeMode) form.UseIsolatedQuotaPreviewForTesting();
                 form.ShowSource(UsageSource.Antigravity);
                 DateTime nowUtc = DateTime.UtcNow;
                 bool missingMode = string.Equals(mode, "antigravity-missing", StringComparison.OrdinalIgnoreCase);
@@ -620,7 +675,35 @@ internal static class RenderQa
                     RemainingCredits = 2450m,
                     ObservedAtUtc = nowUtc.AddMinutes(-1)
                 };
+                if (freeMode)
+                {
+                    agQuota = SourceQuotaStatusLine.RefreshAntigravityAsync(CancellationToken.None,
+                        token => SourceQuotaStatusLine.ParseAntigravityDesktop(
+                            "{\"userStatus\":{\"userTier\":{\"id\":\"free-tier\"},\"planStatus\":{\"planInfo\":{\"planName\":\"Pro\"}}}}",
+                            "{\"response\":{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-weekly\"," +
+                            "\"remainingFraction\":0.9146,\"resetInSeconds\":604740}]}]}}", nowUtc),
+                        () => null, ignored => { }).GetAwaiter().GetResult();
+                    agCredits = null;
+                    if (backgroundMode)
+                    {
+                        var previous = agQuota;
+                        var cli = SourceQuotaStatusLine.ParseAntigravityCli(
+                            "{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"data\":{\"groups\":[{\"buckets\":[" +
+                            "{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.6874,\"reset_time\":\"" +
+                            previous.Windows[0].ResetsAtUtc.Value.ToString("o") + "\"}]}]}}}", nowUtc.AddMilliseconds(10));
+                        cli.ModelAccess = AntigravityModelAccess.Basic;
+                        agQuota = SourceQuotaStatusLine.RefreshAntigravityAsync(CancellationToken.None,
+                            token => cli, () => previous, ignored => { }).GetAwaiter().GetResult();
+                    }
+                }
                 form.SetAntigravityPreviewForTesting(agQuota, agTotals, agCredits, CreateMarketHistory(nowUtc), nowUtc);
+                if (mode == "antigravity-background-overview")
+                {
+                    form.ShowOverview();
+                    form.SetOverviewSnapshotForTesting(QuotaOverview.Build(snapshot, null, agQuota, null));
+                    Render(form, output, dpi);
+                    return;
+                }
                 if (string.Equals(mode, "antigravity-ledger", StringComparison.OrdinalIgnoreCase))
                 {
                     form.ActiveCostCardForTesting.SetDetailsExpanded(true);
@@ -1026,6 +1109,64 @@ internal static class RenderQa
         }
     }
 
+    private static Bitmap HolidaySheet(PetForm pet, DateTime date, int dpi)
+    {
+        pet.ApplyDpiForTesting(dpi);
+        pet.UpdateHoliday(date);
+        pet.SetUsage(new UsageSnapshot
+        {
+            Primary = new UsageWindowSnapshot { UsedPercent = 24, ResetsAtUtc = date.AddHours(14).ToUniversalTime() },
+            Secondary = new UsageWindowSnapshot { UsedPercent = 37, ResetsAtUtc = date.AddDays(3).AddHours(8).ToUniversalTime() }
+        });
+        int w = 244 * dpi / 96, h = 306 * dpi / 96;
+        var sheet = new Bitmap(w * 3, h * 2, PixelFormat.Format32bppPArgb);
+        using (Graphics g = Graphics.FromImage(sheet))
+        {
+            g.Clear(UiColors.Background);
+            int index = 0;
+            foreach (PetAppearance appearance in Enum.GetValues(typeof(PetAppearance)))
+            {
+                pet.SetAppearance(appearance);
+                using (Bitmap frame = pet.RenderImageForTesting())
+                    g.DrawImageUnscaled(frame, (index % 3) * w + (w - frame.Width) / 2, (index / 3) * h);
+                index++;
+            }
+        }
+        return sheet;
+    }
+
+    private static void PreviewHolidays()
+    {
+        // Only the QA executable offers a date override. Never change the system clock or pet preferences.
+        UiTheme.SetMode(new DisplayModeSettings().Load().GetThemeMode());
+        var dates = new[] { DateTime.Today, new DateTime(2026,12,25), new DateTime(2027,1,1),
+            new DateTime(2027,2,6), new DateTime(2027,2,20), new DateTime(2027,6,9), new DateTime(2027,9,15),
+            new DateTime(2027,10,1), new DateTime(2027,10,31), new DateTime(2027,3,12) };
+        using (var pet = new PetForm())
+        using (Icon icon = IconFactory.Create())
+        using (var gallery = new DpiAwareForm { ClientSize = new Size(732, 664), AutoScroll = true,
+            FormBorderStyle = FormBorderStyle.FixedSingle, MaximizeBox = false, Icon = icon,
+            StartPosition = FormStartPosition.CenterScreen, Text = "UsagePeek · 节日装扮预览（示例用量）",
+            BackColor = UiColors.Background, ForeColor = UiColors.Text })
+        {
+            var selector = new ModernSelectControl { Bounds = new Rectangle(18, 12, 154, 32),
+                UseCapsule = true, AccessibleName = "预览节日" };
+            selector.Items.AddRange(new object[] { "今天", "圣诞节", "元旦", "春节", "元宵节", "端午节", "中秋节", "国庆节", "万圣节", "平日" });
+            var view = new PictureBox { Bounds = new Rectangle(0, 52, 732, 612), SizeMode = PictureBoxSizeMode.Zoom };
+            gallery.Controls.Add(selector);
+            gallery.Controls.Add(view);
+            selector.SelectedIndexChanged += delegate
+            {
+                Image previous = view.Image;
+                view.Image = HolidaySheet(pet, dates[selector.SelectedIndex], gallery.CurrentDpi);
+                if (previous != null) previous.Dispose();
+            };
+            gallery.Shown += delegate { selector.SelectedIndex = 0; };
+            Application.Run(gallery);
+            if (view.Image != null) view.Image.Dispose();
+        }
+    }
+
     private static QuotaOverviewSnapshot CreateOverviewPreview(UsageSnapshot codex)
     {
         DateTime now = DateTime.UtcNow;
@@ -1116,6 +1257,146 @@ internal static class RenderQa
             result.LastRefreshError = "UP-CX-004 Codex 登录状态不可用";
         }
         return result;
+    }
+
+    // Interactive previews read the two installed sources. Only off-screen render fixtures use synthetic tiers.
+    private static void PreviewCurrentMembership()
+    {
+        using (Icon appIcon = IconFactory.Create())
+        using (var form = new MainForm())
+        using (var lifetime = new CancellationTokenSource())
+        {
+            form.UseIsolatedQuotaPreviewForTesting();
+            form.Text = "UsagePeek · 会员核实预览（只读）";
+            form.Icon = appIcon;
+            form.ShowInTaskbar = true;
+            form.StartPosition = FormStartPosition.CenterScreen;
+            form.SetClaudeCodePreviewForTesting(new SourceQuotaSnapshot { Windows = new List<SourceQuotaWindow>() },
+                new AdditionalUsageTotals());
+            var web = GeminiWebQuota.Default;
+            web.ReadOnlyPageForTesting = token => SourceQuotaStatusLine.HasInternetConnection()
+                ? GeminiWebUsagePage.Read(token) : null;
+            SourceQuotaSnapshot ag = SourceQuotaStatusLine.Load(AdditionalUsageSource.Antigravity);
+            UsageSnapshot gemini = web.Load();
+            Action show = delegate
+            {
+                if (gemini != null) gemini = gemini.WithQuotaStale(!web.IsObservationConfirmed(gemini.FetchedAtUtc));
+                form.SetAntigravityPreviewForTesting(ag, null);
+                form.SetGeminiWebPreviewForTesting(gemini, loadOverride: () => gemini);
+                form.SetOverviewSnapshotForTesting(QuotaOverview.Build(null, gemini, ag, null,
+                    antigravityIsStale: ag == null || SourceQuotaStatusLine.IsAntigravityQuotaStale(ag.ObservedAtUtc)));
+            };
+            bool reading = false;
+            EventHandler refresh = async delegate
+            {
+                if (reading || lifetime.IsCancellationRequested) return;
+                reading = true;
+                form.SetLoading(true);
+                try
+                {
+                    var previous = ag;
+                    Task<SourceQuotaSnapshot> desktopRead = SourceQuotaStatusLine.RefreshAntigravityAsync(lifetime.Token,
+                        SourceQuotaStatusLine.ReadAntigravityQuota, () => previous, ignored => { });
+                    Task<UsageSnapshot> pageRead = web.RefreshAsync(lifetime.Token);
+                    await Task.WhenAll(desktopRead, pageRead);
+                    if (lifetime.IsCancellationRequested || form.IsDisposed) return;
+                    ag = desktopRead.Result ?? previous;
+                    gemini = pageRead.Result ?? web.Load();
+                    show();
+                }
+                catch (OperationCanceledException) { }
+                finally
+                {
+                    reading = false;
+                    if (!form.IsDisposed && !lifetime.IsCancellationRequested) form.SetLoading(false);
+                }
+            };
+            show();
+            form.ShowOverview();
+            form.RefreshRequested += refresh;
+            form.Shown += refresh;
+            form.VisibleChanged += delegate
+            {
+                if (form.Visible) return;
+                lifetime.Cancel();
+                form.Close();
+            };
+            Application.Run(form);
+        }
+    }
+
+    private static void PreviewEntitlements(string output, string mode, int dpi)
+    {
+        using (var form = new MainForm())
+        {
+            form.UseIsolatedQuotaPreviewForTesting();
+            form.Text = "UsagePeek · 套餐切换预览";
+            var claude = new SourceQuotaSnapshot { Windows = new List<SourceQuotaWindow>() };
+            form.SetClaudeCodePreviewForTesting(claude, new AdditionalUsageTotals());
+            SourceQuotaSnapshot ag = null;
+            UsageSnapshot gemini = null;
+            int phase = -1;
+            bool cached = mode.IndexOf("cached", StringComparison.Ordinal) >= 0;
+            DateTime at = cached ? DateTime.UtcNow.AddDays(-2) : DateTime.UtcNow.AddMinutes(-1);
+            Action advance = delegate
+            {
+                phase++;
+                at = at.AddSeconds(1);
+                string plan = phase == 0 ? "Pro" : "Free";
+                string status = "{\"userStatus\":{\"userTier\":{\"name\":\"" + plan + "\"}}}";
+                bool newWindow = phase == 2;
+                int extraMinutes = newWindow ? 2 : 0;
+                string reset = at.AddHours(newWindow ? 5 : 2).AddMinutes(extraMinutes)
+                    .ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+                string weeklyReset = at.AddDays(newWindow ? 7 : 3).AddMinutes(extraMinutes)
+                    .ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+                string quotas = "{\"response\":{\"groups\":[{\"buckets\":[" +
+                    "{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.68,\"resetTime\":\"" + reset + "\"}," +
+                    "{\"bucketId\":\"gemini-weekly\",\"remainingFraction\":0.84,\"resetTime\":\"" + weeklyReset + "\"}," +
+                    "{\"bucketId\":\"3p-5h\",\"disabled\":true}," +
+                    "{\"bucketId\":\"3p-weekly\",\"remainingFraction\":0.95,\"resetTime\":\"" + weeklyReset + "\"}]}]}}";
+                ag = SourceQuotaStatusLine.RefreshAntigravityAsync(CancellationToken.None,
+                    token => SourceQuotaStatusLine.ParseAntigravityDesktop(status, quotas, at),
+                    () => ag, ignored => { }).GetAwaiter().GetResult();
+                string page = "Usage limits\n" + plan + "\nWeekly limit\n15% used";
+                if (phase == 0) page += "\nCurrent usage\n21% used";
+                if (phase == 2)
+                {
+                    GeminiWebQuota.Default.MarkOffline();
+                    gemini = gemini.WithQuotaStale(true);
+                }
+                else
+                {
+                    GeminiWebQuota.Default.ReadOnlyPageForTesting = token => GeminiWebQuota.ParsePage(page, at, TimeZoneInfo.Local);
+                    gemini = GeminiWebQuota.Default.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+                }
+
+                if (cached)
+                {
+                    SourceQuotaStatusLine.MarkAntigravityOffline();
+                    GeminiWebQuota.Default.MarkOffline();
+                    gemini = gemini.WithQuotaStale(true);
+                }
+                form.SetAntigravityPreviewForTesting(ag, null);
+                form.SetGeminiWebPreviewForTesting(gemini, loadOverride: () => gemini);
+                form.SetOverviewSnapshotForTesting(QuotaOverview.Build(null, gemini, ag, null,
+                    antigravityIsStale: cached, geminiWebIsStale: cached || phase == 2));
+            };
+            advance();
+            if (mode.IndexOf("pending", StringComparison.Ordinal) >= 0) advance();
+            if (mode.IndexOf("offline", StringComparison.Ordinal) >= 0)
+            {
+                advance();
+                advance();
+            }
+            if (mode.StartsWith("entitlements-agy", StringComparison.Ordinal))
+                form.ShowSource(UsageSource.Antigravity);
+            else if (mode.StartsWith("entitlements-gemini", StringComparison.Ordinal))
+                form.ShowSource(UsageSource.GeminiWeb);
+            else
+                form.ShowOverview();
+            Render(form, output, dpi);
+        }
     }
 
     private static void Render(Form form, string output, int dpi = 0)

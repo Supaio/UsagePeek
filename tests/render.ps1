@@ -1,4 +1,4 @@
-param([switch]$CompileOnly)
+param([switch]$CompileOnly, [Alias('EntitlementPreviewExe')][string]$PreviewExe)
 
 $ErrorActionPreference = 'Stop'
 
@@ -10,7 +10,8 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 
 $outputDirectory = Join-Path $root 'bin'
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
-$renderer = Join-Path $outputDirectory 'RenderQa.exe'
+$renderer = if ($PreviewExe) { $PreviewExe } else { Join-Path $outputDirectory 'RenderQa.exe' }
+$target = if ($PreviewExe) { '/target:winexe' } else { '/target:exe' }
 $preview = if ($args.Count -gt 0) {
     $args[0]
 } else {
@@ -19,7 +20,8 @@ $preview = if ($args.Count -gt 0) {
 $mode = if ($args.Count -gt 1) { $args[1] } else { '' }
 $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
 
-& $compiler /nologo /utf8output /target:exe /optimize+ /define:USAGEPEEK_QA `
+& $compiler /nologo /utf8output $target /optimize+ /define:USAGEPEEK_QA `
+    "/win32icon:$(Join-Path $root 'assets\usagepeek.ico')" `
     "/win32manifest:$(Join-Path $root 'app.manifest')" `
     /reference:System.dll `
     /reference:System.Core.dll `
@@ -74,6 +76,9 @@ $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
     (Join-Path $root 'QuotaOverviewControl.cs') `
     (Join-Path $root 'ModelUsageForm.cs') `
     (Join-Path $root 'UsageHistoryForm.cs') `
+    (Join-Path $root 'AnnualUsage.cs') `
+    (Join-Path $root 'AnnualReportPoster.cs') `
+    (Join-Path $root 'AnnualReportForm.cs') `
     (Join-Path $root 'UsageBreakdownForm.cs') `
     (Join-Path $root 'LocalUsageScanner.cs') `
     (Join-Path $root 'OpenAiModelPrices.cs') `
@@ -83,6 +88,7 @@ $dpi = if ($args.Count -gt 2) { $args[2] } else { '0' }
     (Join-Path $root 'AboutForm.cs') `
     (Join-Path $root 'SettingsForm.cs') `
     (Join-Path $root 'PetSizeDialog.cs') `
+    (Join-Path $root 'PetHolidays.cs') `
     (Join-Path $root 'PetForm.cs') `
     (Join-Path $root 'PetRigAnimation.cs') `
     (Join-Path $root 'PetGifAnimation.cs') `

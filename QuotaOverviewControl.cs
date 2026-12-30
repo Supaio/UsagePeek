@@ -842,11 +842,14 @@ namespace UsagePeek
             int rightBlockStart = row.Right - 10 - chevronW - (showSyncInHeader ? (6 + syncW + 8) : 6) - statusPillW;
 
             string labelText = string.IsNullOrWhiteSpace(entry.Label) ? "—" : entry.Label.Trim();
-            string planText = string.IsNullOrWhiteSpace(entry.PlanType) ? null : entry.PlanType.Trim();
+            string planText = string.IsNullOrWhiteSpace(entry.PlanType) ? entry.PlanEstimate : entry.PlanType.Trim();
+            if (planText == null && (entry.Source == QuotaOverviewSource.GeminiWeb ||
+                entry.Source == QuotaOverviewSource.AntigravityGemini || entry.Source == QuotaOverviewSource.AntigravityClaudeGpt))
+                planText = "会员待验证";
             int iconX = row.Left + padX;
             int labelX = iconX + 22;
             int labelMeasuredW = UiDrawing.MeasureCrispText(labelText, "Microsoft YaHei UI", 10.0f, FontStyle.Bold).Width + 4;
-            int planPillW = planText == null ? 0 : Math.Min(78, UiDrawing.MeasureCrispText(planText, "Segoe UI", 8.0f, FontStyle.Bold).Width + 14);
+            int planPillW = planText == null ? 0 : Math.Min(110, UiDrawing.MeasureCrispText(planText, "Microsoft YaHei UI", 8.0f, FontStyle.Bold).Width + 14);
             int availLabelAndPlan = Math.Max(20, rightBlockStart - labelX - 6);
             bool showPlan = planText != null && availLabelAndPlan >= labelMeasuredW + planPillW + 6;
             int labelW = showPlan ? labelMeasuredW : Math.Min(availLabelAndPlan, labelMeasuredW);
@@ -956,7 +959,7 @@ namespace UsagePeek
 
             if (showPlan)
             {
-                UiDrawing.DrawCrispText(this, g, planText, "Segoe UI", 8.0f, FontStyle.Bold,
+                UiDrawing.DrawCrispText(this, g, planText, "Microsoft YaHei UI", 8.0f, FontStyle.Bold,
                     UiColors.Secondary, new Rectangle(planX, headerY + 2, planPillW, 18), center);
             }
 

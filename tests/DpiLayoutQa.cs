@@ -27,6 +27,7 @@ internal static class DpiLayoutQa
         VerifyWeeklyOnlyMainForm();
         VerifyModelForm();
         VerifyUsageHistoryForm();
+        VerifyAnnualReport();
         VerifyHistoryReopens();
         VerifyGeminiWebHistorySource();
         VerifyConversationRankingForm();
@@ -741,8 +742,8 @@ internal static class DpiLayoutQa
             antigravity.PerformClick();
             AssertEqual(true, antigravity.Selected && panel.Visible && !codexCard.Visible &&
                 FindControl<Label>(form, "Antigravity").Visible, "Antigravity switches in place before Codex has loaded");
-            DateTime previewNow = DateTime.UtcNow;
-            form.SetAntigravityPreviewForTesting(new SourceQuotaSnapshot
+            DateTime previewNow = DateTime.UtcNow.AddSeconds(-4);
+            var cachedPro = new SourceQuotaSnapshot
             {
                 ObservedAtUtc = previewNow,
                 PlanType = "Pro",
@@ -754,12 +755,56 @@ internal static class DpiLayoutQa
                     new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptFiveHours, RemainingPercent = null, ResetsAtUtc = null },
                     new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptWeekly, RemainingPercent = 20m, ResetsAtUtc = previewNow.AddSeconds(-5) }
                 }
-            }, null);
+            };
+            form.SetAntigravityPreviewForTesting(cachedPro, null);
             PillLabelControl planBadge = FindControl<PillLabelControl>(form);
-            AssertEqual(true, planBadge.Visible && planBadge.Text == "Pro",
-                "Antigravity reuses the plan pill beside the title when PlanType is present");
+            AssertEqual(true, planBadge.Visible && planBadge.Text == "会员待验证" &&
+                !form.ActiveAccountCardForTesting.AccessibleDescription.Contains("Pro") &&
+                form.BuildAntigravityUsageSnapshot().PlanType == null && cachedPro.PlanType == "Pro",
+                "Antigravity never calls a cached Pro plan current in the header, account or details");
+            var livePro = ConfirmAntigravityPlan(cachedPro);
+            form.SetAntigravityPreviewForTesting(livePro, null);
+            AssertEqual(true, planBadge.Text == "Pro" && form.ActiveAccountCardForTesting.AccessibleDescription.Contains("Pro"),
+                "Antigravity displays Pro after the desktop actually confirms the plan");
+            SourceQuotaStatusLine.MarkAntigravityOffline();
+            form.MarkGoogleQuotaOffline();
+            AssertEqual(true, planBadge.Text == "会员待验证" &&
+                !form.ActiveAccountCardForTesting.AccessibleDescription.Contains("Pro") && livePro.PlanType == "Pro",
+                "Antigravity withdraws a previously verified Pro badge offline without erasing the cache");
+            var weeklyFree = ConfirmAntigravityPlan(SourceQuotaStatusLine.ParseAntigravityDesktop(
+                "{\"userStatus\":{\"userTier\":{\"id\":\"free-tier\"},\"planStatus\":{\"planInfo\":{\"planName\":\"Pro\"}}}}",
+                "{\"response\":{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-weekly\",\"remainingFraction\":0.9146}]}]}}",
+                previewNow.AddMilliseconds(500)));
+            form.SetAntigravityPreviewForTesting(weeklyFree, null);
+            var weeklyBanner = AllControls(panel).OfType<StatusBannerControl>().Single(b => b.Visible);
+            AssertEqual(true, planBadge.Text == "Free" && form.ActiveAccountCardForTesting.AccessibleDescription.Contains("Free") &&
+                form.BuildAntigravityUsageSnapshot().PlanType == "Free" &&
+                weeklyBanner.AccessibleName.Contains("本次仅返回 Gemini 每周额度") &&
+                !weeklyBanner.AccessibleName.Contains("登录"),
+                "Antigravity confirms Free in the header, account and details with a live weekly-only response");
+            var cliQuota = SourceQuotaStatusLine.ParseAntigravityCli(
+                "{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"data\":{\"groups\":[{\"buckets\":[" +
+                "{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.6874}]}]}}}", previewNow.AddMilliseconds(750));
+            weeklyFree.Windows[0].ResetsAtUtc = previewNow.AddDays(4);
+            cliQuota.Windows[0].ResetsAtUtc = weeklyFree.Windows[0].ResetsAtUtc;
+            cliQuota.ModelAccess = AntigravityModelAccess.Basic;
+            cliQuota = ConfirmAntigravityPlan(cliQuota);
+            cliQuota.LastAttributedQuota = weeklyFree;
+            form.SetAntigravityPreviewForTesting(cliQuota, null);
+            AssertEqual(true, weeklyBanner.AccessibleName.Contains("后台已同步") &&
+                weeklyBanner.AccessibleName.Contains("上次核实 Free") && planBadge.Text == "Free · 推断" &&
+                form.ActiveAccountCardForTesting.AccessibleDescription.Contains("Free · 推断") &&
+                form.BuildAntigravityUsageSnapshot().PlanType == null &&
+                form.BuildAntigravityUsageSnapshot().Secondary.RemainingPercentExact == 68.74m,
+                "Background AGY quota and the last verified desktop tier remain separate");
+            SourceQuotaStatusLine.MarkAntigravityOffline();
+            form.MarkGoogleQuotaOffline();
+            AssertEqual(true, planBadge.Text == "会员待验证" &&
+                !form.ActiveAccountCardForTesting.AccessibleDescription.Contains("推断"),
+                "Background AGY estimates disappear from the header and account on disconnect");
             form.SetAntigravityPreviewForTesting(new SourceQuotaSnapshot
             {
+                QuotaRevision = livePro.QuotaRevision,
                 ObservedAtUtc = previewNow.AddSeconds(1),
                 PlanType = null,
                 PlanObservedAtUtc = null,
@@ -771,8 +816,8 @@ internal static class DpiLayoutQa
                     new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptWeekly, RemainingPercent = 20m, ResetsAtUtc = previewNow.AddSeconds(-5) }
                 }
             }, null);
-            AssertEqual(false, planBadge.Visible,
-                "Antigravity hides the plan pill when PlanType is empty");
+            AssertEqual(true, planBadge.Visible && planBadge.Text == "会员待验证",
+                "Antigravity shows an unverified plan when the tier is missing");
             GlassAntigravityHeroCard agHero = AllControls(panel).OfType<GlassAntigravityHeroCard>().Single();
             GlassAccountCard agAccount = AllControls(panel).OfType<GlassAccountCard>().First(c => c.Visible);
             GlassCostSparklineCard agSpark = AllControls(panel).OfType<GlassCostSparklineCard>().First(c => c.Visible);
@@ -796,7 +841,7 @@ internal static class DpiLayoutQa
                 "Antigravity hero card shows em-dash for missing values and waits for next sync when countdown hits zero");
             StatusBannerControl agBanner = AllControls(panel).OfType<StatusBannerControl>().FirstOrDefault(b => b.Visible);
             AssertEqual(true, agBanner != null && agBanner.AccessibleName.Contains("待同步") &&
-                agBanner.AccessibleName.Contains("受 Google 同步限制，请打开并登录 Antigravity 桌面版后刷新"),
+                agBanner.AccessibleName.Contains("Antigravity 桌面版或官方 CLI"),
                 "Antigravity displays bottom sync guidance banner when a window is expired");
             GlyphButtonControl agStatusBtn = FindControl<GlyphButtonControl>(panel, "系统状态 ↗");
             GlyphButtonControl agUsageBtn = FindControl<GlyphButtonControl>(panel, "官方用量 ↗");
@@ -833,6 +878,25 @@ internal static class DpiLayoutQa
             agSpark.SetAntigravityContext(null, false, previewNow);
             AssertEqual(true, agSpark.DescribeDetailsForTesting().Contains("agyCredits:请打开并登录桌面版后刷新"),
                 "Antigravity guides users to open and sign in to Desktop when Credits are unavailable");
+            form.Hide();
+            DateTime verifiedAt = previewNow.AddSeconds(2);
+            form.SetAntigravityPreviewForTesting(ConfirmAntigravityPlan(new SourceQuotaSnapshot
+            {
+                PlanType = "Free",
+                PlanObservedAtUtc = verifiedAt,
+                ObservedAtUtc = verifiedAt,
+                Windows = new List<SourceQuotaWindow>
+                {
+                    new SourceQuotaWindow { Name = AntigravityQuotaBuckets.GeminiFiveHours, RemainingPercent = 35m },
+                    new SourceQuotaWindow { Name = AntigravityQuotaBuckets.GeminiWeekly, RemainingPercent = 50m },
+                    new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptFiveHours, Disabled = true },
+                    new SourceQuotaWindow { Name = AntigravityQuotaBuckets.ClaudeGptWeekly, RemainingPercent = 80m }
+                }
+            }), null);
+            form.Show();
+            AssertEqual(true, planBadge.Text == "Free" && !agBanner.Visible &&
+                agHero.AccessibleDescription.Contains("不可用"),
+                "Antigravity clears the pending banner on the first visible frame and announces a disabled window");
             AssertEqual(false, AllControls(panel).OfType<RoundedButton>().Any(b => b.Text == "复制连接设置" && b.Visible),
                 "Antigravity removes the legacy copy-setup button");
             ClickCostHeader(agSpark, agSpark.DetailsButtonBoundsForTesting);
@@ -1392,9 +1456,9 @@ internal static class DpiLayoutQa
             // 1. Entering Gemini Web displays cached quota immediately before async refresh completes.
             geminiButton.PerformClick();
             AssertEqual(true, geminiButton.Selected && panel.Visible &&
-                !planBadge.Visible &&
+                planBadge.Visible && planBadge.Text == "会员待验证" &&
                 FindControl<Label>(form, "Gemini Web").Visible,
-                "Gemini Web switches in place and hides the plan pill when PlanType is empty");
+                "Gemini Web switches in place and labels an unknown tier as unverified");
             AssertEqual(true, loadCount >= 1, "entering Gemini Web calls Load() to display cached quota first");
 
             List<GlassWindowQuotaCard> gwCards = AllControls(panel).OfType<GlassWindowQuotaCard>().Where(c => c.Visible).ToList();
@@ -1562,10 +1626,10 @@ internal static class DpiLayoutQa
                 Application.DoEvents();
                 System.Threading.Thread.Sleep(10);
             }
-            AssertEqual(true, planBadge.Visible && planBadge.Text == "Google AI Pro" &&
+            AssertEqual(true, planBadge.Visible && planBadge.Text == "会员待验证" &&
                 gwCards[0].AccessibleName.Contains("剩余 88%") &&
-                historyCount > historyBeforeNewPoll,
-                "periodic Gemini Web Load() poll updates quota, PlanType pill, and history when FetchedAtUtc advances");
+                currentCache.PlanType == "Google AI Pro" && historyCount > historyBeforeNewPoll,
+                "Gemini Web cache polling preserves quota and history but does not promote a legacy Pro label");
 
             // 3c. Expired Gemini Web window shows bottom sync guidance banner beside 待同步.
             UsageSnapshot expiredGw = new UsageSnapshot
@@ -1602,10 +1666,10 @@ internal static class DpiLayoutQa
             form.SetGeminiWebPreviewForTesting(null, new List<QuotaHistorySample>(), nowUtc);
             AssertEqual(true, gwCards[0].AccessibleName.Contains("暂无额度数据") &&
                 gwCards[1].AccessibleName.Contains("暂无额度数据") &&
-                !planBadge.Visible &&
+                planBadge.Visible && planBadge.Text == "会员待验证" &&
                 gwBanner.AccessibleName.Contains("待同步") &&
                 gwBanner.AccessibleName.Contains("受 Google 同步限制，请打开 Gemini 并进入官方用量页后刷新"),
-                "Gemini Web empty state hides plan pill and shows Google sync limit guidance beside 待同步");
+                "Gemini Web empty state shows unknown membership and Google sync guidance beside 待同步");
 
             // 5. DPI scaling check for Gemini Web at 96 / 144 / 192.
             foreach (int dpi in new[] { 96, 144, 192 })
@@ -1619,6 +1683,12 @@ internal static class DpiLayoutQa
             form.ApplyDpiForTesting(96);
             form.Hide();
         }
+    }
+
+    private static SourceQuotaSnapshot ConfirmAntigravityPlan(SourceQuotaSnapshot reply)
+    {
+        return SourceQuotaStatusLine.RefreshAntigravityAsync(System.Threading.CancellationToken.None,
+            token => reply, () => null, ignored => { }).GetAwaiter().GetResult();
     }
 
     private static void VerifyWeeklyOnlyMainForm()
@@ -1801,6 +1871,9 @@ internal static class DpiLayoutQa
             AssertEqual(true, load.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && reads == 1,
                 "Gemini history loads its dedicated quota reader once without a Codex history store");
             var labels = AllControls(form).OfType<Label>().Where(label => label.Visible).ToArray();
+            AssertEqual(true, labels.Any(label => label.Text == "会员待验证") &&
+                !labels.Any(label => label.Text == "Google AI Pro"),
+                "Gemini history keeps quota samples without presenting a cached Pro label as current");
             AssertEqual(true, labels.Any(label => label.Text.Contains("Gemini")) &&
                 labels.All(label => !label.Text.Contains("OpenAI") && !label.Text.Contains("codex-history-fixture")),
                 "Gemini history labels only its own source and clears the previous Codex usage");
@@ -1818,6 +1891,133 @@ internal static class DpiLayoutQa
             AssertEqual(true, tokenChart.Visible && AllControls(form).OfType<Label>().Any(
                 label => label.Visible && label.Text.Contains("OpenAI")),
                 "Switching the reused history window back to Codex restores its Token view");
+        }
+    }
+
+    private static void VerifyAnnualReport()
+    {
+        string file = System.IO.Path.GetTempFileName();
+        string second = file + ".agy", third = file + ".cc";
+        UsageThemeMode original = UiTheme.Mode;
+        try
+        {
+            var events = new[] { 2024, 2026, 2027 }.Select(year => new
+            {
+                Fingerprint = "annual-fixture-" + year,
+                EventUtc = new DateTime(year, 2, 18, 12, 0, 0, DateTimeKind.Utc),
+                TotalTokens = 46000, Model = "example-model-with-a-long-name-for-layout-testing"
+            }).ToArray();
+            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+            System.IO.File.WriteAllText(file, serializer.Serialize(new { Version = 1, Events = events }));
+            foreach (string source in new[] { second, third })
+            {
+                string label = source == second ? "second" : "third";
+                var item = new { Fingerprint = "annual-" + label, EventUtc = events[2].EventUtc,
+                    TotalTokens = 500, Model = label };
+                System.IO.File.WriteAllText(source, serializer.Serialize(new { Version = 1, Events = new[] { item } }));
+            }
+            var reports = AnnualUsage.Read(new DateTime(2027, 12, 31, 0, 0, 0, DateTimeKind.Utc),
+                System.Threading.CancellationToken.None, file, second, third);
+            using (var main = new MainForm())
+            using (var history = new UsageHistoryForm(null))
+            using (var form = new AnnualReportForm())
+            {
+                main.UseIsolatedQuotaPreviewForTesting();
+                main.ShowOverview();
+                var shortcut = FindControl<GlyphButtonControl>(main, "年度回顾");
+                var pin = FindControl<GlyphButtonControl>(main, "置顶");
+                var pill = FindControl<PillLabelControl>(main);
+                history.SetSource(UsageSource.Antigravity);
+                form.SetReports(reports);
+                var page = FindControl<AnnualReportForm.ReportView>(form);
+                var export = FindControl<RoundedButton>(form, "导出长图");
+                var close = FindControl<RoundedButton>(form, "×");
+                var previous = FindControl<RoundedButton>(form, "‹");
+                var next = FindControl<RoundedButton>(form, "›");
+                var years = FindControl<ModernSelectControl>(form);
+                AssertEqual(true, years.Items.Cast<string>().SequenceEqual(new[] { "2027 年", "2026 年", "2024 年" }) &&
+                    years.SelectedIndex == 0 && years.Text == "2027 年", "Annual review starts at latest recorded year and skips gaps");
+                var entry = FindControl<RoundedButton>(history, "年度回顾");
+                var tab = FindControl<GlyphButtonControl>(history, "Gemini");
+                var title = FindControl<Label>(history, "用量历史");
+                foreach (UsageThemeMode theme in new[] { UsageThemeMode.Light, UsageThemeMode.Dark })
+                {
+                    UiTheme.SetMode(theme);
+                    foreach (int dpi in new[] { 96, 120, 144, 192 })
+                    {
+                        main.ApplyDpiForTesting(dpi);
+                        history.ApplyDpiForTesting(dpi);
+                        form.ApplyDpiForTesting(dpi);
+                        form.FitToWorkingAreaForTesting(new Rectangle(0, 0, 1280, 720));
+                        AssertEqual(true, shortcut.Enabled && shortcut.Parent == main && shortcut.Left >= pill.Right &&
+                            shortcut.Right < pin.Left && shortcut.Top == pin.Top,
+                            "Annual shortcut clears membership and pin at " + theme + " " + dpi);
+                        AssertEqual(true, title.Right <= entry.Left && entry.Right <= tab.Left &&
+                            entry.Bottom <= FindControl<Label>(history, "Antigravity 本机 · Token 与分组额度历史").Top,
+                            "Annual report entry clears history title and AGY group tabs at " + theme + " " + dpi);
+                        AssertEqual(true, previous.Right <= years.Left && years.Right <= next.Left && years.Enabled && years.UseCapsule &&
+                            close.Enabled && close.Right <= form.ClientSize.Width &&
+                            next.Right <= export.Left && export.Right <= close.Left && close.Bottom <= page.Top,
+                            "Annual glass toolbar and close target at " + theme + " " + dpi);
+                        AssertEqual(true, export.Enabled && export.Right <= form.ClientSize.Width &&
+                            export.Bottom <= page.Top && page.Bottom == form.ClientSize.Height && page.Left == 0 &&
+                            page.ContentHeight > page.Height && page.Width == form.ClientSize.Width && !form.VerticalScroll.Visible &&
+                            page.Image.Size == new Size(1080, 2216),
+                            "Annual poster fills the window without a scroll gutter at " + theme + " " + dpi);
+                        using (var top = new Bitmap(form.Width, page.Top))
+                        using (var g = Graphics.FromImage(top))
+                        {
+                            form.PaintBackdrop(g, Point.Empty);
+                            AssertEqual(page.Image.GetPixel(page.Image.Width / 2, 0).ToArgb(),
+                                top.GetPixel(top.Width / 2, top.Height - 1).ToArgb(),
+                                "Annual toolbar matches the cover at " + theme + " " + dpi);
+                        }
+                        var wheel = new HandledMouseEventArgs(MouseButtons.None, 0, 40, 40, -120);
+                        page.ScrollKey(Keys.Home);
+                        bool wheelHandled = page.ScrollWheel(wheel) && wheel.Handled &&
+                            (SystemInformation.MouseWheelScrollLines == 0 || page.Offset > 0);
+                        page.ScrollKey(Keys.End);
+                        AssertEqual(true, wheelHandled && page.Offset + page.Height == page.ContentHeight &&
+                            page.ScrollKey(Keys.Home) && page.Offset == 0,
+                            "Annual wheel and keys reach both edges at " + theme + " " + dpi);
+                    }
+                }
+                var click = typeof(Button).GetMethod("OnClick", BindingFlags.NonPublic | BindingFlags.Instance);
+                page.ScrollKey(Keys.End);
+                click.Invoke(previous, new object[] { EventArgs.Empty });
+                AssertEqual(true, previous.Enabled && next.Enabled && years.Text == "2026 年" && page.Offset == 0 &&
+                    page.AccessibleDescription.Contains("2026 年，累计 46000 Token"), "Annual previous year selects 2026 separately");
+                AssertEqual(new Size(1080, 1924), page.Image.Size, "Annual single-source report skips empty rows");
+                years.SelectedIndex = 2;
+                page.ScrollTo(85, false);
+                UiTheme.SetMode(UsageThemeMode.Light);
+                AssertEqual(true, !previous.Enabled && next.Enabled && years.Text == "2024 年" && page.Offset == 85 &&
+                    page.AccessibleDescription.StartsWith("2024 年"), "Annual picker retains selected year across theme changes");
+                years.SelectedIndex = 1;
+                click.Invoke(next, new object[] { EventArgs.Empty });
+                AssertEqual(true, previous.Enabled && !next.Enabled && years.Text == "2027 年" &&
+                    page.AccessibleDescription.Contains("2027 年，累计 47000 Token"),
+                    "Annual next year restores the latest report");
+                AssertEqual(new Size(1080, 2216), page.Image.Size, "Annual multi-source report restores all rows");
+                form.SetReports(AnnualUsage.Read(new DateTime(2026, 12, 31, 0, 0, 0, DateTimeKind.Utc),
+                    System.Threading.CancellationToken.None, file, second, third));
+                AssertEqual(true, years.Items.Count == 2 && years.Text == "2026 年" && !next.Enabled &&
+                    !years.Items.Contains("2027 年"), "Annual picker omits future years and resets without duplicating options");
+                form.SetReports(reports.Take(1).ToList());
+                AssertEqual(true, years.Left == Scale(20, form.DpiScaleFactor) && years.Enabled &&
+                    !previous.Enabled && !next.Enabled && export.Enabled,
+                    "One recorded year starts at the leading margin without inactive navigation");
+                form.SetReports(AnnualUsage.Read(DateTime.UtcNow, System.Threading.CancellationToken.None, file + ".absent"));
+                AssertEqual(true, !years.Enabled && !previous.Enabled && !next.Enabled && !export.Enabled && page.Image == null,
+                    "Empty annual reports have no actionable years or export");
+            }
+        }
+        finally
+        {
+            UiTheme.SetMode(original);
+            System.IO.File.Delete(file);
+            System.IO.File.Delete(second);
+            System.IO.File.Delete(third);
         }
     }
 

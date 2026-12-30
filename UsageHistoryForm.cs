@@ -145,8 +145,11 @@ namespace UsagePeek
             UseGlassBackdrop = true;
             AtomicFirstPaint = true;
 
-            Label title = AddLabel(this, "用量历史", 22, 16, 180, 33, 16f, UiColors.Text, true);
-            subtitleLabel = AddLabel(this, "OpenAI 与本机 · Token 用量", 23, 48, 468, 22, 8.5f, UiColors.Secondary);
+            Label title = AddLabel(this, "用量历史", 22, 16, 102, 33, 16f, UiColors.Text, true);
+            RoundedButton annual = AddButton("年度回顾", 126, 22, 82, delegate { AnnualReportForm.OpenFor(this); });
+            annual.AccessibleDescription = "查看本机各平台年度 Token 用量并导出长图";
+            annual.ShowBorder = true;
+            subtitleLabel = AddLabel(this, "OpenAI 与本机 · Token 用量", 23, 52, 468, 21, 8.5f, UiColors.Secondary);
             title.MouseDown += DragWindow;
             subtitleLabel.MouseDown += DragWindow;
             MouseDown += DragWindow;
@@ -585,11 +588,15 @@ namespace UsagePeek
             SetRange(localDays.Length);
         }
 
+        internal void UpdateGeminiWebPlan()
+        {
+            if (historySource == UsageSource.GeminiWeb)
+                accountValues[0].Text = GeminiWebQuota.Default.CurrentPlan(displayedSnapshot) ?? "会员待验证";
+        }
+
         private void UpdateGeminiWebScopeSummary()
         {
             UsageSnapshot snapshot = displayedSnapshot;
-            string plan = snapshot != null && !string.IsNullOrWhiteSpace(snapshot.PlanType)
-                ? snapshot.PlanType.Trim() : "—";
             string primary = snapshot != null && snapshot.Primary != null
                 ? UsageCardControl.FormatRemainingPercent(snapshot.Primary) : "—";
             string secondary = snapshot != null && snapshot.Secondary != null
@@ -600,7 +607,7 @@ namespace UsagePeek
                 if (samples[index] != null)
                     activeDates.Add(samples[index].AtUtc.ToLocalTime().Date);
             }
-            accountValues[0].Text = plan;
+            UpdateGeminiWebPlan();
             accountValues[1].Text = primary;
             accountValues[2].Text = secondary;
             accountValues[3].Text = samples.Count > 0

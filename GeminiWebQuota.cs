@@ -45,24 +45,34 @@ namespace UsagePeek
 
         public static readonly GeminiWebQuota Default = new GeminiWebQuota(
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UsagePeek"),
-            GeminiWebUsagePage.Read);
+            token => SourceQuotaStatusLine.HasInternetConnection() ? GeminiWebUsagePage.Read(token) : null);
 
         private readonly string cachePath;
+        private readonly UsageCache cache;
         private readonly QuotaHistory history;
         private readonly Func<CancellationToken, UsageSnapshot> readPage;
         private readonly SemaphoreSlim refreshGate = new SemaphoreSlim(1, 1);
+        private UsageSnapshot current;
         private long confirmedObservationMilliseconds;
+        private long confirmedPlanMilliseconds;
+        private int networkGeneration;
+#if USAGEPEEK_QA
+        internal Func<CancellationToken, UsageSnapshot> ReadOnlyPageForTesting { get; set; }
+#endif
 
         internal GeminiWebQuota(string directory, Func<CancellationToken, UsageSnapshot> readPage)
         {
             cachePath = Path.Combine(directory, "source-quotas", "gemini-web.json");
+            cache = new UsageCache(cachePath);
             history = new QuotaHistory(Path.Combine(directory, "gemini-web-quota-history"));
             this.readPage = readPage;
         }
 
         public UsageSnapshot Load()
         {
-            UsageSnapshot snapshot = new UsageCache(cachePath).Load();
+            UsageSnapshot inMemory = Volatile.Read(ref current);
+            if (inMemory != null) return inMemory.WithQuotaStale(true);
+            UsageSnapshot snapshot = cache.Load();
             return snapshot != null && snapshot.ProviderId == ProviderId ? snapshot : null;
         }
 
@@ -70,6 +80,25 @@ namespace UsagePeek
         {
             long milliseconds = observedAtUtc.Ticks / TimeSpan.TicksPerMillisecond;
             return milliseconds != 0 && milliseconds == Interlocked.Read(ref confirmedObservationMilliseconds);
+        }
+
+        internal bool IsPlanConfirmed(DateTime? observedAtUtc)
+        {
+            long milliseconds = observedAtUtc.GetValueOrDefault().Ticks / TimeSpan.TicksPerMillisecond;
+            return milliseconds != 0 && milliseconds == Interlocked.Read(ref confirmedPlanMilliseconds);
+        }
+
+        internal string CurrentPlan(UsageSnapshot snapshot)
+        {
+            return snapshot == null ? null : UsageRefreshPolicy.CurrentPlan(snapshot.PlanType, snapshot.PlanObservedAtUtc,
+                IsPlanConfirmed(snapshot.PlanObservedAtUtc), DateTime.UtcNow);
+        }
+
+        internal void MarkOffline()
+        {
+            Interlocked.Increment(ref networkGeneration);
+            Interlocked.Exchange(ref confirmedObservationMilliseconds, 0);
+            Interlocked.Exchange(ref confirmedPlanMilliseconds, 0);
         }
 
         public List<QuotaHistorySample> ReadHistory(DateTime fromUtc, DateTime untilUtc)
@@ -82,17 +111,20 @@ namespace UsagePeek
             cancellation.ThrowIfCancellationRequested();
             if (!refreshGate.Wait(0)) return null;
             long previous = Interlocked.Read(ref confirmedObservationMilliseconds);
+            long previousPlan = Interlocked.Read(ref confirmedPlanMilliseconds);
+            int network = Volatile.Read(ref networkGeneration);
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             {
                 // A stalled browser can outlive this request. Keep the gate until its read actually ends.
                 deadline.CancelAfter(TimeSpan.FromSeconds(4));
                 CancellationToken token = deadline.Token;
-                Task<UsageSnapshot> work = Task.Run(() => ReadAndStore(token));
+                Task<UsageSnapshot> work = Task.Run(() => ReadAndStore(token, network));
                 Task completed = await Task.WhenAny(work, Task.Delay(Timeout.Infinite, token)).ConfigureAwait(false);
                 cancellation.ThrowIfCancellationRequested();
                 if (completed != work)
                 {
                     Interlocked.CompareExchange(ref confirmedObservationMilliseconds, 0, previous);
+                    Interlocked.CompareExchange(ref confirmedPlanMilliseconds, 0, previousPlan);
                     return null;
                 }
                 deadline.Cancel();
@@ -100,32 +132,102 @@ namespace UsagePeek
             }
         }
 
-        private UsageSnapshot ReadAndStore(CancellationToken cancellation)
+        private UsageSnapshot ReadAndStore(CancellationToken cancellation, int network)
         {
             UsageSnapshot confirmed = null;
             try
             {
                 if (cancellation.IsCancellationRequested) return null;
-                UsageSnapshot snapshot = readPage(cancellation);
-                if (snapshot == null || cancellation.IsCancellationRequested) return null;
-                UsageSnapshot previous = Load();
-                if (cancellation.IsCancellationRequested ||
-                    (previous != null && snapshot.FetchedAtUtc < previous.FetchedAtUtc)) return null;
-                if (new UsageCache(cachePath).TrySave(snapshot) &&
-                    (previous == null || !SameWindow(previous.Primary, snapshot.Primary) ||
-                        !SameWindow(previous.Secondary, snapshot.Secondary)))
-                    history.Record(snapshot);
-                confirmed = snapshot;
+                Func<CancellationToken, UsageSnapshot> reader = readPage;
+                bool persist = true;
+#if USAGEPEEK_QA
+                if (ReadOnlyPageForTesting != null)
+                {
+                    reader = ReadOnlyPageForTesting;
+                    persist = false;
+                }
+#endif
+                UsageSnapshot observation = reader(cancellation);
+                if (cancellation.IsCancellationRequested || network != Volatile.Read(ref networkGeneration)) return null;
+                UsageSnapshot previous = Volatile.Read(ref current) ?? Load();
+                UsageSnapshot snapshot = MergeObservation(previous, observation);
+                if (snapshot == null) return null;
+
+                // Missing membership evidence must not replace a verified cache or append a plan-specific sample.
+                if (snapshot.LastAttributedGeminiQuota != null) persist = false;
+                UsageSnapshot onDisk = persist ? cache.Load() : null;
+                bool replacedPlan = onDisk != null && onDisk.PlanRevisionId != snapshot.PlanRevisionId;
+                bool canSave = !replacedPlan || onDisk.FetchedAtUtc == default(DateTime) ||
+                    UsageCache.PreserveQuota(cachePath, onDisk.LatestQuotaObservationUtc, onDisk);
+                if (persist && canSave && cache.TrySave(snapshot, requireAtomicReplace: true) &&
+                    observation.FetchedAtUtc != default(DateTime) &&
+                    (onDisk == null || onDisk.PlanRevisionId != snapshot.PlanRevisionId ||
+                        onDisk.FetchedAtUtc < observation.FetchedAtUtc &&
+                        (observation.Primary != null && !SameWindow(onDisk.Primary, observation.Primary) ||
+                            observation.Secondary != null && !SameWindow(onDisk.Secondary, observation.Secondary))))
+                {
+                    var sample = new UsageSnapshot
+                    {
+                        ProviderId = ProviderId,
+                        FetchedAtUtc = observation.FetchedAtUtc,
+                        PlanRevisionId = snapshot.PlanRevisionId,
+                        Primary = observation.Primary,
+                        Secondary = observation.Secondary
+                    };
+                    history.Record(sample, replacedPlan || (onDisk != null &&
+                        (onDisk.Primary == null || onDisk.Secondary == null)));
+                }
+                Volatile.Write(ref current, snapshot);
+                if (network != Volatile.Read(ref networkGeneration)) return snapshot.WithQuotaStale(true);
+                confirmed = observation;
                 return snapshot;
             }
             catch (OperationCanceledException) { return null; }
             finally
             {
-                if (!cancellation.IsCancellationRequested)
+                if (!cancellation.IsCancellationRequested && network == Volatile.Read(ref networkGeneration))
+                {
                     Interlocked.Exchange(ref confirmedObservationMilliseconds, confirmed == null
                         ? 0 : confirmed.FetchedAtUtc.Ticks / TimeSpan.TicksPerMillisecond);
+                    Interlocked.Exchange(ref confirmedPlanMilliseconds, confirmed == null
+                        ? 0 : confirmed.PlanObservedAtUtc.GetValueOrDefault().Ticks / TimeSpan.TicksPerMillisecond);
+                }
                 refreshGate.Release();
             }
+        }
+
+        internal static UsageSnapshot MergeObservation(UsageSnapshot previous, UsageSnapshot observation)
+        {
+            if (observation == null || observation.ProviderId != ProviderId || (previous != null &&
+                observation.LatestQuotaObservationUtc <= previous.LatestQuotaObservationUtc)) return null;
+
+            bool hasPlan = observation.PlanObservedAtUtc.HasValue && !string.IsNullOrWhiteSpace(observation.PlanType);
+            UsageSnapshot attributed = previous == null ? null : previous.LastAttributedGeminiQuota ?? previous;
+            bool quotaOnly = !hasPlan && attributed != null && attributed.PlanType != null;
+            if (quotaOnly && ((attributed.Primary == null && attributed.Secondary == null) ||
+                (observation.Primary == null && observation.Secondary == null))) return null;
+            bool samePlan = hasPlan && attributed != null && attributed.PlanRevisionId != null &&
+                string.Equals(attributed.PlanType, observation.PlanType, StringComparison.Ordinal);
+            bool reuse = samePlan || (attributed != null && !hasPlan && !quotaOnly);
+            return new UsageSnapshot
+            {
+                ProviderId = ProviderId,
+                ProviderName = observation.ProviderName,
+                PlanType = hasPlan ? observation.PlanType : null,
+                PlanObservedAtUtc = hasPlan ? observation.PlanObservedAtUtc : null,
+                PlanRevisionId = !hasPlan ? null : samePlan ? attributed.PlanRevisionId : Guid.NewGuid().ToString("N"),
+                LastAttributedGeminiQuota = quotaOnly ? attributed : null,
+                QuotaRevision = previous == null ? 1 : previous.QuotaRevision + 1,
+                Primary = observation.Primary ?? (reuse ? attributed.Primary : null),
+                Secondary = observation.Secondary ?? (reuse ? attributed.Secondary : null),
+                FetchedAtUtc = observation.FetchedAtUtc != default(DateTime) || !reuse
+                    ? observation.FetchedAtUtc : attributed.FetchedAtUtc,
+                IsStale = reuse && observation.FetchedAtUtc == default(DateTime),
+                LocalTokenUsage = previous == null ? observation.LocalTokenUsage :
+                    observation.LocalTokenUsage ?? previous.LocalTokenUsage,
+                EstimateAudit = previous == null ? observation.EstimateAudit :
+                    observation.EstimateAudit ?? previous.EstimateAudit
+            };
         }
 
         private static bool SameWindow(UsageWindowSnapshot left, UsageWindowSnapshot right)
@@ -163,15 +265,17 @@ namespace UsagePeek
                 heading = next;
             }
 
-            if (session == null || weekly == null) return null;
+            string plan = ReadPlanType(text);
+            if (plan == null && session == null && weekly == null) return null;
             return new UsageSnapshot
             {
                 ProviderId = ProviderId,
                 ProviderName = "Gemini 网页版",
-                PlanType = ReadPlanType(text),
+                PlanType = plan,
+                PlanObservedAtUtc = plan == null ? (DateTime?)null : observedAtUtc,
                 Primary = session,
                 Secondary = weekly,
-                FetchedAtUtc = observedAtUtc
+                FetchedAtUtc = session == null && weekly == null ? default(DateTime) : observedAtUtc
             };
         }
 
@@ -227,6 +331,7 @@ namespace UsagePeek
                 WindowDurationMinutes = shortWindow ? 300 : 10080,
                 UsedPercent = usedPercent,
                 RemainingPercentExact = 100m - used.Value,
+                ObservedAtUtc = observedAtUtc,
                 ResetsAtUtc = reset
             };
         }

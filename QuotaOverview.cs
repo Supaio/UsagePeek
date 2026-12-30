@@ -58,11 +58,14 @@ namespace UsagePeek
     internal sealed class QuotaOverviewEntry
     {
         internal QuotaOverviewEntry(QuotaOverviewSource source, string label,
-            UsageSnapshot snapshot, bool isStale = false, string planType = null)
+            UsageSnapshot snapshot, bool isStale = false, string planType = null,
+            bool awaitingWindows = false, string planEstimate = null)
         {
             Source = source;
             Label = label;
-            PlanType = planType ?? (snapshot == null ? null : snapshot.PlanType);
+            PlanType = source == QuotaOverviewSource.Codex && snapshot != null ? snapshot.PlanType : planType;
+            PlanEstimate = planEstimate;
+            AwaitingWindows = awaitingWindows;
             if (snapshot == null) return;
 
             DateTime? observedAt = QuotaOverview.NormalizeTimestamp(snapshot.FetchedAtUtc);
@@ -77,6 +80,8 @@ namespace UsagePeek
         public QuotaOverviewSource Source { get; private set; }
         public string Label { get; private set; }
         public string PlanType { get; private set; }
+        public string PlanEstimate { get; private set; }
+        public bool AwaitingWindows { get; private set; }
         public DateTime? ObservedAtUtc { get; private set; }
         public QuotaOverviewWindow FiveHours { get; private set; }
         public QuotaOverviewWindow Weekly { get; private set; }
@@ -89,7 +94,7 @@ namespace UsagePeek
                 ? QuotaOverviewStatus.Unavailable : Weekly.GetStatus(utcNow);
             if (fiveHours == QuotaOverviewStatus.Exhausted || weekly == QuotaOverviewStatus.Exhausted)
                 return QuotaOverviewStatus.Exhausted;
-            if (fiveHours == QuotaOverviewStatus.AwaitingSync || weekly == QuotaOverviewStatus.AwaitingSync)
+            if (AwaitingWindows || fiveHours == QuotaOverviewStatus.AwaitingSync || weekly == QuotaOverviewStatus.AwaitingSync)
                 return QuotaOverviewStatus.AwaitingSync;
             return fiveHours > weekly ? fiveHours : weekly;
         }
@@ -101,9 +106,11 @@ namespace UsagePeek
             UsageWindowSnapshot expected = fiveHours ? snapshot.Primary : snapshot.Secondary;
             UsageWindowSnapshot other = fiveHours ? snapshot.Secondary : snapshot.Primary;
             if (expected != null && expected.WindowDurationMinutes == duration)
-                return new QuotaOverviewWindow(expected, observedAtUtc, needsSync);
+                return new QuotaOverviewWindow(expected, expected.ObservedAtUtc ?? observedAtUtc,
+                    needsSync || expected.ObservedAtUtc < observedAtUtc);
             if (other != null && other.WindowDurationMinutes == duration)
-                return new QuotaOverviewWindow(other, observedAtUtc, needsSync);
+                return new QuotaOverviewWindow(other, other.ObservedAtUtc ?? observedAtUtc,
+                    needsSync || other.ObservedAtUtc < observedAtUtc);
             // The original Codex cache can omit the window duration.
             if (expected != null && expected.WindowDurationMinutes.GetValueOrDefault() <= 0)
                 return new QuotaOverviewWindow(expected, observedAtUtc, needsSync);
@@ -173,13 +180,11 @@ namespace UsagePeek
             return Task.Run(delegate
             {
                 UsageSnapshot cachedGemini = GeminiWebQuota.Default.Load();
-                if (cachedGemini != null)
-                    cachedGemini.IsStale = !GeminiWebQuota.Default.IsObservationConfirmed(cachedGemini.FetchedAtUtc);
-                if (geminiWeb == null || (cachedGemini != null && cachedGemini.FetchedAtUtc > geminiWeb.FetchedAtUtc))
-                    geminiWeb = cachedGemini;
+                if (cachedGemini != null && (cachedGemini.IsNewerQuotaThan(geminiWeb) ||
+                    !geminiWeb.IsNewerQuotaThan(cachedGemini)))
+                    geminiWeb = cachedGemini.WithQuotaStale(!GeminiWebQuota.Default.IsObservationConfirmed(cachedGemini.FetchedAtUtc));
                 SourceQuotaSnapshot cachedAntigravity = SourceQuotaStatusLine.Load(AdditionalUsageSource.Antigravity);
-                if (antigravity == null || (cachedAntigravity != null &&
-                    cachedAntigravity.ObservedAtUtc >= antigravity.ObservedAtUtc))
+                if (cachedAntigravity != null && cachedAntigravity.IsNewerThan(antigravity))
                     antigravity = cachedAntigravity;
                 // This reads Windows' connection state. It doesn't make a request to any provider.
                 bool online = SourceQuotaStatusLine.HasInternetConnection();
@@ -195,17 +200,23 @@ namespace UsagePeek
             SourceQuotaSnapshot antigravity, SourceQuotaSnapshot claudeCode,
             bool antigravityIsStale = false, bool geminiWebIsStale = false, bool online = true)
         {
-            string antigravityPlan = antigravity == null ? null : antigravity.PlanType;
+            string antigravityPlan = online ? SourceQuotaStatusLine.CurrentAntigravityPlan(antigravity) : null;
+            string estimate = online && !antigravityIsStale ? SourceQuotaStatusLine.InferredAntigravityPlan(antigravity) : null;
+            bool weeklyOnly = estimate != null && antigravity.ModelAccess == AntigravityModelAccess.Basic;
             var entries = new List<QuotaOverviewEntry>
             {
                 new QuotaOverviewEntry(QuotaOverviewSource.Codex, "Codex", codex, !online),
-                new QuotaOverviewEntry(QuotaOverviewSource.GeminiWeb, "Gemini 网页版", geminiWeb, geminiWebIsStale || !online),
+                new QuotaOverviewEntry(QuotaOverviewSource.GeminiWeb, "Gemini 网页版", geminiWeb, geminiWebIsStale || !online,
+                    online ? GeminiWebQuota.Default.CurrentPlan(geminiWeb) : null,
+                    geminiWeb != null && (geminiWeb.Primary == null || geminiWeb.Secondary == null)),
                 new QuotaOverviewEntry(QuotaOverviewSource.AntigravityGemini, "AGY · Gemini",
                     antigravity == null ? null : antigravity.GetAntigravityGroup(AntigravityQuotaGroup.Gemini),
-                    antigravityIsStale || !online, antigravityPlan),
+                    antigravityIsStale || !online, antigravityPlan,
+                    !weeklyOnly && antigravity != null && antigravity.IsAntigravityGroupPending(AntigravityQuotaGroup.Gemini), estimate),
                 new QuotaOverviewEntry(QuotaOverviewSource.AntigravityClaudeGpt, "AGY · Claude / GPT",
                     antigravity == null ? null : antigravity.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt),
-                    antigravityIsStale || !online, antigravityPlan)
+                    antigravityIsStale || !online, antigravityPlan,
+                    !weeklyOnly && antigravity != null && antigravity.IsAntigravityGroupPending(AntigravityQuotaGroup.ClaudeGpt), estimate)
             };
             UsageSnapshot claude = claudeCode == null ? null : claudeCode.GetClaudeCodeQuota();
             if (claude != null)

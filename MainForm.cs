@@ -23,6 +23,7 @@ namespace UsagePeek
         private const int OverviewPollIntervalMs = 20000;
         private const int ContentInset = 14;
         private const int ContentWidth = DashboardWidth - ContentInset * 2;
+        private const int AnnualButtonLeft = DashboardWidth - ContentInset - 156;
         private const int BentoGap = 10;
         private const int BodyTop = 94;
         private const int BodyHeight = 590;
@@ -39,6 +40,7 @@ namespace UsagePeek
         private readonly GlyphButtonControl modelUsageButton;
         private readonly GlyphButtonControl settingsButton;
         private readonly GlyphButtonControl historyButton;
+        private readonly GlyphButtonControl annualButton;
         private readonly GlyphButtonControl pinButton;
         private readonly GlyphButtonControl closeButton;
         private readonly Panel overviewPanel;
@@ -78,6 +80,7 @@ namespace UsagePeek
         private bool additionalHandlesWarmed;
         private bool planPillShown;
         private bool overviewSelected;
+        private bool annualReportOpen;
         private bool overviewLoading;
         private bool syncRefreshing;
         private int overviewReadGeneration;
@@ -87,6 +90,7 @@ namespace UsagePeek
         private bool suppressingDashboardPageChanged;
 #if USAGEPEEK_QA
         private bool overviewPreviewPinned;
+        private bool isolatedQuotaPreview;
 #endif
         private int suppressDeactivateUntilTick;
         private UsageSource currentSource;
@@ -183,9 +187,9 @@ namespace UsagePeek
         {
             UsageSnapshot cached = GeminiWebQuota.Default.Load();
             UsageSnapshot panel = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentGeminiWebQuota;
-            if (cached != null && (panel == null || cached.FetchedAtUtc >= panel.FetchedAtUtc))
+            if (cached != null && cached.IsNewerQuotaThan(panel))
                 return cached;
-            return panel;
+            return panel ?? cached;
         }
 
         [DllImport("user32.dll")]
@@ -239,6 +243,22 @@ namespace UsagePeek
                 if (handler != null) handler(this, EventArgs.Empty);
             };
             Controls.Add(historyButton);
+
+            annualButton = new GlyphButtonControl("年度回顾", false)
+            {
+                VisualStyle = GlyphButtonStyle.GlassPill,
+                Font = UiFonts.Create("Microsoft YaHei UI", 9.4f),
+                AccessibleDescription = "按年份查看本机各平台的用量和估值"
+            };
+            annualButton.Click += delegate
+            {
+                if (annualReportOpen) return;
+                annualReportOpen = true;
+                try { AnnualReportForm.OpenFor(this); }
+                finally { annualReportOpen = false; }
+            };
+            sourceToolTip.SetToolTip(annualButton, "查看今年或往年的用量报告");
+            Controls.Add(annualButton);
 
             sourceTitle = CreateLabel(this, "Codex", Rectangle.Empty, 11.8f, true);
             sourceTitle.AccessibleName = "当前用量来源 · Codex";
@@ -407,6 +427,7 @@ namespace UsagePeek
 
             trendPage.TabIndex = 10;
             historyButton.TabIndex = 6;
+            annualButton.TabIndex = 7;
 
             // --- Codex Footer Bar ---
             statusLabel = CreateLabel(codexPanel, "正在准备读取…", Rectangle.Empty, 9.2f, false);
@@ -585,6 +606,10 @@ namespace UsagePeek
             };
             Deactivate += delegate
             {
+                if (annualReportOpen) return;
+#if USAGEPEEK_QA
+                if (isolatedQuotaPreview) return;
+#endif
                 if (unchecked(Environment.TickCount - suppressDeactivateUntilTick) < 0) return;
                 if (Visible && !TopMost && !refreshButton.Focused && !overviewRefreshButton.Focused) Hide();
             };
@@ -722,7 +747,7 @@ namespace UsagePeek
         {
             if (overviewSelected && !forceRefresh) return Task.FromResult(0);
 #if USAGEPEEK_QA
-            overviewPreviewPinned = false;
+            overviewPreviewPinned = isolatedQuotaPreview;
 #endif
             overviewSelected = true;
 
@@ -759,7 +784,16 @@ namespace UsagePeek
         private async Task RefreshOverviewAsync(bool showLoadingIfEmpty)
         {
 #if USAGEPEEK_QA
-            if (overviewPreviewPinned) return;
+            if (overviewPreviewPinned)
+            {
+                if (isolatedQuotaPreview && overviewSelected && !IsDisposed && !Disposing)
+                {
+                    SourceQuotaSnapshot ag = additionalUsagePanel.CurrentAntigravityQuota;
+                    SetOverviewSnapshotForTesting(QuotaOverview.Build(null, additionalUsagePanel.CurrentGeminiWebQuota,
+                        ag, null, antigravityIsStale: ag == null || SourceQuotaStatusLine.IsAntigravityQuotaStale(ag.ObservedAtUtc)));
+                }
+                return;
+            }
 #endif
             if (IsDisposed || Disposing || !overviewSelected) return;
             int generation = ++overviewReadGeneration;
@@ -827,6 +861,13 @@ namespace UsagePeek
         private void UpdateOverviewFooterStatus()
         {
             if (overviewStatusLabel == null) return;
+#if USAGEPEEK_QA
+            if (isolatedQuotaPreview)
+            {
+                overviewStatusLabel.Text = syncRefreshing ? "正在核实会员等级…" : "只读预览 · 仅核实 Gemini 和 Antigravity";
+                return;
+            }
+#endif
             if (syncRefreshing)
             {
                 overviewStatusLabel.ForeColor = UiColors.Muted;
@@ -1283,6 +1324,13 @@ namespace UsagePeek
             }
         }
 
+        internal void MarkGoogleQuotaOffline()
+        {
+            if (additionalUsagePanel != null) additionalUsagePanel.MarkGoogleQuotaOffline();
+            UpdateHeaderPlanPill();
+            if (overviewSelected && Visible) Observe(RefreshOverviewAsync(false));
+        }
+
         public async Task RefreshAdditionalSourcesAsync()
         {
             if (additionalUsagePanel != null)
@@ -1355,6 +1403,7 @@ namespace UsagePeek
             if (planPill == null) return;
             bool show = false;
             string planText = null;
+            string planHint = null;
             Color planAccent = UiColors.Accent;
 
             if (overviewSelected)
@@ -1378,23 +1427,34 @@ namespace UsagePeek
             else if (currentSource == UsageSource.GeminiWeb)
             {
                 UsageSnapshot gw = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentGeminiWebQuota;
-                if (gw != null && !string.IsNullOrWhiteSpace(gw.PlanType))
+                show = true;
+                string currentPlan = GeminiWebQuota.Default.CurrentPlan(gw);
+                planText = currentPlan ?? "会员待验证";
+                planAccent = UiColors.Muted;
+                if (currentPlan != null)
                 {
-                    show = true;
-                    planText = gw.PlanType.Trim();
                     planAccent = gw.Primary == null && gw.Secondary == null
                         ? UiColors.Accent : UiDrawing.UsageColor(HighestUsage(gw));
                 }
+                else if (gw != null && !string.IsNullOrWhiteSpace(gw.PlanType))
+                    planHint = FormatCachedPlanHint(gw.PlanObservedAtUtc);
             }
             else if (currentSource == UsageSource.Antigravity)
             {
                 SourceQuotaSnapshot ag = additionalUsagePanel == null ? null : additionalUsagePanel.CurrentAntigravityQuota;
-                if (ag != null && !string.IsNullOrWhiteSpace(ag.PlanType))
-                {
-                    show = true;
-                    planText = ag.PlanType.Trim();
-                    planAccent = ResolveAntigravityPlanAccent(ag);
-                }
+                show = true;
+                string currentPlan = SourceQuotaStatusLine.CurrentAntigravityPlan(ag);
+                string estimate = SourceQuotaStatusLine.InferredAntigravityPlan(ag);
+                planText = currentPlan ?? estimate ?? "会员待验证";
+                planAccent = currentPlan != null ? ResolveAntigravityPlanAccent(ag) : UiColors.Muted;
+                if (estimate != null)
+                    planHint = estimate.Contains("/")
+                        ? "可用模型和额度窗口符合这两种套餐，打开桌面版后刷新可核实具体等级"
+                        : "根据可用模型、额度窗口和同一周内核实过的会员等级推断";
+                else if (ag != null && ag.FromBackgroundQuery)
+                    planHint = "后台查询仅返回额度，打开已登录的 Antigravity 桌面版后刷新可核实会员等级";
+                else if (currentPlan == null && ag != null && !string.IsNullOrWhiteSpace(ag.PlanType))
+                    planHint = FormatCachedPlanHint(ag.PlanObservedAtUtc);
             }
             else if (currentSource == UsageSource.ClaudeCode)
             {
@@ -1419,14 +1479,22 @@ namespace UsagePeek
             {
                 planPill.SetValue(planText, planAccent);
             }
+            sourceToolTip.SetToolTip(planPill, planHint ?? string.Empty);
             planPill.Visible = show;
             PositionHeaderTitleAndPlanPill();
+        }
+
+        private static string FormatCachedPlanHint(DateTime? observedAtUtc)
+        {
+            return observedAtUtc.HasValue
+                ? "上次核实 " + observedAtUtc.Value.ToLocalTime().ToString("MM/dd HH:mm") + " · 当前会员待验证"
+                : "仅有历史缓存，当前会员待验证";
         }
 
         private void PositionHeaderTitleAndPlanPill()
         {
             if (sourceTitle == null || planPill == null) return;
-            int maxRight = DashboardWidth - ContentInset - 72;
+            int maxRight = AnnualButtonLeft - 8;
             int startX = 108;
             int measuredTitleW = UiDrawing.MeasureCrispText(sourceTitle.Text ?? string.Empty, "Microsoft YaHei UI", 11.8f, FontStyle.Bold).Width + 4;
             bool showPill = planPillShown;
@@ -1506,6 +1574,13 @@ namespace UsagePeek
         }
 
 #if USAGEPEEK_QA
+        internal void UseIsolatedQuotaPreviewForTesting()
+        {
+            isolatedQuotaPreview = true;
+            overviewPreviewPinned = true;
+            additionalUsagePanel.UseIsolatedQuotaPreviewForTesting();
+        }
+
         internal void SetQuotaChartHistory(IList<QuotaHistorySample> samples, DateTime untilUtc)
         {
             activity.SetQuotaHistory(samples, untilUtc);
@@ -1744,6 +1819,7 @@ namespace UsagePeek
 
             // Row 1: Top bar
             SetBounds(historyButton, ContentInset, 12, 88, 30);
+            SetBounds(annualButton, AnnualButtonLeft, 12, 82, 30);
             PositionHeaderTitleAndPlanPill();
             SetBounds(pinButton, DashboardWidth - ContentInset - 66, 12, 30, 30);
             SetBounds(closeButton, DashboardWidth - ContentInset - 30, 12, 30, 30);

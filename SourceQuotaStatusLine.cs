@@ -20,6 +20,9 @@ namespace UsagePeek
         public decimal? RemainingPercent { get; set; }
         public decimal? RemainingAmount { get; set; }
         public DateTime? ResetsAtUtc { get; set; }
+        public DateTime? ObservedAtUtc { get; set; }
+        public bool Disabled { get; set; }
+        public bool HasReportedResetTime { get; set; }
 
         public TimeSpan? GetResetCountdown(DateTime nowUtc)
         {
@@ -38,7 +41,35 @@ namespace UsagePeek
         public List<SourceQuotaWindow> Windows { get; set; }
         public string PlanType { get; set; }
         public DateTime? PlanObservedAtUtc { get; set; }
+        public bool PlanFromUserTier { get; set; }
+        public string PlanRevisionId { get; set; }
+        public DateTime? PlanChangedAtUtc { get; set; }
+        public long QuotaRevision { get; set; }
+        public List<SourceQuotaWindow> RetiredWindows { get; set; }
         public ClaudeCodeSpendLimit ClaudeSpendLimit { get; set; }
+        internal int DesktopPort { get; set; }
+        internal int DesktopProcessId { get; set; }
+        internal bool FromBackgroundQuery { get; set; }
+        internal AntigravityModelAccess ModelAccess { get; set; }
+        internal SourceQuotaSnapshot LastAttributedQuota { get; set; }
+
+        internal DateTime LatestObservationUtc
+        {
+            get { return ObservedAtUtc > PlanObservedAtUtc.GetValueOrDefault()
+                ? ObservedAtUtc : PlanObservedAtUtc.GetValueOrDefault(); }
+        }
+
+        // Compare at the same precision as the JSON cache, including after a restart.
+        internal long LatestObservationMilliseconds
+        {
+            get { return LatestObservationUtc.Ticks / TimeSpan.TicksPerMillisecond; }
+        }
+
+        internal bool IsNewerThan(SourceQuotaSnapshot previous)
+        {
+            return previous == null || (QuotaRevision != previous.QuotaRevision
+                ? QuotaRevision > previous.QuotaRevision : LatestObservationMilliseconds > previous.LatestObservationMilliseconds);
+        }
 
         public SourceQuotaWindow FindWindow(string bucketId)
         {
@@ -59,27 +90,60 @@ namespace UsagePeek
             };
         }
 
-        public UsageSnapshot GetAntigravityGroup(AntigravityQuotaGroup group, bool isStale = false)
+        public UsageSnapshot GetAntigravityGroup(AntigravityQuotaGroup group, bool isStale = false,
+            bool observedWindowsOnly = false, bool includePending = false)
         {
             bool gemini = group == AntigravityQuotaGroup.Gemini;
             UsageWindowSnapshot session = ToUsageWindow(FindWindow(gemini
                 ? AntigravityQuotaBuckets.GeminiFiveHours : AntigravityQuotaBuckets.ClaudeGptFiveHours), 300);
             UsageWindowSnapshot weekly = ToUsageWindow(FindWindow(gemini
                 ? AntigravityQuotaBuckets.GeminiWeekly : AntigravityQuotaBuckets.ClaudeGptWeekly), 10080);
-            return session == null && weekly == null ? null : new UsageSnapshot
+            if (observedWindowsOnly && session != null && session.ObservedAtUtc != ObservedAtUtc) session = null;
+            if (observedWindowsOnly && weekly != null && weekly.ObservedAtUtc != ObservedAtUtc) weekly = null;
+            DateTime observed = ObservedAtUtc;
+            if (!observedWindowsOnly && (session != null || weekly != null))
+            {
+                DateTime? sessionAt = session == null ? null : session.ObservedAtUtc;
+                DateTime? weeklyAt = weekly == null ? null : weekly.ObservedAtUtc;
+                observed = sessionAt.GetValueOrDefault() > weeklyAt.GetValueOrDefault()
+                    ? sessionAt.Value : (weeklyAt ?? sessionAt ?? ObservedAtUtc);
+                isStale |= observed < ObservedAtUtc;
+                if (includePending && sessionAt.HasValue && weeklyAt.HasValue && sessionAt.Value != weeklyAt.Value)
+                {
+                    isStale = true;
+                    observed = sessionAt.Value < weeklyAt.Value ? sessionAt.Value : weeklyAt.Value;
+                }
+            }
+            bool pending = session == null && weekly == null;
+            if (pending && !(includePending && PlanType != null && IsAntigravityGroupPending(group))) return null;
+            return new UsageSnapshot
             {
                 ProviderId = "antigravity",
                 ProviderName = gemini ? "Antigravity · Gemini" : "Antigravity · Claude / GPT",
                 Primary = session,
                 Secondary = weekly,
-                FetchedAtUtc = ObservedAtUtc,
-                IsStale = isStale
+                FetchedAtUtc = observed,
+                PlanRevisionId = PlanRevisionId,
+                QuotaRevision = QuotaRevision,
+                IsStale = isStale || pending
             };
+        }
+
+        internal bool IsAntigravityGroupPending(AntigravityQuotaGroup group)
+        {
+            bool gemini = group == AntigravityQuotaGroup.Gemini;
+            return IsWindowPending(FindWindow(gemini ? AntigravityQuotaBuckets.GeminiFiveHours : AntigravityQuotaBuckets.ClaudeGptFiveHours)) ||
+                IsWindowPending(FindWindow(gemini ? AntigravityQuotaBuckets.GeminiWeekly : AntigravityQuotaBuckets.ClaudeGptWeekly));
+        }
+
+        private static bool IsWindowPending(SourceQuotaWindow window)
+        {
+            return window == null || (!window.Disabled && !window.RemainingPercent.HasValue);
         }
 
         private static UsageWindowSnapshot ToUsageWindow(SourceQuotaWindow window, int minutes)
         {
-            if (window == null || !window.RemainingPercent.HasValue ||
+            if (window == null || window.Disabled || !window.RemainingPercent.HasValue ||
                 window.RemainingPercent < 0m || window.RemainingPercent > 100m) return null;
             decimal remaining = window.RemainingPercent.Value;
             int used = (int)Math.Round(100m - remaining, MidpointRounding.AwayFromZero);
@@ -89,6 +153,7 @@ namespace UsagePeek
                 UsedPercent = used,
                 RemainingPercentExact = remaining,
                 ResetsAtUtc = window.ResetsAtUtc,
+                ObservedAtUtc = window.ObservedAtUtc,
                 WindowDurationMinutes = minutes,
                 Label = minutes == 300 ? "5 小时窗口" : "7 天窗口"
             };
@@ -109,6 +174,12 @@ namespace UsagePeek
     {
         public decimal RemainingCredits { get; set; }
         public DateTime ObservedAtUtc { get; set; }
+        internal string PlanRevisionId { get; set; }
+
+        internal bool MatchesPlan(SourceQuotaSnapshot quota)
+        {
+            return quota != null && PlanRevisionId != null && PlanRevisionId == quota.PlanRevisionId;
+        }
     }
 
     internal static class AntigravityQuotaBuckets
@@ -191,7 +262,9 @@ namespace UsagePeek
         private static CancellationTokenSource activeAntigravityRead;
         private static int antigravityQuotaGeneration;
         private static SourceQuotaSnapshot lastAntigravityResult;
+        private static SourceQuotaSnapshot currentAntigravity;
         private static long liveAntigravityObservationMilliseconds;
+        private static long liveAntigravityPlanMilliseconds;
         private static readonly Lazy<QuotaHistory> GeminiHistory = new Lazy<QuotaHistory>(
             () => new QuotaHistory(AntigravityHistoryDirectory(AntigravityQuotaGroup.Gemini)));
         private static readonly Lazy<QuotaHistory> ClaudeGptHistory = new Lazy<QuotaHistory>(
@@ -305,13 +378,18 @@ namespace UsagePeek
         {
             var json = new JavaScriptSerializer { MaxJsonLength = AntigravityDesktopStatus.MaximumReplyLength, RecursionLimit = 48 };
             var user = AdditionalUsageReader.ReadObject(AdditionalUsageReader.ParseObject(json, status), "userStatus");
-            var planInfo = AdditionalUsageReader.ReadObject(AdditionalUsageReader.ReadObject(user, "planStatus"), "planInfo");
-            string plan = FormatAntigravityPlan(AdditionalUsageReader.ReadText(planInfo, "planName"));
+            // planStatus.planInfo can say Pro (TEAMS_TIER_PRO) even on a free account.
+            // Only the current user tier identifies membership. Missing windows do not.
+            var tier = AdditionalUsageReader.ReadObject(user, "userTier");
+            string id = AdditionalUsageReader.ReadText(tier, "id");
+            string plan = string.Equals(id, "free-tier", StringComparison.OrdinalIgnoreCase)
+                ? "Free" : FormatAntigravityPlan(AdditionalUsageReader.ReadText(tier, "name"));
             var snapshot = new SourceQuotaSnapshot
             {
                 ObservedAtUtc = observedAt,
                 Windows = new List<SourceQuotaWindow>(),
                 PlanType = plan,
+                PlanFromUserTier = plan != null,
                 PlanObservedAtUtc = plan == null ? (DateTime?)null : observedAt
             };
             var summary = AdditionalUsageReader.ReadObject(AdditionalUsageReader.ParseObject(json, quotas), "response");
@@ -329,6 +407,7 @@ namespace UsagePeek
             var command = AdditionalUsageReader.ReadObject(reply, "command");
             var snapshot = new SourceQuotaSnapshot
             {
+                FromBackgroundQuery = true,
                 ObservedAtUtc = observedAt,
                 Windows = new List<SourceQuotaWindow>()
             };
@@ -365,8 +444,15 @@ namespace UsagePeek
         {
             object disabled;
             if (snapshot.Windows.Count >= MaximumQuotaWindows || !IsBucketId(key) || quota == null ||
-                (quota.TryGetValue("disabled", out disabled) && true.Equals(disabled)) ||
                 snapshot.FindWindow(key) != null) return;
+            if (quota.TryGetValue("disabled", out disabled) && true.Equals(disabled))
+            {
+                if (!cli) snapshot.Windows.Add(new SourceQuotaWindow
+                {
+                    Name = key, Disabled = true, ObservedAtUtc = snapshot.ObservedAtUtc
+                });
+                return;
+            }
             decimal? fraction = AdditionalUsageReader.ReadNumber(quota, cli ? "remaining_fraction" : "remainingFraction");
             decimal? amount = cli ? null : AdditionalUsageReader.ReadNumber(quota, "remainingAmount");
             bool hasFraction = fraction >= 0 && fraction <= 1;
@@ -387,8 +473,10 @@ namespace UsagePeek
             {
                 Name = key,
                 RemainingPercent = hasFraction ? fraction * 100 : null,
-                RemainingAmount = hasFraction ? null : amount,
-                ResetsAtUtc = reset
+                RemainingAmount = amount,
+                ResetsAtUtc = reset,
+                ObservedAtUtc = observedAt,
+                HasReportedResetTime = timestamp != default(DateTime) && reset == timestamp
             });
         }
 
@@ -418,9 +506,32 @@ namespace UsagePeek
 
         public static SourceQuotaSnapshot Load(AdditionalUsageSource source)
         {
+            return source == AdditionalUsageSource.Antigravity
+                ? Volatile.Read(ref currentAntigravity) ?? ReadAntigravityCache(CachePath(source))
+                : ReadCache(source, CachePath(source));
+        }
+
+        // The CLI reports balances without identifying the membership. Keep the last
+        // desktop evidence intact across restarts, without inheriting its plan or windows.
+        internal static SourceQuotaSnapshot ReadAntigravityCache(string path)
+        {
+            var desktop = ReadCache(AdditionalUsageSource.Antigravity, path);
+            string backgroundPath = Path.ChangeExtension(path, "background.json");
+            if (!File.Exists(backgroundPath)) return desktop;
+            var background = ReadCache(AdditionalUsageSource.Antigravity, backgroundPath);
+            if (background == null || background.Windows.Count == 0 || background.PlanType != null ||
+                background.PlanObservedAtUtc.HasValue || background.PlanRevisionId != null ||
+                !background.IsNewerThan(desktop) || (desktop != null &&
+                    background.LatestObservationMilliseconds <= desktop.LatestObservationMilliseconds)) return desktop;
+            background.FromBackgroundQuery = true;
+            background.LastAttributedQuota = desktop;
+            return background;
+        }
+
+        private static SourceQuotaSnapshot ReadCache(AdditionalUsageSource source, string path)
+        {
             try
             {
-                string path = CachePath(source);
                 using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                 {
@@ -442,13 +553,14 @@ namespace UsagePeek
 
         public static Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation)
         {
-            return RefreshAntigravityAsync(cancellation,
-                token => ReadAntigravityQuota(CheckAntigravityConnection,
-                    () => AntigravityDesktopStatus.Read(token),
-                    AntigravityDesktopStatus.IsRunning,
-                    () => AntigravityCliQuota.Read(token)),
+            return RefreshAntigravityAsync(cancellation, ReadAntigravityQuota,
                 () => Load(AdditionalUsageSource.Antigravity),
-                snapshot => Save(AdditionalUsageSource.Antigravity, snapshot));
+                snapshot =>
+                {
+                    StoreAntigravitySnapshot(CachePath(AdditionalUsageSource.Antigravity), snapshot,
+                        GeminiHistory.Value, ClaudeGptHistory.Value);
+                    Volatile.Write(ref currentAntigravity, snapshot);
+                });
         }
 
         internal static bool IsAntigravityQuotaStale(DateTime observedAtUtc)
@@ -456,6 +568,49 @@ namespace UsagePeek
             // The JSON cache stores timestamps at millisecond precision.
             long milliseconds = observedAtUtc.Ticks / TimeSpan.TicksPerMillisecond;
             return milliseconds == 0 || milliseconds != Interlocked.Read(ref liveAntigravityObservationMilliseconds);
+        }
+
+        internal static bool IsAntigravityPlanConfirmed(DateTime? observedAtUtc)
+        {
+            long milliseconds = observedAtUtc.GetValueOrDefault().Ticks / TimeSpan.TicksPerMillisecond;
+            return milliseconds != 0 && milliseconds == Interlocked.Read(ref liveAntigravityPlanMilliseconds);
+        }
+
+        internal static string CurrentAntigravityPlan(SourceQuotaSnapshot snapshot)
+        {
+            return snapshot == null ? null : UsageRefreshPolicy.CurrentPlan(snapshot.PlanType, snapshot.PlanObservedAtUtc,
+                IsAntigravityPlanConfirmed(snapshot.PlanObservedAtUtc), DateTime.UtcNow);
+        }
+
+        // Display only. A percentage is a balance, not the size of the account's allowance.
+        // Do not give inferred labels a plan revision, credits, or a confirmed observation.
+        internal static string InferredAntigravityPlan(SourceQuotaSnapshot snapshot)
+        {
+            if (snapshot == null || !snapshot.FromBackgroundQuery || snapshot.PlanType != null ||
+                snapshot.ModelAccess == AntigravityModelAccess.Unknown || IsAntigravityQuotaStale(snapshot.ObservedAtUtc))
+                return null;
+            DateTime now = DateTime.UtcNow;
+            TimeSpan age = now - snapshot.ObservedAtUtc;
+            if (age < TimeSpan.Zero || age > UsageRefreshPolicy.Interval + TimeSpan.FromMinutes(1)) return null;
+            SourceQuotaWindow weekly = snapshot.FindWindow(AntigravityQuotaBuckets.GeminiWeekly);
+            if (weekly == null || snapshot.Windows.Exists(window => window == null || window.Disabled ||
+                !window.RemainingPercent.HasValue || window.ResetsAtUtc <= now)) return null;
+
+            bool basic = snapshot.ModelAccess == AntigravityModelAccess.Basic;
+            if (basic ? snapshot.Windows.Count != 1 : snapshot.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours) == null)
+                return null;
+
+            // Free and Plus share a weekly profile. Paid Pro and Ultra share the 5h profile.
+            // Narrow the pair only when the desktop verified a compatible tier in this same week.
+            SourceQuotaSnapshot last = snapshot.LastAttributedQuota;
+            SourceQuotaWindow prior = last == null ? null : last.FindWindow(AntigravityQuotaBuckets.GeminiWeekly);
+            if (prior != null && last.PlanFromUserTier && last.PlanObservedAtUtc.HasValue &&
+                last.PlanObservedAtUtc <= snapshot.ObservedAtUtc && last.PlanObservedAtUtc >= snapshot.ObservedAtUtc.AddDays(-7) &&
+                weekly.ResetsAtUtc.HasValue && prior.ResetsAtUtc.HasValue &&
+                (weekly.ResetsAtUtc.Value - prior.ResetsAtUtc.Value).Duration() < TimeSpan.FromMinutes(1) &&
+                (basic ? last.PlanType == "Free" || last.PlanType == "Plus" : last.PlanType == "Pro" || last.PlanType == "Ultra"))
+                return last.PlanType + " · 推断";
+            return basic ? "Free / Plus" : "Pro / Ultra";
         }
 
         internal static async Task<SourceQuotaSnapshot> RefreshAntigravityAsync(CancellationToken cancellation,
@@ -471,6 +626,7 @@ namespace UsagePeek
                 if (generation != antigravityQuotaGeneration) return lastAntigravityResult;
                 SourceQuotaSnapshot result = null;
                 long liveObservationMilliseconds = 0;
+                long livePlanMilliseconds = 0;
                 try
                 {
                     result = await Task.Run(delegate
@@ -478,10 +634,15 @@ namespace UsagePeek
                         SourceQuotaSnapshot snapshot = ReadWhileConnected(cancellation, readQuota);
                         cancellation.ThrowIfCancellationRequested();
                         if (snapshot == null) return null;
-                        saveQuota(snapshot);
-                        SourceQuotaSnapshot resolved = loadQuota() ?? snapshot;
-                        // A plan-only reply must not confirm an older merged quota.
-                        liveObservationMilliseconds = snapshot.ObservedAtUtc.Ticks / TimeSpan.TicksPerMillisecond;
+                        SourceQuotaSnapshot previous = loadQuota();
+                        SourceQuotaSnapshot resolved = MergeAntigravitySnapshot(previous, snapshot);
+                        if (resolved == null) return null;
+                        saveQuota(resolved);
+                        if (resolved.ObservedAtUtc == snapshot.ObservedAtUtc)
+                            liveObservationMilliseconds = resolved.ObservedAtUtc.Ticks / TimeSpan.TicksPerMillisecond;
+                        if (resolved.PlanObservedAtUtc == snapshot.PlanObservedAtUtc)
+                            livePlanMilliseconds = resolved.PlanObservedAtUtc.GetValueOrDefault().Ticks /
+                                TimeSpan.TicksPerMillisecond;
                         return resolved;
                     }, cancellation).ConfigureAwait(false);
                 }
@@ -489,6 +650,7 @@ namespace UsagePeek
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
                 Interlocked.Exchange(ref liveAntigravityObservationMilliseconds, liveObservationMilliseconds);
+                Interlocked.Exchange(ref liveAntigravityPlanMilliseconds, livePlanMilliseconds);
                 lastAntigravityResult = result;
                 Interlocked.Increment(ref antigravityQuotaGeneration);
                 return result;
@@ -517,14 +679,20 @@ namespace UsagePeek
             }
         }
 
+        internal static SourceQuotaSnapshot ReadAntigravityQuota(CancellationToken token)
+        {
+            return ReadAntigravityQuota(CheckAntigravityConnection, () => AntigravityDesktopStatus.Read(token),
+                AntigravityDesktopStatus.IsRunning, () => AntigravityCliQuota.Read(token));
+        }
+
         internal static SourceQuotaSnapshot ReadAntigravityQuota(Func<bool> isOnline,
-            Func<SourceQuotaSnapshot> readDesktop, Func<bool> isDesktopRunning, Func<SourceQuotaSnapshot> readCli)
+            Func<SourceQuotaSnapshot> readDesktop, Func<bool> desktopRunning, Func<SourceQuotaSnapshot> readBackground)
         {
             if (!isOnline()) return null;
             SourceQuotaSnapshot desktop = readDesktop();
-            if (desktop != null && desktop.ObservedAtUtc != default(DateTime)) return desktop;
-            // A running desktop can take a moment to expose quotas. Keep that refresh on the desktop path.
-            return !isOnline() || isDesktopRunning() ? desktop : readCli() ?? desktop;
+            // Never combine two different sessions during startup, sign-out or a partial desktop reply.
+            if (desktop != null || desktopRunning() || !isOnline()) return desktop;
+            return readBackground();
         }
 
         private static bool CheckAntigravityConnection()
@@ -538,6 +706,7 @@ namespace UsagePeek
         {
             RefreshSchedule.Pause();
             Interlocked.Exchange(ref liveAntigravityObservationMilliseconds, 0);
+            Interlocked.Exchange(ref liveAntigravityPlanMilliseconds, 0);
             CancellationTokenSource request = Volatile.Read(ref activeAntigravityRead);
             if (request == null) return;
             try { request.Cancel(); }
@@ -570,29 +739,38 @@ namespace UsagePeek
         private static bool CreditsAreCurrent(AntigravityCreditsSnapshot cached)
         {
             // Use the shared deadline, not the response time. A slow read must not skip the next cycle.
-            return cached != null && RefreshSchedule.IsCurrentCycle(Interlocked.Read(ref creditsDeadline));
+            return cached != null && cached.MatchesPlan(Volatile.Read(ref currentAntigravity)) &&
+                RefreshSchedule.IsCurrentCycle(Interlocked.Read(ref creditsDeadline));
         }
 
         public static async Task<AntigravityCreditsSnapshot> RefreshAntigravityCreditsAsync(CancellationToken cancellation)
         {
             AntigravityCreditsSnapshot cached = antigravityCredits;
-            if (CreditsAreCurrent(cached)) return cached;
             await AntigravityRefresh.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
                 cancellation.ThrowIfCancellationRequested();
+                SourceQuotaSnapshot quota = Volatile.Read(ref currentAntigravity);
+                if (quota == null || !IsAntigravityPlanConfirmed(quota.PlanObservedAtUtc) ||
+                    quota.DesktopPort == 0 || (quota.RetiredWindows != null && quota.Windows.Count == 0))
+                    return null;
                 cached = antigravityCredits;
                 if (CreditsAreCurrent(cached)) return cached;
+                if (cached != null && !cached.MatchesPlan(quota)) cached = null;
                 long deadline = RefreshSchedule.DeadlineMilliseconds;
                 AntigravityCreditsSnapshot snapshot = await Task.Run(
-                    () => HasInternetConnection() ? AntigravityDesktopStatus.ReadCredits(cancellation) : null, cancellation)
+                    () => HasInternetConnection() ? AntigravityDesktopStatus.ReadCredits(
+                        quota.DesktopPort, quota.DesktopProcessId, cancellation) : null, cancellation)
                     .ConfigureAwait(false);
-                if (snapshot != null)
+                if (snapshot != null && !cancellation.IsCancellationRequested &&
+                    IsAntigravityPlanConfirmed(quota.PlanObservedAtUtc))
                 {
+                    snapshot.PlanRevisionId = quota.PlanRevisionId;
                     antigravityCredits = snapshot;
                     Interlocked.Exchange(ref creditsDeadline, deadline);
+                    return snapshot;
                 }
-                return snapshot ?? cached;
+                return cached;
             }
             catch (Win32Exception) { return cached; }
             catch (IOException) { return cached; }
@@ -666,13 +844,8 @@ namespace UsagePeek
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
-                    SourceQuotaSnapshot previous = Load(source);
-                    if (source == AdditionalUsageSource.Antigravity)
-                    {
-                        snapshot = MergeAntigravitySnapshot(previous, snapshot);
-                        if (snapshot == null) return;
-                    }
-                    else if (!ShouldStoreClaudeCodeQuota(previous, snapshot)) return;
+                    SourceQuotaSnapshot previous = ReadCache(source, path);
+                    if (!ShouldStoreClaudeCodeQuota(previous, snapshot)) return;
                     File.WriteAllText(temporary, CreateSerializer().Serialize(snapshot), new UTF8Encoding(false));
                     try
                     {
@@ -683,17 +856,8 @@ namespace UsagePeek
                     catch (UnauthorizedAccessException) { File.Copy(temporary, path, true); }
                     catch (PlatformNotSupportedException) { File.Copy(temporary, path, true); }
 
-                    if (source == AdditionalUsageSource.Antigravity && snapshot.Windows.Count > 0 &&
-                        (previous == null || previous.ObservedAtUtc < snapshot.ObservedAtUtc))
-                    {
-                        RecordAntigravityHistory(GeminiHistory.Value, AntigravityQuotaGroup.Gemini, snapshot, previous);
-                        RecordAntigravityHistory(ClaudeGptHistory.Value, AntigravityQuotaGroup.ClaudeGpt, snapshot, previous);
-                    }
-                    else if (source == AdditionalUsageSource.ClaudeCode)
-                    {
-                        RecordQuotaHistory(ClaudeCodeHistory.Value, snapshot.GetClaudeCodeQuota(),
-                            previous == null ? null : previous.GetClaudeCodeQuota());
-                    }
+                    RecordQuotaHistory(ClaudeCodeHistory.Value, snapshot.GetClaudeCodeQuota(),
+                        previous == null ? null : previous.GetClaudeCodeQuota());
                 }
                 finally
                 {
@@ -714,34 +878,150 @@ namespace UsagePeek
 
         internal static SourceQuotaSnapshot MergeAntigravitySnapshot(SourceQuotaSnapshot previous, SourceQuotaSnapshot current)
         {
-            if (previous == null) return current;
-            bool quotaChanged = current.Windows.Count > 0 && current.ObservedAtUtc > previous.ObservedAtUtc;
-            bool planChanged = current.PlanObservedAtUtc.HasValue &&
-                (!previous.PlanObservedAtUtc.HasValue || current.PlanObservedAtUtc.Value > previous.PlanObservedAtUtc.Value);
-            if (!quotaChanged && !planChanged) return null;
-
-            return new SourceQuotaSnapshot
+            if (current == null || (previous != null &&
+                current.LatestObservationMilliseconds <= previous.LatestObservationMilliseconds)) return null;
+            bool hasPlan = current.PlanObservedAtUtc.HasValue && !string.IsNullOrWhiteSpace(current.PlanType);
+            SourceQuotaSnapshot attributed = previous == null ? null :
+                previous.LastAttributedQuota ?? (previous.FromBackgroundQuery ? null : previous);
+            // A legacy feature label is not proof of a subscription switch. Start with only
+            // this response's windows, without retiring the same live week for seven days.
+            if (hasPlan && current.PlanFromUserTier && attributed != null &&
+                attributed.PlanType != null && !attributed.PlanFromUserTier) attributed = null;
+            if (current.FromBackgroundQuery || (!hasPlan && attributed != null && attributed.PlanType != null))
             {
-                Windows = quotaChanged ? current.Windows : previous.Windows,
-                ObservedAtUtc = quotaChanged ? current.ObservedAtUtc : previous.ObservedAtUtc,
-                PlanType = planChanged ? current.PlanType : previous.PlanType,
-                PlanObservedAtUtc = planChanged ? current.PlanObservedAtUtc : previous.PlanObservedAtUtc
+                // Show only fresh, independently reported windows. Never attach them to the cached tier.
+                if ((!current.FromBackgroundQuery && attributed.Windows.Count == 0) ||
+                    current.ObservedAtUtc == default(DateTime)) return null;
+                var windows = current.Windows.FindAll(window => window != null && AntigravityQuotaBuckets.IsTracked(window.Name) &&
+                    (window.Disabled || (window.RemainingPercent.HasValue &&
+                        (!window.ResetsAtUtc.HasValue || window.ResetsAtUtc > current.ObservedAtUtc))) &&
+                    (attributed == null || CanUseAntigravityWindow(attributed, window)));
+                if (windows.Count == 0) return null;
+                return new SourceQuotaSnapshot
+                {
+                    ObservedAtUtc = current.ObservedAtUtc, Windows = windows,
+                    FromBackgroundQuery = current.FromBackgroundQuery,
+                    ModelAccess = windows.Count == current.Windows.Count ? current.ModelAccess : AntigravityModelAccess.Unknown,
+                    QuotaRevision = previous == null ? 1 : previous.QuotaRevision + 1, LastAttributedQuota = attributed
+                };
+            }
+            bool planChanged = hasPlan && attributed != null &&
+                !string.Equals(attributed.PlanType, current.PlanType, StringComparison.Ordinal);
+            bool reuseWindows = attributed != null && !planChanged && (!hasPlan || attributed.PlanRevisionId != null);
+            var merged = new SourceQuotaSnapshot
+            {
+                Windows = !reuseWindows ? new List<SourceQuotaWindow>() :
+                    attributed.Windows.FindAll(window => window != null &&
+                        (current.Windows.Count == 0 || AntigravityQuotaBuckets.IsTracked(window.Name))),
+                ObservedAtUtc = reuseWindows ? attributed.ObservedAtUtc : default(DateTime),
+                PlanType = current.PlanType,
+                PlanObservedAtUtc = current.PlanObservedAtUtc,
+                PlanFromUserTier = current.PlanFromUserTier,
+                PlanRevisionId = !hasPlan ? null : attributed == null || planChanged || attributed.PlanRevisionId == null
+                    ? Guid.NewGuid().ToString("N") : attributed.PlanRevisionId,
+                PlanChangedAtUtc = planChanged ? current.PlanObservedAtUtc : attributed == null ? null : attributed.PlanChangedAtUtc,
+                QuotaRevision = previous == null ? 1 : previous.QuotaRevision + 1,
+                RetiredWindows = attributed == null ? null : attributed.RetiredWindows,
+                DesktopPort = current.DesktopPort,
+                DesktopProcessId = current.DesktopProcessId
             };
+            if (planChanged)
+            {
+                var retired = attributed.RetiredWindows == null ? new List<SourceQuotaWindow>() :
+                    new List<SourceQuotaWindow>(attributed.RetiredWindows);
+                foreach (SourceQuotaWindow window in attributed.Windows)
+                {
+                    if (window == null || !AntigravityQuotaBuckets.IsTracked(window.Name)) continue;
+                    retired.RemoveAll(old => old.Name == window.Name && old.Disabled == window.Disabled &&
+                        old.ResetsAtUtc == window.ResetsAtUtc);
+                    retired.Add(window);
+                }
+                retired.RemoveAll(old => old.ResetsAtUtc.HasValue && old.ResetsAtUtc <= current.LatestObservationUtc);
+                if (retired.Count > MaximumQuotaWindows)
+                    retired.RemoveRange(0, retired.Count - MaximumQuotaWindows);
+                merged.RetiredWindows = retired;
+                // The desktop returns the plan and quotas separately. Reconfirm the tier on a later refresh.
+                return merged;
+            }
+
+            foreach (SourceQuotaWindow window in current.Windows)
+            {
+                if (!CanUseAntigravityWindow(merged, window)) continue;
+                merged.Windows.RemoveAll(old => old != null && old.Name == window.Name);
+                merged.Windows.Add(window);
+                merged.ObservedAtUtc = current.ObservedAtUtc;
+            }
+            return merged;
         }
 
-        private static void RecordAntigravityHistory(QuotaHistory history, AntigravityQuotaGroup group,
-            SourceQuotaSnapshot current, SourceQuotaSnapshot previous)
+        private static bool CanUseAntigravityWindow(SourceQuotaSnapshot snapshot, SourceQuotaWindow window)
         {
-            RecordQuotaHistory(history, current.GetAntigravityGroup(group),
-                previous == null ? null : previous.GetAntigravityGroup(group));
+            if (snapshot.RetiredWindows == null || window.Disabled) return true;
+            if (!AntigravityQuotaBuckets.IsTracked(window.Name) ||
+                !window.HasReportedResetTime || !window.ResetsAtUtc.HasValue ||
+                window.ResetsAtUtc <= window.ObservedAtUtc) return false;
+            DateTime reset = window.ResetsAtUtc.Value;
+            // A balance can still change inside an older tier's reset window, even after another tier was active.
+            if (snapshot.RetiredWindows.Exists(old => old.Name == window.Name && old.ResetsAtUtc.HasValue &&
+                (reset - old.ResetsAtUtc.Value).Duration() < TimeSpan.FromMinutes(1))) return false;
+            // The reported deadline must put the start of this window after the tier was confirmed.
+            int windowHours = window.Name.EndsWith("-5h", StringComparison.Ordinal) ? 5 : 7 * 24;
+            return snapshot.PlanChangedAtUtc.HasValue &&
+                reset - snapshot.PlanChangedAtUtc.Value >= TimeSpan.FromHours(windowHours);
         }
 
-        private static void RecordQuotaHistory(QuotaHistory history, UsageSnapshot sample, UsageSnapshot prior)
+        internal static bool StoreAntigravitySnapshot(string path, SourceQuotaSnapshot snapshot,
+            QuotaHistory geminiHistory, QuotaHistory claudeHistory)
         {
-            if (sample == null || (prior != null &&
+            if (snapshot.LastAttributedQuota != null && !snapshot.FromBackgroundQuery) return false;
+            SourceQuotaSnapshot previous = ReadAntigravityCache(path);
+            if (!snapshot.IsNewerThan(previous)) return false;
+            if (snapshot.FromBackgroundQuery)
+                path = Path.ChangeExtension(path, "background.json");
+            else if (previous != null && previous.FromBackgroundQuery)
+                previous = previous.LastAttributedQuota;
+            bool changedPlan = !snapshot.FromBackgroundQuery && previous != null && previous.PlanRevisionId != snapshot.PlanRevisionId;
+            if (changedPlan && previous.Windows.Count > 0 &&
+                !UsageCache.PreserveQuota(path, previous.LatestObservationUtc, previous)) return false;
+
+            string temporary = path + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(temporary, CreateSerializer().Serialize(snapshot), new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (PlatformNotSupportedException) { return false; }
+            finally
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            if (previous == null || snapshot.ObservedAtUtc > previous.ObservedAtUtc)
+            {
+                bool preserve = snapshot.FromBackgroundQuery || changedPlan || (previous != null && snapshot.RetiredWindows != null &&
+                    snapshot.Windows.Exists(window => previous.FindWindow(window.Name) == null));
+                RecordQuotaHistory(geminiHistory,
+                    snapshot.GetAntigravityGroup(AntigravityQuotaGroup.Gemini, observedWindowsOnly: true),
+                    previous == null ? null : previous.GetAntigravityGroup(AntigravityQuotaGroup.Gemini), preserve);
+                RecordQuotaHistory(claudeHistory,
+                    snapshot.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt, observedWindowsOnly: true),
+                    previous == null ? null : previous.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt), preserve);
+            }
+            return true;
+        }
+
+        private static void RecordQuotaHistory(QuotaHistory history, UsageSnapshot sample, UsageSnapshot prior,
+            bool preserveExistingDays = false)
+        {
+            if (sample == null || (prior != null && sample.PlanRevisionId == prior.PlanRevisionId &&
                 sample.FetchedAtUtc.Ticks / TimeSpan.TicksPerMinute == prior.FetchedAtUtc.Ticks / TimeSpan.TicksPerMinute &&
                 SameQuotaWindow(sample.Primary, prior.Primary) && SameQuotaWindow(sample.Secondary, prior.Secondary))) return;
-            history.Record(sample);
+            history.Record(sample, preserveExistingDays);
         }
 
         private static bool SameQuotaWindow(UsageWindowSnapshot left, UsageWindowSnapshot right)

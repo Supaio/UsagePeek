@@ -44,6 +44,7 @@ $usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
     "/reference:$(Join-Path $usagePeekUiaDirectory 'UIAutomationTypes.dll')" `
     "/out:$output" `
     (Join-Path $root 'AdditionalUsageReader.cs') `
+    (Join-Path $root 'AnnualUsage.cs') `
     (Join-Path $root 'AntigravityUsageDatabase.cs') `
     (Join-Path $root 'AntigravityTpsMonitor.cs') `
     (Join-Path $root 'ClaudeCodeTpsMonitor.cs') `

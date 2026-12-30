@@ -54,6 +54,9 @@ $usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
     (Join-Path $root 'UsageActivityControl.cs') `
     (Join-Path $root 'ModelUsageForm.cs') `
     (Join-Path $root 'UsageHistoryForm.cs') `
+    (Join-Path $root 'AnnualUsage.cs') `
+    (Join-Path $root 'AnnualReportPoster.cs') `
+    (Join-Path $root 'AnnualReportForm.cs') `
     (Join-Path $root 'UsageBreakdownForm.cs') `
     (Join-Path $root 'AdditionalUsagePanel.cs') `
     (Join-Path $root 'UsageSourceButton.cs') `
@@ -74,6 +77,7 @@ $usagePeekUiaDirectory = Join-Path (Split-Path -Parent $compiler) 'WPF'
     (Join-Path $root 'AboutForm.cs') `
     (Join-Path $root 'SettingsForm.cs') `
     (Join-Path $root 'PetSizeDialog.cs') `
+    (Join-Path $root 'PetHolidays.cs') `
     (Join-Path $root 'PetForm.cs') `
     (Join-Path $root 'PetRigAnimation.cs') `
     (Join-Path $root 'PetGifAnimation.cs') `

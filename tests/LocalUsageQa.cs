@@ -511,7 +511,7 @@ internal static class LocalUsageQa
     {
         const string official = "### Standard pricing data\n" +
             "| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |\n" +
-            "| gpt-priced-fixture | $3 | $12 | $0.30 | $3.75 | $7.50 | $6 | $18 | $0.60 | $7.50 | $15 |\n" +
+            "| gpt-priced-fixture | $3 | $12 | $0.30 | $3.75 | $7.50 | $6 | $18 | $0.60 | $7.50 | $15 |\n\n" +
             "| Model | Input | Output | Cached input |\n" +
             "| gpt-no-cache-fixture | $2 | $10 | - |\n\n" +
             "### Batch pricing data\n| Model | Input | Output | Cached input |\n" +
@@ -566,6 +566,20 @@ internal static class LocalUsageQa
         Check(restarted.Lifetime.EstimatedCostUsd == 2.6475m && restarted.EstimateTotals.BackfilledUsd == 2.6475m &&
             restarted.EstimateTotals.BackfilledTokens == 350000 && restarted.ModelUsage[0].HasPriceEstimate == true,
             "repeated and offline scans preserve the posted cost and the reconciliation totals");
+
+        string reviewed = official.Replace("gpt-priced-fixture", "gpt-6.2-sol");
+        File.WriteAllText(pricePath, reviewed);
+        File.SetLastWriteTimeUtc(pricePath, DateTime.UtcNow.AddDays(-2));
+        int reviews = 0;
+        var recurring = new OpenAiModelPrices(pricePath, delegate {
+            System.Threading.Interlocked.Increment(ref reviews);
+            return reviewed.Replace("| $3 |", "| $7 |");
+        });
+        File.WriteAllLines(rollout, new[] { Context("gpt-6.2-sol"), Token(Stamp(at.AddMinutes(1)), 1000, 0, 0, 1000) });
+        var checkedUsage = new LocalUsageScanner(root, Path.Combine(root, "review.json"), null, recurring).Scan();
+        Check(checkedUsage.Lifetime.EstimatedCostUsd == 0.003m &&
+            System.Threading.SpinWait.SpinUntil(() => recurring.GetCached()["gpt-6.2-sol"].Input == 7m, 2000) &&
+            reviews == 1, "Codex checks expired published prices even for a bundled model and prefers verified rates");
     }
 
     private static string SourceMeta(DateTime start, string source, long? boundary = null, string id = null)
@@ -623,7 +637,7 @@ internal static class LocalUsageQa
         string sessions = Path.Combine(root, "sessions", "2026", "09", "19");
         Directory.CreateDirectory(sessions);
 
-        DateTime now = DateTime.UtcNow.AddMinutes(-5);
+        DateTime now = DateTime.Today.AddHours(12).ToUniversalTime();
         DateTime yesterday = DateTime.Now.Date.AddHours(12).AddDays(-1).ToUniversalTime();
         string firstTime = Stamp(now.AddMinutes(-20));
         string secondTime = Stamp(now.AddMinutes(-10));
@@ -757,7 +771,7 @@ internal static class LocalUsageQa
         Directory.CreateDirectory(sessions);
         string sessionPath = Path.Combine(sessions, "a-session.jsonl");
         string ledgerPath = Path.Combine(root, "usage-ledger.json");
-        DateTime now = DateTime.UtcNow.AddMinutes(-10);
+        DateTime now = DateTime.Today.AddHours(12).ToUniversalTime();
         string first = Stamp(now);
         string second = Stamp(now.AddMinutes(1));
         string third = Stamp(now.AddMinutes(2));

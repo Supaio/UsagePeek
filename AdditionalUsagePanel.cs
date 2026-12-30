@@ -47,9 +47,10 @@ namespace UsagePeek
         private readonly AnimatedSegmentChrome agLiveStyleChrome;
         private readonly AnimatedSegmentChrome agGroupChrome;
         private const string GeminiWebSyncHint = "受 Google 同步限制，请打开 Gemini 并进入官方用量页后刷新";
-        private const string AntigravitySyncHint = "受 Google 同步限制，请打开并登录 Antigravity 桌面版后刷新";
+        private const string AntigravitySyncHint = "请检查网络和 Antigravity 桌面版或官方 CLI 的登录状态";
 
         private readonly StatusBannerControl agStatusBanner;
+        private bool showAntigravitySyncBanner;
         private bool agHeatmapSelected = true;
 
         // Claude Code 3-tier Liquid Glass Bento (unified trend + expandable ledger details)
@@ -123,6 +124,7 @@ namespace UsagePeek
         private int geminiWebHistoryGeneration;
 #if USAGEPEEK_QA
         private bool antigravityPreviewPinned;
+        private bool isolatedQuotaPreview;
         private bool claudeCodePreviewPinned;
         private bool geminiWebPreviewPinned;
         private Func<UsageSnapshot> geminiWebLoadOverride;
@@ -132,6 +134,7 @@ namespace UsagePeek
         private int refreshGeneration;
         private string lastObservedAgPlanType;
         private DateTime? lastObservedAgPlanAtUtc;
+        private string lastDisplayedGeminiPlan;
         private string lastObservedCcPlanType;
 
         public event EventHandler AntigravityPlanChanged;
@@ -175,6 +178,34 @@ namespace UsagePeek
         }
 
         public SourceQuotaSnapshot CurrentAntigravityQuota { get { return lastAntigravityQuota; } }
+        private string CurrentAntigravityPlan
+        {
+            get { return SourceQuotaStatusLine.CurrentAntigravityPlan(lastAntigravityQuota); }
+        }
+
+        private string AntigravityPlanLabel
+        {
+            get { return CurrentAntigravityPlan ?? SourceQuotaStatusLine.InferredAntigravityPlan(lastAntigravityQuota); }
+        }
+
+        private void UpdateAntigravityAccount()
+        {
+            agAccountCard.SetAntigravityData(AntigravityPlanLabel ?? "待验证",
+                CurrentAntigravityCredits, antigravityCreditsLoading, selectedQuotaGroup);
+        }
+
+        private AntigravityCreditsSnapshot CurrentAntigravityCredits
+        {
+            get
+            {
+#if USAGEPEEK_QA
+                if (antigravityPreviewPinned) return lastAntigravityCredits;
+#endif
+                return lastAntigravityCredits != null && CurrentAntigravityPlan != null &&
+                    lastAntigravityCredits.MatchesPlan(lastAntigravityQuota)
+                    ? lastAntigravityCredits : null;
+            }
+        }
         public AntigravityQuotaGroup SelectedAntigravityGroup { get { return selectedQuotaGroup; } }
 
         public AdditionalUsageTotals CurrentAntigravityTotals
@@ -203,6 +234,13 @@ namespace UsagePeek
             Controls.Add(agTrendPage);
 
             agHeroCard = new GlassAntigravityHeroCard();
+            agHeroCard.IsObservationStale = observedAt =>
+            {
+#if USAGEPEEK_QA
+                if (antigravityPreviewPinned && !isolatedQuotaPreview) return false;
+#endif
+                return SourceQuotaStatusLine.IsAntigravityQuotaStale(observedAt);
+            };
             agHeroCard.GroupSelected += delegate(object s, AntigravityQuotaGroup grp) { SelectAntigravityQuotaGroup(grp); };
             agAccountCard = new GlassAccountCard();
             agCostCard = new GlassCostSparklineCard { SourceMode = CostCardSourceMode.Antigravity };
@@ -478,6 +516,7 @@ namespace UsagePeek
             countdownTimer.Tick += delegate
             {
                 if (!Visible) return;
+                CheckDisplayedPlan();
                 if (selectedSource == UsageSource.Antigravity)
                 {
                     agHeroCard.Invalidate();
@@ -649,8 +688,7 @@ namespace UsagePeek
             bool changed = selectedQuotaGroup != group;
             selectedQuotaGroup = group;
             agHeroCard.SelectedGroup = group;
-            agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
-                lastAntigravityCredits, antigravityCreditsLoading, selectedQuotaGroup);
+            UpdateAntigravityAccount();
             agGroupTabs[0].Selected = group == AntigravityQuotaGroup.Gemini;
             agGroupTabs[1].Selected = group == AntigravityQuotaGroup.ClaudeGpt;
             UpdateAgChartHeader();
@@ -1053,12 +1091,7 @@ namespace UsagePeek
 #if USAGEPEEK_QA
             if (antigravityPreviewPinned) return;
 #endif
-            if (snapshot == null) return;
-            bool newer = lastAntigravityQuota == null ||
-                snapshot.ObservedAtUtc > lastAntigravityQuota.ObservedAtUtc ||
-                snapshot.PlanObservedAtUtc != lastObservedAgPlanAtUtc ||
-                !string.Equals(snapshot.PlanType, lastObservedAgPlanType, StringComparison.Ordinal);
-            if (!newer) return;
+            if (snapshot == null || !snapshot.IsNewerThan(lastAntigravityQuota)) return;
             ApplyAntigravityQuota(snapshot);
             antigravityHistoryDirty = true;
             if (Visible && selectedSource == UsageSource.Antigravity) LoadAntigravityQuotaHistory();
@@ -1074,7 +1107,7 @@ namespace UsagePeek
                 ProviderId = "antigravity",
                 ProviderName = "Antigravity"
             };
-            combined.PlanType = lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType;
+            combined.PlanType = CurrentAntigravityPlan;
             combined.LocalTokenUsage = totals == null ? null : totals.LocalUsage;
             combined.EstimateAudit = totals == null ? null : totals.EstimateAudit;
             if (lastAntigravityQuota != null && lastAntigravityQuota.ObservedAtUtc != default(DateTime))
@@ -1244,7 +1277,7 @@ namespace UsagePeek
         {
             int agCostH = agCostCard == null ? GlassCostSparklineCard.CollapsedHeight : agCostCard.PreferredLogicalHeight;
             int chartTop = 180 + 10 + agCostH + 10;
-            bool showBanner = agStatusBanner != null && agStatusBanner.Visible;
+            bool showBanner = showAntigravitySyncBanner;
             int agChartH = showBanner ? 190 : 232;
             SetBounds(agChartCard, scale, new Rectangle(0, chartTop, width, agChartH));
             SetBounds(agChartTitleLabel, scale, new Rectangle(16, 12, 166, 26));
@@ -1262,7 +1295,7 @@ namespace UsagePeek
             {
                 SourceQuotaWindow window = quota.Windows[index];
                 if (window == null) continue;
-                if (window.RemainingPercent.HasValue) hasAnyPercent = true;
+                if (window.Disabled || window.RemainingPercent.HasValue) hasAnyPercent = true;
                 if (window.ResetsAtUtc.HasValue && window.ResetsAtUtc.Value <= nowUtc) return true;
             }
             return !hasAnyPercent;
@@ -1271,11 +1304,44 @@ namespace UsagePeek
         private void UpdateAntigravityStatusBanner()
         {
             if (agStatusBanner == null) return;
-            bool show = NeedsAntigravitySyncBanner(lastAntigravityQuota, DateTime.UtcNow);
-            if (show)
-                agStatusBanner.SetCustom("待同步", AntigravitySyncHint, UiColors.Warning);
-            if (agStatusBanner.Visible != show)
+            SourceQuotaSnapshot quota = lastAntigravityQuota;
+            bool cached = quota != null && quota.ObservedAtUtc != default(DateTime) &&
+                SourceQuotaStatusLine.IsAntigravityQuotaStale(quota.ObservedAtUtc);
+#if USAGEPEEK_QA
+            if (antigravityPreviewPinned && !isolatedQuotaPreview) cached = false;
+#endif
+            bool hasPendingWindow = quota != null && (quota.IsAntigravityGroupPending(AntigravityQuotaGroup.Gemini) ||
+                quota.IsAntigravityGroupPending(AntigravityQuotaGroup.ClaudeGpt));
+            bool needsSync = NeedsAntigravitySyncBanner(quota, DateTime.UtcNow);
+            bool background = !cached && !needsSync && quota.FromBackgroundQuery;
+            bool show = cached || hasPendingWindow || needsSync || background;
+            if (background)
             {
+                SourceQuotaSnapshot last = quota.LastAttributedQuota;
+                string membership = last != null && last.PlanFromUserTier && last.PlanObservedAtUtc.HasValue &&
+                    !string.IsNullOrWhiteSpace(last.PlanType)
+                    ? "上次核实 " + last.PlanType + "（" + last.PlanObservedAtUtc.Value.ToLocalTime().ToString("MM/dd HH:mm") + "）"
+                    : "会员等级需在桌面版核实";
+                string scope = quota.Windows.Count == 1 && quota.Windows[0].Name == AntigravityQuotaBuckets.GeminiWeekly
+                    ? "Gemini 每周额度" : hasPendingWindow ? "部分额度" : "额度";
+                agStatusBanner.SetCustom("后台已同步", scope + " · " + membership, UiColors.Success);
+            }
+            else if (!cached && !needsSync && hasPendingWindow)
+            {
+                bool weeklyOnly = quota.Windows.Count == 1 && quota.Windows[0].Name == AntigravityQuotaBuckets.GeminiWeekly &&
+                    quota.Windows[0].RemainingPercent.HasValue;
+                agStatusBanner.SetCustom(weeklyOnly ? "已同步" : "部分同步",
+                    weeklyOnly ? "本次仅返回 Gemini 每周额度" : "仅显示已读取的额度，部分窗口暂无数据",
+                    weeklyOnly ? UiColors.Success : UiColors.Warning);
+            }
+            else if (show)
+                agStatusBanner.SetCustom("待同步", cached
+                    ? "上次" + QuotaOverviewFormatting.FormatObservedLocalTime(quota.ObservedAtUtc, DateTime.UtcNow)
+                    : CurrentAntigravityPlan != null && quota.Windows.Count == 0
+                        ? "等待核实当前套餐的额度" : AntigravitySyncHint, UiColors.Warning);
+            if (showAntigravitySyncBanner != show)
+            {
+                showAntigravitySyncBanner = show;
                 agStatusBanner.Visible = show;
                 DpiAwareForm form = FindForm() as DpiAwareForm;
                 float scale = form == null ? 1f : Math.Max(1f, form.DpiScaleFactor);
@@ -1308,9 +1374,9 @@ namespace UsagePeek
             if (selectedSource == selected) return;
             selectedSource = selected;
 #if USAGEPEEK_QA
-            antigravityPreviewPinned = false;
-            claudeCodePreviewPinned = false;
-            geminiWebPreviewPinned = false;
+            antigravityPreviewPinned = isolatedQuotaPreview;
+            claudeCodePreviewPinned = isolatedQuotaPreview;
+            geminiWebPreviewPinned = isolatedQuotaPreview;
 #endif
             quotaTimer.Stop();
             countdownTimer.Stop();
@@ -1364,7 +1430,7 @@ namespace UsagePeek
                             ApplyAntigravityQuota(lastAntigravityQuota);
                         }
                         ShowTotals(previousTotals[(int)source]);
-                        agCostCard.SetAntigravityContext(lastAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
+                        agCostCard.SetAntigravityContext(CurrentAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
                     }
                     else if (isClaudeCode)
                     {
@@ -1396,7 +1462,11 @@ namespace UsagePeek
         private void ScheduleReadSelectedSource()
         {
 #if USAGEPEEK_QA
-            if (IsSelectedSourcePreviewPinned()) return;
+            if (IsSelectedSourcePreviewPinned())
+            {
+                if (isolatedQuotaPreview) countdownTimer.Start();
+                return;
+            }
 #endif
             deferredReadTimer.Stop();
             if (UiMotion.ShouldAnimate(this))
@@ -1411,6 +1481,11 @@ namespace UsagePeek
         }
 
 #if USAGEPEEK_QA
+        internal void UseIsolatedQuotaPreviewForTesting()
+        {
+            isolatedQuotaPreview = true;
+        }
+
         internal void SetAntigravityPreviewForTesting(
             SourceQuotaSnapshot quota,
             AdditionalUsageTotals totals,
@@ -1431,7 +1506,7 @@ namespace UsagePeek
             antigravityQuotaLoading = false;
             antigravityCreditsLoading = false;
             ApplyAntigravityQuota(quota);
-            agCostCard.SetAntigravityContext(lastAntigravityCredits, false, lastAntigravityLedgerAtUtc);
+            agCostCard.SetAntigravityContext(CurrentAntigravityCredits, false, lastAntigravityLedgerAtUtc);
             if (quotaHistorySamples != null)
                 agActivity.SetQuotaHistory(quotaHistorySamples, quotaHistoryUntilUtc ?? DateTime.UtcNow);
         }
@@ -1554,7 +1629,8 @@ namespace UsagePeek
                 using (CancellationTokenSource cts = new CancellationTokenSource())
                 {
                     UsageSnapshot fresh = await RefreshGeminiWebAsync(cts.Token);
-                    if (fresh != null && !IsDisposed && !Disposing
+                    UsageSnapshot resolved = fresh ?? LoadGeminiWebQuota();
+                    if (resolved != null && !IsDisposed && !Disposing
 #if USAGEPEEK_QA
                         && !geminiWebPreviewPinned
 #endif
@@ -1567,10 +1643,12 @@ namespace UsagePeek
                                 || geminiWebPreviewPinned
 #endif
                                 ) return;
-                            if (lastGeminiWebQuota != null && fresh.FetchedAtUtc < lastGeminiWebQuota.FetchedAtUtc) return;
-                            ApplyGeminiWebQuota(fresh);
-                            geminiWebHistoryDirty = true;
-                            if (Visible && selectedSource == UsageSource.GeminiWeb) LoadGeminiWebQuotaHistory();
+                            ApplyGeminiWebQuota(resolved);
+                            if (fresh != null)
+                            {
+                                geminiWebHistoryDirty = true;
+                                if (Visible && selectedSource == UsageSource.GeminiWeb) LoadGeminiWebQuotaHistory();
+                            }
                         });
                     }
                 }
@@ -1666,6 +1744,7 @@ namespace UsagePeek
         {
             base.OnVisibleChanged(e);
             if (quotaTimer == null || Disposing || IsDisposed) return;
+            if (Visible) CheckDisplayedPlan();
             if (!Visible)
             {
                 quotaTimer.Stop();
@@ -1751,7 +1830,7 @@ namespace UsagePeek
                 quotaTimer.Start();
                 countdownTimer.Start();
                 UsageSnapshot cached = LoadGeminiWebQuota();
-                if (cached != null && (lastGeminiWebQuota == null || cached.FetchedAtUtc > lastGeminiWebQuota.FetchedAtUtc))
+                if (cached != null && cached.IsNewerQuotaThan(lastGeminiWebQuota))
                     ApplyGeminiWebQuota(cached);
                 else if (lastGeminiWebQuota == null)
                     ApplyGeminiWebQuota(null);
@@ -1791,7 +1870,7 @@ namespace UsagePeek
                 try
                 {
                     UsageSnapshot cached = LoadGeminiWebQuota();
-                    if (cached != null && (lastGeminiWebQuota == null || cached.FetchedAtUtc > lastGeminiWebQuota.FetchedAtUtc))
+                    if (cached != null && cached.IsNewerQuotaThan(lastGeminiWebQuota))
                         ApplyGeminiWebQuota(cached);
                     await RefreshGeminiWebQuotaAsync();
                 }
@@ -1936,16 +2015,16 @@ namespace UsagePeek
             int reqGen = refreshGeneration;
             antigravityCreditsPending = request;
             antigravityCreditsLoading = true;
-            agCostCard.SetAntigravityContext(lastAntigravityCredits, true, lastAntigravityLedgerAtUtc);
-            agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
-                lastAntigravityCredits, true, selectedQuotaGroup);
+            agCostCard.SetAntigravityContext(CurrentAntigravityCredits, true, lastAntigravityLedgerAtUtc);
+            UpdateAntigravityAccount();
+            AntigravityCreditsSnapshot receivedCredits = null;
             try
             {
                 AntigravityCreditsSnapshot credits = await SourceQuotaStatusLine.RefreshAntigravityCreditsAsync(token);
                 if (antigravityCreditsPending != request || token.IsCancellationRequested ||
                     IsDisposed || Disposing)
                     return;
-                if (credits != null) lastAntigravityCredits = credits;
+                receivedCredits = credits;
             }
             catch (OperationCanceledException) { }
             finally
@@ -1958,9 +2037,9 @@ namespace UsagePeek
                     {
                         if (reqGen == refreshGeneration && !IsDisposed && !Disposing)
                         {
-                            agCostCard.SetAntigravityContext(lastAntigravityCredits, false, lastAntigravityLedgerAtUtc);
-                            agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
-                                lastAntigravityCredits, false, selectedQuotaGroup);
+                            lastAntigravityCredits = receivedCredits;
+                            agCostCard.SetAntigravityContext(CurrentAntigravityCredits, false, lastAntigravityLedgerAtUtc);
+                            UpdateAntigravityAccount();
                         }
                     });
                 }
@@ -2034,10 +2113,10 @@ namespace UsagePeek
         private UsageSnapshot LoadGeminiWebQuota()
         {
 #if USAGEPEEK_QA
-            return geminiWebLoadOverride != null ? geminiWebLoadOverride() : GeminiWebQuota.Default.Load();
-#else
-            return GeminiWebQuota.Default.Load();
+            if (geminiWebLoadOverride != null) return geminiWebLoadOverride();
 #endif
+            UsageSnapshot snapshot = GeminiWebQuota.Default.Load();
+            return snapshot == null ? null : snapshot.WithQuotaStale(!GeminiWebQuota.Default.IsObservationConfirmed(snapshot.FetchedAtUtc));
         }
 
         private Task<UsageSnapshot> RefreshGeminiWebAsync(CancellationToken token)
@@ -2077,18 +2156,20 @@ namespace UsagePeek
                 if (geminiWebQuotaPending != request || token.IsCancellationRequested ||
                     IsDisposed || Disposing || selectedSource != UsageSource.GeminiWeb)
                     return;
-                if (fresh != null)
+                UsageSnapshot resolved = fresh ?? LoadGeminiWebQuota();
+                if (resolved != null)
                 {
                     RunOnUi(delegate
                     {
                         if (reqGen != refreshGeneration || IsDisposed || Disposing ||
                             selectedSource != UsageSource.GeminiWeb)
                             return;
-                        if (lastGeminiWebQuota != null && fresh.FetchedAtUtc < lastGeminiWebQuota.FetchedAtUtc)
-                            return;
-                        ApplyGeminiWebQuota(fresh);
-                        geminiWebHistoryDirty = true;
-                        LoadGeminiWebQuotaHistory();
+                        ApplyGeminiWebQuota(resolved);
+                        if (fresh != null)
+                        {
+                            geminiWebHistoryDirty = true;
+                            LoadGeminiWebQuotaHistory();
+                        }
                     });
                 }
             }
@@ -2160,7 +2241,10 @@ namespace UsagePeek
 
         private void ApplyGeminiWebQuota(UsageSnapshot snapshot)
         {
+            if (snapshot != null && lastGeminiWebQuota != null && lastGeminiWebQuota.IsNewerQuotaThan(snapshot))
+                return;
             lastGeminiWebQuota = snapshot;
+            lastDisplayedGeminiPlan = GeminiWebQuota.Default.CurrentPlan(snapshot);
             UsageWindowSnapshot primary = snapshot == null ? null : snapshot.Primary;
             UsageWindowSnapshot secondary = snapshot == null ? null : snapshot.Secondary;
             if (primary != null && string.IsNullOrEmpty(primary.Key)) primary.Key = "primary";
@@ -2188,7 +2272,20 @@ namespace UsagePeek
             UsageSnapshot quota = lastGeminiWebQuota;
             if (quota == null || (quota.Primary == null && quota.Secondary == null))
             {
-                gwStatusBanner.SetCustom("待同步", GeminiWebSyncHint, UiColors.Warning);
+                gwStatusBanner.SetCustom("待同步", GeminiWebQuota.Default.CurrentPlan(quota) == null
+                    ? GeminiWebSyncHint : "等待核实当前套餐的额度", UiColors.Warning);
+                return;
+            }
+            if (quota.IsStale)
+            {
+                gwStatusBanner.SetCustom("待同步", "上次" +
+                    QuotaOverviewFormatting.FormatObservedLocalTime(quota.FetchedAtUtc, DateTime.UtcNow), UiColors.Warning);
+                return;
+            }
+            if (quota.Primary == null || quota.Secondary == null ||
+                quota.Primary.ObservedAtUtc < quota.FetchedAtUtc || quota.Secondary.ObservedAtUtc < quota.FetchedAtUtc)
+            {
+                gwStatusBanner.SetCustom("部分额度待同步", "显示已读取的窗口", UiColors.Warning);
                 return;
             }
             DateTime nowUtc = DateTime.UtcNow;
@@ -2226,9 +2323,37 @@ namespace UsagePeek
                 antigravitySyncLabel.Text = DisplayFormatting.FormatFetched(lastGeminiWebQuota.FetchedAtUtc);
                 return;
             }
+            if (lastGeminiWebQuota != null && lastGeminiWebQuota.PlanObservedAtUtc.HasValue)
+            {
+                antigravitySyncLabel.Text = GeminiWebQuota.Default.CurrentPlan(lastGeminiWebQuota) == null
+                    ? "会员待验证" : "套餐已读取 · 额度待同步";
+                return;
+            }
             antigravitySyncLabel.Text = geminiWebQuotaLoading
                 ? "正在读取 Gemini Web 额度…"
                 : "请先在 Chrome 或 Edge 打开官方用量页后刷新";
+        }
+
+        // A failed refresh or a sleep/resume can revoke confirmation without writing a new cache.
+        private void CheckDisplayedPlan()
+        {
+            if (selectedSource == UsageSource.Antigravity && lastObservedAgPlanType != AntigravityPlanLabel)
+                ApplyAntigravityQuota(lastAntigravityQuota);
+            else if (selectedSource == UsageSource.GeminiWeb &&
+                lastDisplayedGeminiPlan != GeminiWebQuota.Default.CurrentPlan(lastGeminiWebQuota))
+                ApplyGeminiWebQuota(lastGeminiWebQuota);
+        }
+
+        internal void MarkGoogleQuotaOffline()
+        {
+            if (lastGeminiWebQuota != null && !lastGeminiWebQuota.IsStale)
+                ApplyGeminiWebQuota(lastGeminiWebQuota.WithQuotaStale(true));
+            CheckDisplayedPlan();
+            if (selectedSource == UsageSource.Antigravity)
+            {
+                UpdateAntigravityStatusBanner();
+                UpdateAntigravitySyncStatus();
+            }
         }
 
         private async Task RefreshTotalsAsync()
@@ -2315,10 +2440,9 @@ namespace UsagePeek
             {
                 UsageSnapshot agSnap = BuildAntigravityUsageSnapshot();
                 agHeroCard.SetLocalUsage(agSnap.LocalTokenUsage);
-                agAccountCard.SetAntigravityData(lastAntigravityQuota == null ? null : lastAntigravityQuota.PlanType,
-                    lastAntigravityCredits, antigravityCreditsLoading, selectedQuotaGroup);
+                UpdateAntigravityAccount();
                 agCostCard.SetSnapshot(agSnap);
-                agCostCard.SetAntigravityContext(lastAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
+                agCostCard.SetAntigravityContext(CurrentAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
                 agHeatmap.SetSnapshot(agSnap);
                 SyncAntigravityActivitySnapshot();
                 antigravityModelButton.Enabled = agSnap.LocalTokenUsage != null &&
@@ -2365,6 +2489,8 @@ namespace UsagePeek
 
         private void ApplyAntigravityQuota(SourceQuotaSnapshot snapshot)
         {
+            if (snapshot != null && lastAntigravityQuota != null && lastAntigravityQuota.IsNewerThan(snapshot))
+                return;
             antigravityQuotaRendered = true;
             lastAntigravityQuota = snapshot;
             SourceQuotaWindow gemini5h = snapshot == null ? null : snapshot.FindWindow(AntigravityQuotaBuckets.GeminiFiveHours);
@@ -2374,16 +2500,15 @@ namespace UsagePeek
 
             AdditionalUsageTotals agTotals = CurrentAntigravityTotals;
             agHeroCard.SetData(gemini5h, gemini7d, claudeGpt5h, claudeGpt7d, agTotals == null ? null : agTotals.LocalUsage);
-            agAccountCard.SetAntigravityData(snapshot == null ? null : snapshot.PlanType,
-                lastAntigravityCredits, antigravityCreditsLoading, selectedQuotaGroup);
+            UpdateAntigravityAccount();
             UsageSnapshot agSnap = BuildAntigravityUsageSnapshot();
             agCostCard.SetSnapshot(agSnap);
-            agCostCard.SetAntigravityContext(lastAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
+            agCostCard.SetAntigravityContext(CurrentAntigravityCredits, antigravityCreditsLoading, lastAntigravityLedgerAtUtc);
             SyncAntigravityActivitySnapshot();
             UpdateAntigravityStatusBanner();
             if (selectedSource == UsageSource.Antigravity) UpdateAntigravitySyncStatus();
 
-            string planType = snapshot == null ? null : snapshot.PlanType;
+            string planType = AntigravityPlanLabel;
             DateTime? planAt = snapshot == null ? (DateTime?)null : snapshot.PlanObservedAtUtc;
             if (!string.Equals(planType, lastObservedAgPlanType, StringComparison.Ordinal) || planAt != lastObservedAgPlanAtUtc)
             {
@@ -2436,9 +2561,14 @@ namespace UsagePeek
                 antigravitySyncLabel.Text = DisplayFormatting.FormatFetched(lastAntigravityQuota.ObservedAtUtc);
                 return;
             }
+            if (lastAntigravityQuota != null && lastAntigravityQuota.PlanObservedAtUtc.HasValue)
+            {
+                antigravitySyncLabel.Text = "额度待同步";
+                return;
+            }
             antigravitySyncLabel.Text = antigravityQuotaLoading
                 ? "正在读取 Antigravity 订阅额度…"
-                : "暂未连接到 Antigravity 桌面版，请打开并登录后刷新";
+                : "暂未读取到 Antigravity 额度";
         }
 
         private void UpdateClaudeCodeSyncStatus()
@@ -2506,7 +2636,8 @@ namespace UsagePeek
                 if (!Visible) return;
                 UsageSnapshot cached = LoadGeminiWebQuota();
                 if (cached == null) return;
-                if (!force && lastGeminiWebQuota != null && cached.FetchedAtUtc <= lastGeminiWebQuota.FetchedAtUtc)
+                if (!force && !cached.IsNewerQuotaThan(lastGeminiWebQuota) &&
+                    (lastGeminiWebQuota == null || cached.IsStale == lastGeminiWebQuota.IsStale))
                     return;
                 ApplyGeminiWebQuota(cached);
                 geminiWebHistoryDirty = true;
@@ -2516,13 +2647,9 @@ namespace UsagePeek
             SourceQuotaSnapshot snapshot = SourceQuotaStatusLine.Load(source);
             if (selectedSource == UsageSource.Antigravity)
             {
-                bool planChanged = snapshot != null &&
-                    (!string.Equals(snapshot.PlanType, lastObservedAgPlanType, StringComparison.Ordinal) ||
-                     snapshot.PlanObservedAtUtc != lastObservedAgPlanAtUtc);
-                if (!force && !planChanged && lastAntigravityQuota != null && snapshot != null &&
-                    snapshot.ObservedAtUtc <= lastAntigravityQuota.ObservedAtUtc)
+                if (!force && snapshot != null && !snapshot.IsNewerThan(lastAntigravityQuota))
                     return;
-                if (!force && snapshot == null && lastAntigravityQuota != null)
+                if (snapshot == null && lastAntigravityQuota != null)
                     return;
                 if (antigravityQuotaRendered && snapshot == null && lastAntigravityQuota == null)
                     return;
@@ -2637,6 +2764,7 @@ namespace UsagePeek
         internal static string FormatCountdown(SourceQuotaWindow window, DateTime nowUtc)
         {
             if (window == null) return "—";
+            if (window.Disabled) return "不可用";
             TimeSpan? remaining = window.GetResetCountdown(nowUtc);
             if (!remaining.HasValue) return "—";
             if (remaining.Value <= TimeSpan.Zero) return "已到点 · 待同步";

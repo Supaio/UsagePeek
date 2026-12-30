@@ -166,6 +166,8 @@ namespace UsagePeek
         private Bitmap renderedImage;
         private LayeredPetSurface layeredSurface;
         private Bitmap usageBubbleImage;
+        private DateTime holidayDate;
+        private HolidayOutfit outfit;
         private readonly Stopwatch tpsRotationClock = new Stopwatch();
         private string latestTpsText;
         private string latestTpsCaption;
@@ -407,6 +409,8 @@ namespace UsagePeek
                 (gemini == null ? (DateTime?)null : gemini.FetchedAtUtc) &&
                 (claudeGptQuota == null ? (DateTime?)null : claudeGptQuota.FetchedAtUtc) ==
                 (claudeGpt == null ? (DateTime?)null : claudeGpt.FetchedAtUtc) &&
+                (geminiQuota == null ? 0 : geminiQuota.QuotaRevision) == (gemini == null ? 0 : gemini.QuotaRevision) &&
+                (claudeGptQuota == null ? 0 : claudeGptQuota.QuotaRevision) == (claudeGpt == null ? 0 : claudeGpt.QuotaRevision) &&
                 geminiQuotaStale == nextGeminiStale &&
                 claudeGptQuotaStale == nextClaudeStale) return;
             geminiQuota = gemini;
@@ -629,6 +633,24 @@ namespace UsagePeek
             UpdateStaleTooltip();
         }
 
+        internal void UpdateHoliday(DateTime localDate)
+        {
+            if (holidayDate == localDate.Date) return;
+            holidayDate = localDate.Date;
+            PetHoliday holiday = PetHolidays.On(holidayDate);
+            if (holiday == (outfit == null ? PetHoliday.None : outfit.Holiday)) return;
+            SetOutfit(holiday);
+            InvalidateUsageBubble();
+            if (Visible) ApplyLayeredImage();
+        }
+
+        private void SetOutfit(PetHoliday holiday)
+        {
+            var replacement = holiday == PetHoliday.None ? null : new HolidayOutfit(holiday, petAppearance);
+            if (outfit != null) outfit.Dispose();
+            outfit = replacement;
+        }
+
         public void SetAppearance(PetAppearance value)
         {
             if (value == PetAppearance.Clawd && clawdIdle == null)
@@ -672,6 +694,7 @@ namespace UsagePeek
                 : new Rectangle(Point.Empty, sourceImage.Size);
             if (changed)
             {
+                if (outfit != null) SetOutfit(outfit.Holiday);
                 PetRigAnimation nextRig = value == PetAppearance.Clawd ? null :
                     new PetRigAnimation(sourceImage, sourceContentBounds, petAppearance);
                 if (rigAnimation != null) rigAnimation.Dispose();
@@ -1311,6 +1334,7 @@ namespace UsagePeek
                 }
                 renderedImage = null;
                 InvalidateUsageBubble();
+                SetOutfit(PetHoliday.None);
                 whaleImage.Dispose();
                 phoebeImage.Dispose();
                 chatGptImage.Dispose();
@@ -2031,6 +2055,7 @@ namespace UsagePeek
                 int clawdFrameIndex = 0;
                 int clawdShiftScreenX = 0;
                 int clawdShiftScreenY = 0;
+                float outfitScale = 1f;
                 if (clip != null)
                 {
                     SyncClawdClip(clip);
@@ -2045,6 +2070,13 @@ namespace UsagePeek
                         ? ClawdHappyHorizontalMarginDesign : ClawdHorizontalMarginDesign;
                     float topSafeY = isHappyClip
                         ? ClawdHappyBubbleClearanceDesignY : ClawdBubbleClearanceDesignY;
+                    if (isHappyClip && outfit != null)
+                    {
+                        // Fit the whole jump, including its hat, at one scale for all frames.
+                        float room = groundDesignY - topSafeY;
+                        outfitScale = room / (room + outfit.Headroom + 2f);
+                        topSafeY = groundDesignY - room * outfitScale;
+                    }
                     float effectiveDesignScale = clip.ResolveDesignScale(
                         WindowDesignWidth, groundDesignY,
                         topSafeY, ClawdBottomSafeDesignY,
@@ -2184,6 +2216,12 @@ namespace UsagePeek
                 overlayAnchors[1] = MapCharacterAnchor(clip == null ? GetHeadSourcePoint() :
                     clip.HeadAnchorAtFrame(clawdFrameIndex),
                     petLeft, petTop, petWidth, petHeight, characterImage.Size);
+                if (outfit != null)
+                {
+                    PointF pin = clip == null ? MapCharacterAnchor(outfit.SourcePoint,
+                        petLeft, petTop, petWidth, petHeight, characterImage.Size) : overlayAnchors[1];
+                    outfit.Draw(graphics, pin, scale * pose.ScaleX * outfitScale, scale * pose.ScaleY * outfitScale);
+                }
                 using (Matrix characterTransform = graphics.Transform)
                     characterTransform.TransformPoints(overlayAnchors);
 #if USAGEPEEK_QA
@@ -2715,6 +2753,7 @@ namespace UsagePeek
             string weeklyLabel = visibleAntigravityQuota == null ? secondaryQuotaLabel : "7d";
             float indicatorScale = circle.Width / 52f;
             Color pillColor = BlendColor(average, Color.FromArgb(28, 33, 52), 0.55f);
+            if (outfit != null) pillColor = BlendColor(pillColor, outfit.Tint, .44f);
             Color circleColor = BlendColor(average, Color.White, 0.9f);
 
             GraphicsState state = graphics.Save();
@@ -2733,6 +2772,7 @@ namespace UsagePeek
                 if (!totalTps) graphics.FillEllipse(circleFill, circle);
             }
 
+            if (outfit != null) outfit.DrawBubbleAccent(graphics, capsule, scale);
             if (totalTps)
             {
                 DrawTpsPage(graphics, capsule, pillColor, scale);
@@ -2993,6 +3033,9 @@ namespace UsagePeek
         private void DrawQuotaIndicators(Graphics graphics, Rectangle circle, float scale)
         {
             if (combinedTpsMode && visibleTpsText != null) return;
+            float stroke = Math.Max(1.2f, 3f * scale);
+            RectangleF arc = GetQuotaArcBounds(circle, scale, stroke);
+            if (arc.Width <= 0f || arc.Height <= 0f) return;
             bool antigravity = visibleAntigravityQuota != null;
             bool single = VisibleSingleQuotaWindow;
             GraphicsState state = graphics.Save();
@@ -3001,8 +3044,6 @@ namespace UsagePeek
             Color average = GetPetArtworkColor();
             Color circleColor = BlendColor(average, Color.White, 0.9f);
             Color accent = BlendColor(average, Color.FromArgb(28, 33, 52), 0.2f);
-            float stroke = Math.Max(1.2f, 3f * scale);
-            RectangleF arc = GetQuotaArcBounds(circle, scale, stroke);
             if (VisibleWeeklyUsedPercent != 100)
             using (Pen track = new Pen(BlendColor(circleColor, accent, 0.18f), stroke))
             using (Pen progress = new Pen(accent, stroke))
@@ -3017,10 +3058,15 @@ namespace UsagePeek
                 float? percent = antigravity ? GetDisplayedPercent(single ? VisibleWeeklyUsedPercent : VisiblePrimaryUsedPercent) : AnimatedArcPercent;
                 if (percent.HasValue && percent.Value > 0f)
                 {
-                    if (single && percent.Value >= 100f) graphics.DrawEllipse(progress, arc);
-                    else
+                    // GDI+ may report OutOfMemory on a round-capped arc whose endpoints
+                    // almost coincide during easing. Snap only the subpixel ends of the stroke.
+                    const float minArcPixels = 0.25f;
+                    float pixelsPerDegree = (float)Math.PI * arc.Width / 360f;
+                    float sweep = percent.Value / 100f * totalSweep;
+                    if (single && (totalSweep - sweep) * pixelsPerDegree < minArcPixels)
+                        graphics.DrawEllipse(progress, arc);
+                    else if (sweep * pixelsPerDegree >= minArcPixels)
                     {
-                        float sweep = percent.Value / 100f * totalSweep;
                         float progressStart = usageDisplayMode == PetUsageDisplayMode.Remaining
                             ? startAngle
                             : startAngle + totalSweep - sweep;

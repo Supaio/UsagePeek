@@ -77,9 +77,10 @@ namespace UsagePeek
         {
             if (cancellation.IsCancellationRequested) return null;
             AutomationElement page = window.FindFirst(TreeScope.Subtree, document);
-            if (!IsUsagePage(page)) return null;
+            string address = UsageAddress(page);
+            if (!GeminiWebQuota.IsUsagePage(address)) return null;
             UsageSnapshot captured = ReadSnapshot(page, cancellation);
-            return IsUsagePage(page) ? captured : null;
+            return string.Equals(address, UsageAddress(page), StringComparison.Ordinal) ? captured : null;
         }
 
         private static UsageSnapshot ReadClientRenderer(IntPtr windowHandle, Condition document, CancellationToken cancellation)
@@ -119,8 +120,9 @@ namespace UsagePeek
             {
                 string text = ((TextPattern)pattern).DocumentRange.GetText(GeminiWebQuota.MaximumPageTextLength + 1);
                 fromDocument = GeminiWebQuota.ParsePage(text, now, TimeZoneInfo.Local);
-                if (fromDocument != null && fromDocument.Primary.ResetsAtUtc.HasValue &&
-                    fromDocument.Secondary.ResetsAtUtc.HasValue) return fromDocument;
+                if (fromDocument != null && fromDocument.PlanObservedAtUtc.HasValue &&
+                    fromDocument.Primary != null && fromDocument.Primary.ResetsAtUtc.HasValue &&
+                    fromDocument.Secondary != null && fromDocument.Secondary.ResetsAtUtc.HasValue) return fromDocument;
             }
 
             var labels = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text);
@@ -132,13 +134,24 @@ namespace UsagePeek
                 lines.AppendLine(elements[i].Current.Name);
                 if (lines.Length > GeminiWebQuota.MaximumPageTextLength) break;
             }
-            return GeminiWebQuota.ParsePage(lines.ToString(), now, TimeZoneInfo.Local) ?? fromDocument;
+            UsageSnapshot fromLabels = GeminiWebQuota.ParsePage(lines.ToString(), now, TimeZoneInfo.Local);
+            if (fromDocument == null || fromLabels == null) return fromDocument ?? fromLabels;
+            if (fromDocument.PlanObservedAtUtc.HasValue && fromLabels.PlanObservedAtUtc.HasValue &&
+                fromDocument.PlanType != fromLabels.PlanType) return null;
+            return EvidenceCount(fromLabels) > EvidenceCount(fromDocument) ? fromLabels : fromDocument;
         }
 
-        private static bool IsUsagePage(AutomationElement page)
+        private static int EvidenceCount(UsageSnapshot snapshot)
         {
-            return page != null &&
-                GeminiWebQuota.IsUsagePage(page.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string);
+            int evidence = snapshot.PlanObservedAtUtc.HasValue ? 5 : 0;
+            if (snapshot.Primary != null) evidence += snapshot.Primary.ResetsAtUtc.HasValue ? 2 : 1;
+            if (snapshot.Secondary != null) evidence += snapshot.Secondary.ResetsAtUtc.HasValue ? 2 : 1;
+            return evidence;
+        }
+
+        private static string UsageAddress(AutomationElement page)
+        {
+            return page == null ? null : page.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string;
         }
 
         private static string ReadProcessName(int processId)

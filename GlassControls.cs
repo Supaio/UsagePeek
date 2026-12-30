@@ -430,6 +430,7 @@ namespace UsagePeek
         private bool hovered;
 
         public event EventHandler<AntigravityQuotaGroup> GroupSelected;
+        internal Func<DateTime, bool> IsObservationStale { private get; set; }
 
         public AntigravityQuotaGroup SelectedGroup
         {
@@ -642,9 +643,12 @@ namespace UsagePeek
                 UiColors.Secondary, new Rectangle(x + 48, y, Math.Max(10, w - 48), 20), right);
         }
 
-        private static string FormatCompactAgCountdown(SourceQuotaWindow win, DateTime nowUtc)
+        private string FormatCompactAgCountdown(SourceQuotaWindow win, DateTime nowUtc)
         {
             if (win == null) return "—";
+            if (win.Disabled) return "不可用";
+            if (win.ObservedAtUtc.HasValue && IsObservationStale != null && IsObservationStale(win.ObservedAtUtc.Value))
+                return "待同步";
             TimeSpan? rem = win.GetResetCountdown(nowUtc);
             if (!rem.HasValue) return "—";
             if (rem.Value <= TimeSpan.Zero) return "待同步";
@@ -983,7 +987,7 @@ namespace UsagePeek
                 midValue = agCreditsLoading ? "读取中…"
                     : agCredits != null
                         ? agCredits.RemainingCredits.ToString("#,##0.##", CultureInfo.InvariantCulture)
-                        : "桌面版";
+                        : "待同步";
                 bottomLabel = "当前分组";
                 bottomValue = agGroup == AntigravityQuotaGroup.Gemini ? "Gemini" : "Claude / GPT";
                 extraLabel = string.Empty;

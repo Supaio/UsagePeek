@@ -37,6 +37,7 @@ $output = Join-Path $outputDirectory 'PetModeQa.exe'
     (Join-Path $root 'UiTheme.cs') `
     (Join-Path $root 'DisplayModeSettings.cs') `
     (Join-Path $root 'UsageModels.cs') `
+    (Join-Path $root 'PetHolidays.cs') `
     (Join-Path $root 'PetForm.cs') `
     (Join-Path $root 'PetRigAnimation.cs') `
     (Join-Path $root 'PetGifAnimation.cs') `

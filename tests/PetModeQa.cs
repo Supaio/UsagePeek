@@ -19,6 +19,7 @@ internal static class PetModeQa
         {
             VerifyPreferenceRoundTrip(root);
             VerifyEmbeddedArtwork();
+            VerifyHolidayOutfits();
             VerifyLayeredWindowRendering();
             VerifyResetDatesAndBubbleThemes();
             VerifyStatusHudLayout();
@@ -37,6 +38,7 @@ internal static class PetModeQa
             VerifyPlanSwitchPreservesArtwork();
             VerifyWeeklyQuotaElevator();
             VerifyQuotaArcInterpolation();
+            VerifySubpixelQuotaArcs();
             VerifyQuotaTransitionCancellation();
             VerifyChatGptPet();
             VerifyNewPets();
@@ -223,6 +225,118 @@ internal static class PetModeQa
             Check(image.GetPixel(image.Width / 2,
                     image.Height / 2).A > 200,
                 "petpet hand contains an opaque palm");
+        }
+    }
+
+    private static void VerifyHolidayOutfits()
+    {
+        var dates = new Dictionary<PetHoliday, DateTime>
+        {
+            { PetHoliday.Christmas, new DateTime(2026, 12, 24) },
+            { PetHoliday.NewYear, new DateTime(2026, 12, 31) },
+            { PetHoliday.SpringFestival, new DateTime(2027, 2, 6) },
+            { PetHoliday.LanternFestival, new DateTime(2027, 2, 20) },
+            { PetHoliday.DragonBoat, new DateTime(2027, 6, 9) },
+            { PetHoliday.MidAutumn, new DateTime(2027, 9, 15) },
+            { PetHoliday.NationalDay, new DateTime(2027, 10, 1) },
+            { PetHoliday.Halloween, new DateTime(2027, 10, 31) }
+        };
+        foreach (var pair in dates)
+            Check(PetHolidays.On(pair.Value) == pair.Key, "Calendar selects " + pair.Key);
+        Check(PetHolidays.On(new DateTime(2026,12,23)) == PetHoliday.None &&
+            PetHolidays.On(new DateTime(2026,12,30,23,59,59)) == PetHoliday.Christmas &&
+            PetHolidays.On(new DateTime(2027,1,3)) == PetHoliday.NewYear &&
+            PetHolidays.On(new DateTime(2027,1,4)) == PetHoliday.None, "Winter decorations turn over at local midnight");
+        Check(PetHolidays.On(new DateTime(2027,2,4)) == PetHoliday.None &&
+            PetHolidays.On(new DateTime(2027,2,5)) == PetHoliday.SpringFestival &&
+            PetHolidays.On(new DateTime(2024,2,9)) == PetHoliday.SpringFestival &&
+            PetHolidays.On(new DateTime(2027,2,12)) == PetHoliday.SpringFestival &&
+            PetHolidays.On(new DateTime(2027,2,13)) == PetHoliday.None, "Spring Festival includes 29th/30th eves through day seven");
+        Check(PetHolidays.On(new DateTime(2009,6,27)) == PetHoliday.None &&
+            PetHolidays.On(new DateTime(2028,10,3)) == PetHoliday.MidAutumn &&
+            PetHolidays.On(new DateTime(2025,10,6)) == PetHoliday.MidAutumn &&
+            PetHolidays.On(new DateTime(2025,10,7)) == PetHoliday.NationalDay &&
+            PetHolidays.On(new DateTime(2025,10,8)) == PetHoliday.None,
+            "Leap months never replay a festival and Mid-Autumn has its own day in October");
+        Check(PetHolidays.On(DateTime.MinValue) == PetHoliday.NewYear &&
+            PetHolidays.On(new DateTime(2300,3,5)) == PetHoliday.None, "Out-of-calendar dates retain only fixed festivals");
+
+        DateTime ordinary = new DateTime(2027,1,4);
+        using (var form = new PetForm())
+        {
+            form.ApplyDpiForTesting(96);
+            form.SetUsage(Snapshot(24, 37, ordinary.ToUniversalTime(), ordinary.AddDays(2).ToUniversalTime()));
+            string summary = form.UsageSummaryForTesting, resets = form.ResetDatesForTesting;
+            foreach (PetAppearance pet in Enum.GetValues(typeof(PetAppearance)))
+            {
+                form.SetAppearance(pet);
+                form.UpdateHoliday(ordinary);
+                using (var plain = form.RenderImageForTesting())
+                {
+                    foreach (var pair in dates)
+                    {
+                        form.UpdateHoliday(pair.Value);
+                        using (var dressed = form.RenderImageForTesting())
+                        {
+                            int attached = 0;
+                            for (int y = 75; y < plain.Height && attached < 12; y++)
+                                for (int x = 0; x < plain.Width; x++)
+                                {
+                                    Color before = plain.GetPixel(x,y);
+                                    if (before.A > 200 && before.ToArgb() != dressed.GetPixel(x,y).ToArgb()) attached++;
+                                }
+                            Check(plain.Size == dressed.Size && attached >= 12 &&
+                                CountChangedPixels(plain, dressed, new Rectangle(28, 7, 25, 27)) > 40 &&
+                                CountChangedPixels(plain, dressed, new Rectangle(150, 32, 24, 24)) == 0 &&
+                                form.UsageSummaryForTesting == summary && form.ResetDatesForTesting == resets,
+                                "Attached ornament and intact quota reading: " + pair.Key + " / " + pet);
+                        }
+                    }
+                    form.UpdateHoliday(ordinary);
+                    using (var restored = form.RenderImageForTesting())
+                        Check(CountChangedPixels(plain, restored) == 0, "Ordinary day restores every pixel: " + pet);
+                }
+                form.UpdateHoliday(dates[PetHoliday.Christmas]);
+            }
+            foreach (int dpi in new[] { 96, 120, 144, 192 })
+                foreach (int percent in new[] { 50, 100, 200 })
+                {
+                    form.ApplyDpiForTesting(dpi);
+                    form.SetScalePercent(percent);
+                    using (var frame = form.RenderImageForTesting())
+                    {
+                        float scale = frame.Width / 220f;
+                        int solid = 0, blended = 0;
+                        PointF head = form.HeadAnchorForTesting;
+                        for (int y = (int)(head.Y - 40*scale); y < (int)head.Y; y++)
+                            for (int x = (int)(head.X - 37*scale); x < (int)(head.X + 13*scale); x++)
+                            {
+                                int alpha = frame.GetPixel(x,y).A;
+                                if (alpha == 255) solid++;
+                                else if (alpha > 0) blended++;
+                            }
+                        Check(solid > 25 && blended == 0,
+                            "Clawd's holiday hat retains crisp pixel edges at " + dpi + " DPI / " + percent + "%");
+                    }
+                }
+            form.ApplyDpiForTesting(96);
+            form.SetScalePercent(100);
+            form.Location = new Point(680,330);
+            var area = new Rectangle(0,0,1920,1080);
+            var cursor = new Point(1700,300);
+            form.SetMoodForTesting(PetMood.Happy, .35f);
+            form.AdvanceDesktopMotionForTesting(false, cursor, area, 0, false);
+            for (int step = 0; step < 8; step++)
+                form.AdvanceDesktopMotionForTesting(false, cursor, area, .065d, false);
+            using (var jump = form.RenderImageForTesting())
+            {
+                int firstRed = jump.Height;
+                for (int y = 0; y < jump.Height; y++)
+                    for (int x = 0; x < jump.Width; x++)
+                        if (jump.GetPixel(x,y).ToArgb() == Color.FromArgb(223,36,58).ToArgb()) firstRed = Math.Min(firstRed,y);
+                Check(firstRed >= 74 && firstRed < 100 && form.HeadAnchorForTesting.Y < 120,
+                    "Clawd's hat clears the quota capsule at the peak of the celebration jump");
+            }
         }
     }
 
@@ -1709,6 +1823,56 @@ internal static class PetModeQa
             form.AdvanceUsageTransitionForTesting(1d);
             Check(form.DisplayedArcPercentForTesting == 100f,
                 "a full 5-hour arc reaches exactly 100 percent");
+        }
+    }
+
+    private static void VerifySubpixelQuotaArcs()
+    {
+        DateTime reset = DateTime.UtcNow.AddDays(1);
+        using (PetForm form = new PetForm())
+        {
+            int[] dpis = { 96, 96, 120, 144, 192 };
+            int[] sizes = { 100, 50, 100, 100, 200 };
+            for (int index = 0; index < dpis.Length; index++)
+            {
+                form.ApplyDpiForTesting(dpis[index]);
+                form.SetScalePercent(sizes[index]);
+                foreach (PetUsageDisplayMode mode in new[] { PetUsageDisplayMode.Used, PetUsageDisplayMode.Remaining })
+                {
+                    form.SetUsageDisplayMode(mode);
+                    int start = mode == PetUsageDisplayMode.Used ? 0 : 100;
+                    int end = mode == PetUsageDisplayMode.Used ? 1 : 99;
+                    UsageSnapshot empty = Snapshot(start, 35, reset, reset);
+                    UsageSnapshot one = Snapshot(end, 35, reset, reset);
+                    form.SetUsage(empty);
+                    form.SetLiveUsage(empty);
+                    form.SetLiveUsage(one);
+                    // At 96 DPI the third frame is a 0.003268 degree arc. DrawArc used to throw.
+                    int frames = index == 0 ? 28 : 4;
+                    for (int frame = 0; frame < frames; frame++)
+                    {
+                        form.AdvanceUsageTransitionForTesting(0.005d);
+                        using (form.RenderImageForTesting()) { }
+                    }
+                    form.AdvanceUsageTransitionForTesting(1d);
+                    using (Bitmap live = form.RenderImageForTesting())
+                    {
+                        form.SetUsage(one);
+                        using (Bitmap expected = form.RenderImageForTesting())
+                            Check(form.DisplayedArcPercentForTesting == 1f && CountChangedPixels(live, expected) == 0,
+                                "subpixel quota arc reaches the normal 1% frame at " + dpis[index] + " DPI " + sizes[index] + "% " + mode);
+                    }
+                    form.SetLiveUsage(empty);
+                    form.AdvanceUsageTransitionForTesting(0.73d);
+                    using (form.RenderImageForTesting()) { }
+                    // A weekly-only ring starts at zero or ends near the full ellipse.
+                    form.SetUsage(WeeklyProSnapshot(0, reset));
+                    form.SetLiveUsage(WeeklyProSnapshot(0, reset));
+                    form.SetLiveUsage(WeeklyProSnapshot(1, reset));
+                    form.AdvanceUsageTransitionForTesting(0.02d);
+                    using (form.RenderImageForTesting()) { }
+                }
+            }
         }
     }
 

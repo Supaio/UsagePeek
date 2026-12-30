@@ -571,6 +571,12 @@ namespace UsagePeek
         }
     }
 
+    // Glass controls that sit on artwork must paint the same pixels as their parent.
+    internal interface IControlBackdrop
+    {
+        void PaintBackdrop(Graphics graphics, Point origin);
+    }
+
     internal static class UiDrawing
     {
         public static float BeginLogicalPaint(Control control, Graphics graphics)
@@ -756,6 +762,12 @@ namespace UsagePeek
         public static void FillControlBackdrop(Control control, Graphics graphics, Rectangle clip, bool forceCardSurface = false)
         {
             if (graphics == null || clip.Width <= 0 || clip.Height <= 0) return;
+            var backdrop = control.Parent as IControlBackdrop;
+            if (backdrop != null && !forceCardSurface)
+            {
+                backdrop.PaintBackdrop(graphics, control.Location);
+                return;
+            }
             if (IsGlassHost(control))
             {
                 Color fill = forceCardSurface || IsInsideSoftCard(control)

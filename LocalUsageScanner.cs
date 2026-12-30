@@ -228,7 +228,8 @@ namespace UsagePeek
 
             // Wait on the usage worker so the same read can return the backfilled ledger.
             Task<bool[]> refreshed = Task.WhenAll(refreshes);
-            refreshed.Wait(cancellation);
+            // DNS resolution can outlast the HTTP timeout. A late result remains cached for the next scan.
+            if (!refreshed.Wait(PublishedModelPrices.TimeoutMilliseconds, cancellation)) return snapshot;
             return Array.Exists(refreshed.Result, updated => updated)
                 ? ReconcileAdditionalOnce(events, sessionParents, filesScanned, localToday,
                     cancellation, antigravity, ledgerSync, null)
@@ -245,7 +246,7 @@ namespace UsagePeek
             foreach (UsageLedgerEvent item in events)
             {
                 cancellation.ThrowIfCancellationRequested();
-                decimal? estimate = pricing.Estimate(item.Model, item.ToTokenVector());
+                decimal? estimate = pricing.Estimate(item.Model, item.ToTokenVector(), item.EventUtc);
                 item.HasPriceEstimate = estimate.HasValue;
                 item.EstimatedCostUsd = estimate.GetValueOrDefault();
             }
@@ -256,6 +257,24 @@ namespace UsagePeek
                 return MergeWithPersistentLedger(new LocalTokenUsageSnapshot { FilesScanned = filesScanned },
                     events, sessionParents, pricing, localToday.Date, priceRefreshes);
             }
+        }
+
+        // Report readers never rescan conversations, repair ledgers, or reprice historical events.
+        internal bool VisitRecordedUsage(Action<UsageLedgerEvent> visit, System.Threading.CancellationToken cancellation)
+        {
+            bool backup, unreadable;
+            UsageLedgerState state = LoadLedger(out backup, out unreadable);
+            if (state == null) return !unreadable;
+            if (state.Events == null) return false;
+            bool complete = !backup;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (UsageLedgerEvent item in state.Events)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (!IsValidLedgerEvent(item)) { complete = false; continue; }
+                if (seen.Add(item.Fingerprint)) visit(item);
+            }
+            return complete;
         }
 
         internal Dictionary<DateTime, LocalUsageDay> ReadDailyHistory(DateTime firstDay, DateTime lastDay,
@@ -921,13 +940,20 @@ namespace UsagePeek
                 if (priceRefreshes != null) priceRefreshes.Add(refresh);
             }
 
+            // Reuse the regular usage scan for background checks, including Claude Code.
+            // No local identifiers or usage entries are part of the HTTP request.
+            List<ModelTokenUsageSnapshot> models = BuildModelUsage(modelTokens, pricing);
+            if (additionalPrices != null) additionalPrices.CheckCatalogs(models);
+            if (officialPrices != null && !needsPriceRefresh && models.Exists(m => OpenAiModelPrices.IsModelId(m.Model)))
+                officialPrices.RefreshIfDueAsync(routineCheck: true);
+
             return new LocalTokenUsageSnapshot
             {
                 Today = today.ToSnapshot(),
                 Yesterday = yesterday.ToSnapshot(),
                 Last30Days = last30Days.ToSnapshot(),
                 Lifetime = lifetime.ToSnapshot(),
-                ModelUsage = BuildModelUsage(modelTokens, pricing),
+                ModelUsage = models,
                 FirstSeenAtUtc = firstSeen,
                 FilesScanned = filesScanned,
                 DailyHistory = dailyHistory,
@@ -1171,7 +1197,7 @@ namespace UsagePeek
                 }
 
                 decimal? estimate = pricing.Estimate(
-                    item.Model, item.ToTokenVector());
+                    item.Model, item.ToTokenVector(), item.EventUtc);
                 if (estimate.HasValue)
                 {
                     item.EstimatedCostUsd = estimate.Value;
@@ -1621,7 +1647,7 @@ namespace UsagePeek
                 Environment.SpecialFolder.UserProfile), ".codex");
         }
 
-        private static string ResolveLedgerPath()
+        internal static string ResolveLedgerPath()
         {
             string root = Environment.GetFolderPath(
                 Environment.SpecialFolder.LocalApplicationData);
@@ -1912,15 +1938,15 @@ namespace UsagePeek
                 return Find(model) != null;
             }
 
-            public decimal? Estimate(string model, TokenVector usage)
+            public decimal? Estimate(string model, TokenVector usage, DateTime? eventUtc = null)
             {
-                ModelTokenPrice price = Find(model);
+                ModelTokenPrice price = Find(model, eventUtc);
                 if (price == null)
                 {
                     return null;
                 }
 
-                bool longContext = usage.InputTokens > 272000;
+                bool longContext = usage.InputTokens > price.LongContextThreshold;
                 decimal? inputRate = longContext ? price.LongInput : price.Input;
                 decimal? cachedRate = longContext ? price.LongCached : price.Cached;
                 decimal? cacheWriteRate = longContext
@@ -1948,28 +1974,18 @@ namespace UsagePeek
                     usage.OutputTokens * outputRate.GetValueOrDefault()) / 1000000m;
             }
 
-            private ModelTokenPrice Find(string model)
+            private ModelTokenPrice Find(string model, DateTime? eventUtc = null)
             {
                 string normalized = (model ?? string.Empty).Trim().ToLowerInvariant();
-                if (IsClaudeCode)
+                if (IsClaudeCode && !normalized.StartsWith("claude-", StringComparison.Ordinal)) return null;
+                if (IsAntigravity || IsClaudeCode)
                 {
-                    int date;
-                    if (normalized.Length > 9 && normalized[normalized.Length - 9] == '-' &&
-                        int.TryParse(normalized.Substring(normalized.Length - 8), NumberStyles.None,
-                            CultureInfo.InvariantCulture, out date))
-                        normalized = normalized.Substring(0, normalized.Length - 9);
-                    if (!normalized.StartsWith("claude-", StringComparison.Ordinal)) return null;
-                    ModelTokenPrice claude;
-                    if (antigravityPrices != null && antigravityPrices.TryGetValue(normalized, out claude)) return claude;
-                    return FindAntigravityPrice(normalized);
+                    ModelTokenPrice providerPrice = AntigravityModelPrices.Find(normalized, antigravityPrices,
+                        eventUtc ?? DateTime.UtcNow);
+                    if (providerPrice != null || IsClaudeCode) return providerPrice;
                 }
-                if (IsAntigravity)
-                {
-                    ModelTokenPrice providerPrice = FindAntigravityPrice(normalized);
-                    if (providerPrice != null) return providerPrice;
-                    if (antigravityPrices != null && antigravityPrices.TryGetValue(normalized, out providerPrice))
-                        return providerPrice;
-                }
+                ModelTokenPrice price;
+                if (published != null && published.TryGetValue(normalized, out price)) return price;
                 if (normalized.EndsWith("-fast", StringComparison.Ordinal))
                 {
                     normalized = normalized.Substring(0, normalized.Length - 5);
@@ -1988,6 +2004,7 @@ namespace UsagePeek
                     normalized = "gpt-5.6-sol";
                 }
 
+                if (published != null && published.TryGetValue(normalized, out price)) return price;
                 switch (normalized)
                 {
                     case "gpt-6.2-astra":
@@ -2039,31 +2056,10 @@ namespace UsagePeek
                     case "codex-mini-latest":
                         return new ModelTokenPrice(1.5m, 0.375m, 1.5m, 6m,
                             1.5m, 0.375m, 1.5m, 6m);
-                    default:
-                        ModelTokenPrice price;
-                        return published != null && published.TryGetValue(normalized, out price) ? price : null;
+                    default: return null;
                 }
             }
 
-            private static ModelTokenPrice FindAntigravityPrice(string model)
-            {
-                // Standard public text-token rates. Gemini cache storage is billed separately.
-                switch (model)
-                {
-                    case "gemini-4-neon":
-                        return new ModelTokenPrice(3m, 0.15m, null, 15m, 3m, 0.15m, null, 15m);
-                    case "claude-opus-5-5":
-                        return new ModelTokenPrice(4m, 0.2m, 5m, 20m, 4m, 0.2m, 5m, 20m);
-                    case "claude-sonnet-5-5":
-                        return new ModelTokenPrice(2m, 0.1m, 2.5m, 10m, 2m, 0.1m, 2.5m, 10m);
-                    case "claude-sonnet-4-6":
-                        return new ModelTokenPrice(3m, 0.3m, 3.75m, 15m, 3m, 0.3m, 3.75m, 15m);
-                    case "claude-opus-4-6":
-                        return new ModelTokenPrice(5m, 0.5m, 6.25m, 25m, 5m, 0.5m, 6.25m, 25m);
-                    default:
-                        return null;
-                }
-            }
         }
     }
 }

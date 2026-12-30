@@ -62,9 +62,10 @@ if not "%~1"=="" set "OUTPUT=%~1"
   ExchangeRateService.cs StartupManager.cs ExecutableIntegrity.cs UpdateService.cs ^
   DisplayModeSettings.cs DiagnosticsSnapshot.cs SettingsForm.cs ^
   PetRigAnimation.cs PetGifAnimation.cs AnimationFrameClock.cs LayeredPetSurface.cs ^
-  PetForm.cs TaskbarCreatedListener.cs ^
+  PetHolidays.cs PetForm.cs TaskbarCreatedListener.cs ^
   ResetCreditNotificationTracker.cs QuotaHistory.cs ^
   DpiAwareForm.cs UiTheme.cs UiControls.cs GlassControls.cs SelectionControls.cs UsageCardControl.cs UsageDetailsControl.cs ^
+  AnnualUsage.cs AnnualReportPoster.cs AnnualReportForm.cs ^
   MainForm.cs UsageActivityControl.cs ModelUsageForm.cs UsageHistoryForm.cs UsageBreakdownForm.cs AboutForm.cs IconFactory.cs TrayApplicationContext.cs
 
 if errorlevel 1 (

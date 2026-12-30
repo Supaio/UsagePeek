@@ -9,6 +9,14 @@ namespace UsagePeek
         internal const int IntervalMinutes = 10;
         internal const int IntervalMilliseconds = IntervalMinutes * 60 * 1000;
         internal static readonly TimeSpan Interval = TimeSpan.FromMinutes(IntervalMinutes);
+
+        // A saved tier is evidence of a past observation, never proof of today's membership.
+        internal static string CurrentPlan(string name, DateTime? observedAtUtc, bool confirmed, DateTime nowUtc)
+        {
+            if (!confirmed || !observedAtUtc.HasValue || string.IsNullOrWhiteSpace(name)) return null;
+            TimeSpan age = nowUtc - observedAtUtc.Value;
+            return age >= TimeSpan.Zero && age <= Interval + TimeSpan.FromMinutes(1) ? name.Trim() : null;
+        }
     }
 
     internal sealed class UsageWindowSnapshot
@@ -19,6 +27,7 @@ namespace UsagePeek
         public decimal? RemainingPercentExact { get; set; }
         public long? WindowDurationMinutes { get; set; }
         public DateTime? ResetsAtUtc { get; set; }
+        public DateTime? ObservedAtUtc { get; set; }
 
         public int RemainingPercent
         {
@@ -381,6 +390,9 @@ namespace UsagePeek
         public string ProviderId { get; set; }
         public string ProviderName { get; set; }
         public string PlanType { get; set; }
+        public DateTime? PlanObservedAtUtc { get; set; }
+        public string PlanRevisionId { get; set; }
+        public long QuotaRevision { get; set; }
         public UsageWindowSnapshot Primary { get; set; }
         public UsageWindowSnapshot Secondary { get; set; }
         public bool? HasCredits { get; set; }
@@ -394,6 +406,30 @@ namespace UsagePeek
         public string RateLimitReachedType { get; set; }
         public DateTime FetchedAtUtc { get; set; }
         public bool IsStale { get; set; }
+
+        // A quota-only Web reading is kept in memory, separately from the last attributed snapshot.
+        internal UsageSnapshot LastAttributedGeminiQuota { get; set; }
+
+        internal DateTime LatestQuotaObservationUtc
+        {
+            get { return FetchedAtUtc > PlanObservedAtUtc.GetValueOrDefault()
+                ? FetchedAtUtc : PlanObservedAtUtc.GetValueOrDefault(); }
+        }
+
+        internal bool IsNewerQuotaThan(UsageSnapshot previous)
+        {
+            return previous == null || (QuotaRevision != previous.QuotaRevision
+                ? QuotaRevision > previous.QuotaRevision
+                : LatestQuotaObservationUtc > previous.LatestQuotaObservationUtc);
+        }
+
+        internal UsageSnapshot WithQuotaStale(bool isStale)
+        {
+            if (IsStale == isStale) return this;
+            var updated = (UsageSnapshot)MemberwiseClone();
+            updated.IsStale = isStale;
+            return updated;
+        }
 
         internal UsageSnapshot WithTokenUsage(AccountTokenUsageSnapshot account, LocalTokenUsageSnapshot local)
         {

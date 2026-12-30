@@ -1,6 +1,6 @@
 {
-  "version": "4.2.1",
-  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.2.1/downloads/UsagePeek.exe",
-  "sha256": "10940AE0FED4C7636270F5BC49C52CB71179D9ECEAC9B53853700419CAD04FED",
-  "notes": "- 新增多平台额度总览。首次打开进入总览，后续记住上次查看的页面。\n- 常规设置与诊断信息按整页绘制。诊断支持预读，刷新期间保留上一份报告。\n- 修正 Clawd 转向时的问号镜像、爪腿断开和小屏气泡定位。\n- 清理废弃代码、旧测试工具和未使用的素材。自动更新在下载时执行文件大小限制。"
+  "version": "4.3.0",
+  "url": "https://gitlab.com/Supaio/usagepeek/-/releases/v4.3.0/downloads/UsagePeek.exe",
+  "sha256": "0BF9EFBC3C61B1846D03A77A74C35AB8875B418D4CEBA7F02F6379CAF9A7146A",
+  "notes": "- 新增年度回顾，可按年份查看本机用量、活跃日历和平台分布，并导出长图。\n- 桌宠配饰与额度气泡会随元旦、春节、中秋、圣诞节等八个节日自动换装。\n- 退出 Antigravity 桌面版后，可通过已登录的官方 CLI 静默同步额度。结合可用模型、额度窗口和同一周期的核实记录推断会员等级，界面会标明推断结果。\n- 改进 Antigravity 和 Gemini 网页版的会员变更识别，保留原有用量、费用及历史记录。\n- 自动核对公开模型价格，补齐可核实的缺价记录，保留已入账的估值。\n- 修复桌宠额度圆环动画在接近 0% 时可能触发的「内存不足」弹窗。"
 }

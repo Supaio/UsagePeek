@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | **Codex** | 账号额度、Credits、重置卡、官方账号累计与本机会话统计 | 安装并登录 Codex Windows 桌面版。UsagePeek 读取桌面版的本地后端。 |
 | **Gemini 网页版** | 5 小时和每周额度、重置时间及页面提供的会员等级 | 在 Chrome、Edge 或受支持的 Gemini Windows 客户端中保持已登录的用量页可见，然后刷新。 [Gemini 官方用量页](https://gemini.google.com/usage) |
-| **Antigravity** | Gemini 和 Claude／GPT 两组订阅额度、AI Credits、会员等级与本机会话统计 | 打开已登录的 Antigravity 桌面版。关闭桌面版后，支持额度查询且已登录的官方 CLI 可作为额度后备来源。 |
+| **Antigravity** | Gemini 和 Claude／GPT 两组订阅额度、AI Credits、会员等级与本机会话统计 | 优先读取已登录的桌面版。退出后，已登录的官方 CLI 可每 10 分钟静默同步或手动刷新。后台结合可用模型、额度窗口和同一周内核实的等级标注「推断」。无法细分时显示 Free / Plus 或 Pro / Ultra。会员和 AI Credits 以桌面版核实结果为准。 |
 | **Claude Code** | 本机会话和子智能体用量、模型占比、额度及可用的网关支出上限 | 本机用量来自会话记录。同步额度时，在 Claude Code 页点击「复制连接设置」，将 `statusLine` 合并到设置文件，再重启 Claude Code。 [Claude Code 状态栏文档](https://code.claude.com/docs/en/statusline) |
 | **中科大 DeepSeek** | 待接入 | 入口已预留。 |
 
@@ -51,6 +51,7 @@
 - **官方账号累计**来自 ChatGPT 账号的 Codex 活动，可能包含其他设备用量。界面会在缺少官方累计时使用本机累计。
 - **本机账本**在本机处理会话的用量元数据，去重后按 Windows 本地日期汇总。恢复旧日志或重复刷新时会与账本核对。
 - **API 等价估值**按各模型的公开 API 单价计算。`≈` 表示估算，`≥` 表示已知价格部分的金额下限，缺少价格的模型会标记为待补价。人民币金额使用参考汇率换算。
+- **自动核价**随用量同步检查已使用厂商的价表。正常情况下复用 24 小时内的缓存，遇到缺价模型会提前查询，同一厂商两次请求至少间隔 10 分钟。程序只下载 OpenAI、Google 和 Anthropic 的公开文档，在本机匹配型号和单价。核实后自动补齐缺价记录，已入账的估值和 Token 数保持不变。
 - **本机数据目录**为 `%LOCALAPPDATA%\UsagePeek`，保存缓存、账本、历史与显示偏好。诊断报告包含版本、连接、价格覆盖和显示状态，并对本机路径做脱敏处理。
 
 ## 刷新与更新

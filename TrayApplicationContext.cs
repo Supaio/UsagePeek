@@ -221,8 +221,16 @@ namespace UsagePeek
             catch (NetworkInformationException) { } // Local connectivity checks still run.
 
             tpsTimer = new Timer { Interval = 1000 };
-            tpsTimer.Tick += async delegate { await PollCodexTpsAsync(); };
-            petForm.VisibleChanged += delegate { UpdateTpsPolling(); };
+            tpsTimer.Tick += async delegate
+            {
+                if (petForm.Visible) petForm.UpdateHoliday(DateTime.Today);
+                await PollCodexTpsAsync();
+            };
+            petForm.VisibleChanged += delegate
+            {
+                if (petForm.Visible) petForm.UpdateHoliday(DateTime.Today);
+                UpdateTpsPolling();
+            };
             form.LiveChartVisibilityChanged += delegate { UpdateTpsPolling(); };
 
             initialRefreshTimer = new Timer();
@@ -296,6 +304,12 @@ namespace UsagePeek
                 if (!automatic) SourceQuotaStatusLine.RefreshSchedule.RecordAttempt();
                 // The panel refresh includes AGY. The pet reads the result from the same cache.
                 await Task.WhenAll(RefreshAsync(), form.RefreshAdditionalSourcesAsync());
+                if (!exiting && historyDialog != null && historyDialog.Visible &&
+                    historyDialog.CurrentSource == UsageSource.GeminiWeb)
+                {
+                    historyDialog.SetUsage(form.BuildGeminiWebUsageSnapshot());
+                    await historyDialog.LoadHistoryAsync();
+                }
             }
             finally { refreshingAllSources = false; }
         }
@@ -465,8 +479,11 @@ namespace UsagePeek
         private void PauseUsageRefresh()
         {
             SourceQuotaStatusLine.MarkAntigravityOffline();
+            GeminiWebQuota.Default.MarkOffline();
             if (antigravityRequest != null) antigravityRequest.Cancel();
             ApplyAntigravityPetQuota(null);
+            form.MarkGoogleQuotaOffline();
+            if (historyDialog != null && historyDialog.Visible) historyDialog.UpdateGeminiWebPlan();
             if (lastSnapshot == null || lastSnapshot.IsStale) return;
             lastSnapshot.IsStale = true;
             form.ShowSnapshot(lastSnapshot, null);
@@ -514,13 +531,14 @@ namespace UsagePeek
             if (quota != null)
             {
                 form.ReceiveAntigravityQuota(quota);
-                if (lastAntigravityPetQuota == null || quota.ObservedAtUtc > lastAntigravityPetQuota.ObservedAtUtc)
+                if (quota.IsNewerThan(lastAntigravityPetQuota))
                     lastAntigravityPetQuota = quota;
             }
             if (lastAntigravityPetQuota == null) return;
             bool stale = SourceQuotaStatusLine.IsAntigravityQuotaStale(lastAntigravityPetQuota.ObservedAtUtc);
-            petForm.SetAntigravityQuotas(lastAntigravityPetQuota.GetAntigravityGroup(AntigravityQuotaGroup.Gemini, stale),
-                lastAntigravityPetQuota.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt, stale));
+            petForm.SetAntigravityQuotas(
+                lastAntigravityPetQuota.GetAntigravityGroup(AntigravityQuotaGroup.Gemini, stale, includePending: true),
+                lastAntigravityPetQuota.GetAntigravityGroup(AntigravityQuotaGroup.ClaudeGpt, stale, includePending: true));
         }
 
         private async Task ToggleCurrencyAsync()

@@ -28,6 +28,7 @@ namespace UsagePeek
         }
 
         public List<object> Items { get { return items; } }
+        internal bool UseCapsule { get; set; }
         public event EventHandler SelectedIndexChanged;
         public int SelectedIndex
         {
@@ -185,20 +186,21 @@ namespace UsagePeek
             int width = UiDrawing.LogicalWidth(this);
             int height = UiDrawing.LogicalHeight(this);
             bool open = popup != null && popup.Visible;
-            if (glass)
+            if (glass || UseCapsule)
             {
                 RectangleF pill = new RectangleF(1f, 1f, Math.Max(4f, width - 2f), Math.Max(4f, height - 2f));
                 Color fillCol = open ? UiColors.GlassPillActive
                     : hovered ? UiColors.GlassPillHover : UiColors.GlassPillFill;
                 Color borderCol = Focused || open ? UiColors.Accent
                     : (UiTheme.IsDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(44, 15, 23, 42));
-                using (GraphicsPath path = UiDrawing.RoundedRectangleF(pill, 8f))
+                using (GraphicsPath path = UiDrawing.RoundedRectangleF(pill, UseCapsule ? pill.Height / 2f : 8f))
                 using (SolidBrush fill = new SolidBrush(fillCol))
                 using (Pen border = new Pen(borderCol, Focused || open ? 1.25f : 1f))
                 using (Pen chevron = new Pen(open ? UiColors.Accent : UiColors.Secondary, 1.45f))
                 {
-                    e.Graphics.FillPath(fill, path);
-                    e.Graphics.DrawPath(border, path);
+                    if (UseCapsule) UiDrawing.DrawGlassCapsule(e.Graphics, pill, open, hovered && Enabled, false);
+                    else e.Graphics.FillPath(fill, path);
+                    if (!UseCapsule || open || (Focused && ShowFocusCues)) e.Graphics.DrawPath(border, path);
                     chevron.StartCap = chevron.EndCap = LineCap.Round;
                     chevron.LineJoin = LineJoin.Round;
                     float cy = height / 2f;
@@ -211,8 +213,9 @@ namespace UsagePeek
                     });
                 }
                 e.Graphics.Restore(state);
-                UiDrawing.DrawCrispText(this, e.Graphics, Text, "Microsoft YaHei UI", 8.6f, FontStyle.Regular,
-                    Enabled ? UiColors.Text : UiColors.Muted, new Rectangle(10, 0, Math.Max(1, width - 36), height),
+                UiDrawing.DrawCrispText(this, e.Graphics, Text, "Microsoft YaHei UI", UseCapsule ? 9.5f : 8.6f,
+                    UseCapsule ? FontStyle.Bold : FontStyle.Regular,
+                    Enabled ? UiColors.Text : UiColors.Muted, new Rectangle(UseCapsule ? 16 : 10, 0, Math.Max(1, width - 36), height),
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
                 return;
             }

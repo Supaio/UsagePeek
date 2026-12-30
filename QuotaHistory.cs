@@ -14,6 +14,7 @@ namespace UsagePeek
         public int? WeeklyUsedPercent { get; set; }
         public DateTime? SessionResetsAtUtc { get; set; }
         public DateTime? WeeklyResetsAtUtc { get; set; }
+        public string PlanRevisionId { get; set; }
 
         public int? UsedPercent(bool weekly)
         {
@@ -23,8 +24,10 @@ namespace UsagePeek
         public static DateTime? ResetBetween(
             QuotaHistorySample before, QuotaHistorySample after, bool weekly)
         {
-            if (before == null || !before.UsedPercent(weekly).HasValue ||
-                !after.UsedPercent(weekly).HasValue)
+            if (before == null || after == null || !before.UsedPercent(weekly).HasValue ||
+                !after.UsedPercent(weekly).HasValue ||
+                (before.PlanRevisionId != null && after.PlanRevisionId != null &&
+                    before.PlanRevisionId != after.PlanRevisionId))
                 return null;
 
             DateTime? previousReset = weekly
@@ -60,7 +63,7 @@ namespace UsagePeek
             this.directory = directory;
         }
 
-        public void Record(UsageSnapshot snapshot)
+        public void Record(UsageSnapshot snapshot, bool preserveExistingDays = false)
         {
             if (snapshot == null || snapshot.IsStale || snapshot.FetchedAtUtc == DateTime.MinValue)
                 return;
@@ -76,12 +79,14 @@ namespace UsagePeek
                 SessionUsedPercent = session == null ? (int?)null : session.UsedPercent,
                 WeeklyUsedPercent = weekly == null ? (int?)null : weekly.UsedPercent,
                 SessionResetsAtUtc = session == null ? null : session.ResetsAtUtc,
-                WeeklyResetsAtUtc = weekly == null ? null : weekly.ResetsAtUtc
+                WeeklyResetsAtUtc = weekly == null ? null : weekly.ResetsAtUtc,
+                PlanRevisionId = snapshot.PlanRevisionId
             };
             lock (sync)
             {
                 if (lastWritten != null && point.AtUtc >= lastWritten.AtUtc &&
                     point.AtUtc - lastWritten.AtUtc < TimeSpan.FromMinutes(1) &&
+                    point.PlanRevisionId == lastWritten.PlanRevisionId &&
                     point.SessionUsedPercent == lastWritten.SessionUsedPercent &&
                     point.WeeklyUsedPercent == lastWritten.WeeklyUsedPercent &&
                     point.SessionResetsAtUtc == lastWritten.SessionResetsAtUtc &&
@@ -94,7 +99,7 @@ namespace UsagePeek
                     File.AppendAllText(PathForDay(point.AtUtc),
                         Environment.NewLine + serializer.Serialize(point), Utf8);
                     lastWritten = point;
-                    Prune(point.AtUtc.Date);
+                    if (!preserveExistingDays) Prune(point.AtUtc.Date);
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
